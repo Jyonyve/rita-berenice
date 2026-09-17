@@ -250,6 +250,25 @@ export const recaps = pgTable(
   (table) => [index('recaps_session_type_idx').on(table.sessionId, table.recapType)],
 );
 
+export const recapModelBudgets = pgTable(
+  'recap_model_budgets',
+  {
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.sessionId, { onDelete: 'cascade' }),
+    windowStart: integer('window_start').notNull(),
+    kind: text('kind').notNull(),
+    inputVersion: text('input_version').notNull(),
+    requests: integer('requests').notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.sessionId, table.windowStart, table.kind, table.inputVersion] }),
+    check('recap_model_budgets_kind_check', sql`${table.kind} in ('factual', 'relationship')`),
+    check('recap_model_budgets_requests_check', sql`${table.requests} between 1 and 3`),
+  ],
+);
+
 export const documents = pgTable(
   'documents',
   {
@@ -371,6 +390,7 @@ export type DatabaseSchema = {
   loreCharacterLinks: typeof loreCharacterLinks;
   histories: typeof histories;
   recaps: typeof recaps;
+  recapModelBudgets: typeof recapModelBudgets;
   documents: typeof documents;
   terms: typeof terms;
   finalizationJobs: typeof finalizationJobs;

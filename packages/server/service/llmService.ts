@@ -6,6 +6,7 @@ import { ChatCompletionMessageParam } from 'openai/resources/index.mjs';
 import { BaseMessage, SystemMessage, HumanMessage, AIMessage } from '@langchain/core/messages';
 
 import { credentialStore } from '../store/credentialStore.js';
+import { hasRecapModelBudget, reserveRecapModelRequest } from './recapModelBudget.js';
 import { JSON_REPAIR_MODEL_TIER } from '@rita-berenice/shared/config';
 import { resolveUtilityModelInfo, resolveUtilityModelInfoForKeyTypes } from '@rita-berenice/shared/util';
 
@@ -187,6 +188,7 @@ const invokeStructuredLlmCore = async <T>(
       name: 'json_output_tool',
       includeRaw: true,
     });
+    await reserveRecapModelRequest();
     const result = await structuredLlm.invoke(langChainMessages, { signal: options?.signal });
 
     if (result.parsed) {
@@ -204,6 +206,7 @@ const invokeStructuredLlmCore = async <T>(
     ...buildModelLogContext(aiModelInfo, userId),
     messageCount: requestMessages.length,
   });
+  await reserveRecapModelRequest();
   const responseMessage = await llmClient.invoke(langChainMessages, { signal: options?.signal });
   return parseStructuredOutputWithLogging(
     convertMessageContentToString(responseMessage.content),
@@ -325,6 +328,9 @@ export const llmService = {
    */
   createLlmInstance: async (aiInfo: AiModelInfo, userId: string) => {
     const { platform, provider, model, temperature, maxTokens } = aiInfo;
+    // LangChain owns provider retries. Recap repairs/retries must reserve separately,
+    // so provider-level retries are disabled inside a recap budget scope.
+    const recapRetryOptions = hasRecapModelBudget() ? { maxRetries: 0 } : {};
     const userApiKeys = await credentialStore.getDecryptedUserApiKeys(userId);
     // Every chat request runs on the user's own key. There is deliberately no server-side
     // fallback: the server's OPENAI_API_KEY funds embeddings only, and letting chat borrow
@@ -343,6 +349,7 @@ export const llmService = {
     if (platform === 'openrouter') {
       const openrouterApiKey = requireUserKey(userApiKeys.openrouterApiKey);
       return new ChatOpenAI({
+        ...recapRetryOptions,
         apiKey: openrouterApiKey,
         model,
         temperature,
@@ -362,6 +369,7 @@ export const llmService = {
       switch (provider) {
         case 'openai':
           return new ChatOpenAI({
+            ...recapRetryOptions,
             apiKey: requireUserKey(userApiKeys.openaiApiKey),
             model,
             temperature,
@@ -370,6 +378,7 @@ export const llmService = {
           });
         case 'anthropic':
           return new ChatAnthropic({
+            ...recapRetryOptions,
             apiKey: requireUserKey(userApiKeys.anthropicApiKey),
             model,
             temperature,
@@ -377,6 +386,7 @@ export const llmService = {
           });
         case 'google':
           return new ChatGoogleGenerativeAI({
+            ...recapRetryOptions,
             apiKey: requireUserKey(userApiKeys.googleApiKey),
             model,
             temperature,
