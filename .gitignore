@@ -24,6 +24,16 @@ pnpm-debug.log*
 lerna-debug.log*
 logs/
 packages/server/logs/
+.local/evidence/
+# Migration run logs are committed on purpose: this private repo is worked on from several
+# machines, and these logs are how an in-progress migration run is resumed elsewhere.
+!packages/migration/logs/
+!packages/migration/logs/**
+
+# ===================================
+# 📊 Evaluation Artifacts
+# ===================================
+packages/server/eval/data/
 
 
 # ===================================
@@ -54,6 +64,9 @@ Thumbs.db
 !.vscode/settings.json
 !.vscode/launch.json
 
+# Local Git worktrees are working directories, not repository artifacts.
+.worktrees/
+
 # JetBrains IDEs
 .idea/
 
@@ -83,6 +96,10 @@ coverage/
 # ===================================
 *.local
 
+# Generated migration extraction data
+# packages/migration/rofan/data/
+packages/migration/rofan/data/**/*.tmp
+
 # Runtime uploads live in per-entity directories. Repository-owned defaults such
 # as new_user.webp, new_character.webp, and future top-level defaults remain trackable.
 public/assets/user/*/
@@ -91,3 +108,4 @@ public/assets/profile/*/
 
 # Local database backups can contain private Rita data.
 .migration-backups/
+

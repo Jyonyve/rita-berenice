@@ -6,11 +6,14 @@ import { buildChatCompletion } from '../util/llmUtils.js';
 import { FilterCriteria, FilterCriteriaSchema } from '../util/schemaUtils.js';
 import { flowLogger } from '../util/jsonlLogger.js';
 import { buildFilterCriteriaPrompt } from '../util/templateUtils.js';
+import { buildRetrievalQueryTexts } from '../util/ragKeywordUtils.js';
 import { DEFAULT_EXTRACTION_MODEL, AiModelInfo } from '@rita-berenice/shared/domain';
+import type { TtftTimer } from '../util/ttftTimingUtils.js';
 
 // The service output interface, returning query texts and structured filter criteria.
 export interface TransformedQuery {
   queryTexts: string[];
+  translatedQuery: string;
   filterCriteria?: FilterCriteria;
   criticalTerm?: string;
   termAliases: Array<{ koreanTerm: string; englishTerm: string }>;
@@ -18,8 +21,9 @@ export interface TransformedQuery {
 
 export const ragQueryService = {
   /**
-   * Transforms a raw user query into an all-English set of search terms and structured
-   * filter criteria for the RAG system.
+   * Transforms a raw user query into bilingual search terms and English-normalized structured
+   * filter criteria for the RAG system. The source-language query stays in the semantic set so
+   * Korean source documents do not depend only on cross-lingual embedding similarity.
    */
   async transformQuery(
     userInput: string,
@@ -27,12 +31,15 @@ export const ragQueryService = {
     userId: string,
     userName: string,
     charName: string,
-    // Defaults to the old behaviour only for callers with no turn model in scope. Callers on
-    // the chat path pass the turn's utility model so a user without an OpenAI key can search.
+    // Provider-affine utility model: the caller derives it from the turn's own model, so the
+    // transform always runs on the same platform/provider as the response. No credential-key
+    // inspection and no cross-provider fallback happen here.
     utilityModelInfo: AiModelInfo = DEFAULT_EXTRACTION_MODEL,
+    timing?: TtftTimer,
   ): Promise<TransformedQuery> {
     try {
       const termRes = await termStore.getTermsForSession(sessionId);
+      timing?.mark('queryTransform.start', { termCount: termRes.terms.length });
       const termGuidanceMap = new Map<string, string>();
       termRes.terms.forEach((t) => termGuidanceMap.set(t.koreanTerm, t.englishTerm));
       flowLogger.info('ragQueryService', 'transformQuery.start', {
@@ -62,7 +69,8 @@ export const ragQueryService = {
 
       const expandedQueries = ragQueryService._expandQuery(finalExtraction);
       const result = {
-        queryTexts: [finalTranslation, ...expandedQueries],
+        queryTexts: buildRetrievalQueryTexts(userInput, finalTranslation, expandedQueries),
+        translatedQuery: finalTranslation,
         filterCriteria: finalExtraction,
         criticalTerm: finalExtraction.criticalTerm,
         termAliases: termRes.terms.map(({ koreanTerm, englishTerm }) => ({ koreanTerm, englishTerm })),
@@ -86,7 +94,7 @@ export const ragQueryService = {
         inputLength: userInput.length,
         error: error instanceof Error ? error.message : String(error),
       });
-      return { queryTexts: [userInput], termAliases: [] };
+      return { queryTexts: [userInput], translatedQuery: userInput, termAliases: [] };
     }
   },
 
@@ -105,7 +113,11 @@ export const ragQueryService = {
     const prompt = buildFilterCriteriaPrompt(userInput, termGuidanceMap, userName, charName);
     const messages = [buildChatCompletion('user', prompt)];
 
-    return llmService.invokeStructuredLlm(messages, modelInfo, userId, FilterCriteriaSchema);
+    // Both transform calls opt into the same centrally-owned low utility reasoning policy; the
+    // adapter omits the override on providers that cannot transmit effort.
+    return llmService.invokeStructuredLlm(messages, modelInfo, userId, FilterCriteriaSchema, {
+      utilityReasoning: true,
+    });
   },
 
   /**
@@ -140,14 +152,16 @@ export const ragQueryService = {
     // Use LLM for comprehensive translation
     const translationPrompt = `Translate the following Korean text to English, focusing on preserving semantic meaning and emotional nuance. Pay special attention to relationship terms, emotions, and cultural concepts:
 
-Korean text with glossary substitutions: ${processedText}
+Korean text with canonical term substitutions: ${processedText}
 
 Provide only the English translation:`;
 
     const messages = [buildChatCompletion('user', translationPrompt)];
 
     try {
-      const translatedText = await llmService.invokeLlm(messages, utilityModelInfo, userId);
+      const translatedText = await llmService.invokeLlm(messages, utilityModelInfo, userId, {
+        utilityReasoning: true,
+      });
 
       // **FIXED: Return plain text, not JSON.parse**
       return translatedText.trim() || processedText;

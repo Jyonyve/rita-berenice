@@ -1,3 +1,4 @@
+import { getRofanSummaries } from '../store/rofanSummaryStore.js';
 // src/server/routes/recap.routes.ts
 
 import express, { type Request, type Response, type Router } from 'express';
@@ -53,6 +54,7 @@ router.get(
     await assertOwnedSession(req, sessionId);
     const userId = getSessionUserId(req);
 
+    if (type === METADATA_TYPES.SUMMARY) return res.status(200).json(await getRofanSummaries(sessionId, userId));
     if (type !== METADATA_TYPES.RECAP && type !== METADATA_TYPES.RELATIONSHIP) {
       return res.status(400).json({ error: 'Invalid recap type specified.' });
     }

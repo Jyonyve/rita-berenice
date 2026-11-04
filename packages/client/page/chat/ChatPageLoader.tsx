@@ -10,10 +10,8 @@ import { HeaderContextType } from '../../layout/RootLayout.jsx';
 import { getImageForEmotion } from '../../util/portraitUtils.js';
 import { GlassCircularProgress } from '../../layout/component/glass/index.js';
 import { getLangText } from '../../util/translateUtils.js';
-import { ProfileForm } from '../character/ProfileForm.tsx';
 import { useResponsive } from '../../hook/useResponsive.js';
 import { DEFAULT_EMOTION, LANG_KEYS } from '@rita-berenice/shared/config';
-import { ProfileInfo, ProfileCdo } from '@rita-berenice/shared/domain';
 import { parseSessionId } from '@rita-berenice/shared/util';
 import { getConversationAvatar } from './conversationAvatarUtils.js';
 
@@ -26,7 +24,7 @@ interface EmotionContextType {
   setShowMobileImage: (show: boolean) => void;
 }
 
-const EmotionContext = createContext<EmotionContextType | null>(null);
+const EmotionContext = createContext<EmotionContextType | undefined>(undefined);
 
 export const useEmotionContext = () => {
   const context = useContext(EmotionContext);
@@ -40,7 +38,7 @@ export function ChatPageLoader() {
   const navigate = useNavigate();
   const { sessionId } = useParams();
   const { isSessionLoading, userId, userProfile } = useAuth();
-  const { setHeaderInfo, setSessionHeaderHidden, headerInfo } = useOutletContext<HeaderContextType>();
+  const { setHeaderInfo, setSessionHeaderHidden } = useOutletContext<HeaderContextType>();
 
   // --- RESPONSIVE DETECTION (moved from ChatPage) ---
   const { shouldUseMobileLayout } = useResponsive();
@@ -48,16 +46,11 @@ export function ChatPageLoader() {
   // --- EMOTION STATE  ---
   const [currentEmotion, setCurrentEmotion] = useState<string>(DEFAULT_EMOTION);
   const [showMobileImage, setShowMobileImage] = useState(false);
-  const [isEditModalOpen, setIsEditModalOpen] = useState(false);
 
-  const handleCloseEditModal = () => {
-    setIsEditModalOpen(false);
-  };
-
-  const handleEditSubmit = async (profileData: ProfileInfo | ProfileCdo) => {
-    await storeProfile(profileData);
-    handleCloseEditModal();
-  };
+  useEffect(() => {
+    setCurrentEmotion(DEFAULT_EMOTION);
+    setShowMobileImage(false);
+  }, [sessionId]);
 
   // ------------ Redirect Logic ------------
   useEffect(() => {
@@ -81,7 +74,7 @@ export function ChatPageLoader() {
     isError: isCharacterError,
   } = useCharacterApi().getCharacter(characterId);
 
-  const { getProfileBySessionId, storeProfile } = useProfileApi();
+  const { getProfileBySessionId } = useProfileApi();
   const {
     data: profileRes,
     isLoading: isLoadingProfile,
@@ -134,6 +127,7 @@ export function ChatPageLoader() {
           characterRes.characterPortraits[info.characterId],
           DEFAULT_EMOTION,
         ),
+        profileAvatarUrl: profileRes.profileAvatars[profile.profileId] ?? userProfile?.avatarUrl,
         mobileImageUrl: imageUrl,
       });
     }
@@ -148,14 +142,6 @@ export function ChatPageLoader() {
       setHeaderInfo(undefined);
     };
   }, [setHeaderInfo]);
-
-  useEffect(() => {
-    if (headerInfo?.editModalOpen) {
-      setIsEditModalOpen(true);
-      // Immediately reset the signal to prevent re-triggering
-      setHeaderInfo({ ...headerInfo, editModalOpen: false });
-    }
-  }, [headerInfo, setHeaderInfo]);
 
   // The IndexedDB priming effect that used to live here was removed: useChatState already writes
   // the same query result to the same store, so every session load wrote the full turn list
@@ -196,6 +182,7 @@ export function ChatPageLoader() {
   return (
     <EmotionContext.Provider value={emotionContextValue}>
       <ChatPage
+        key={`${userId}:${safeSessionId}`}
         characterInfo={characterInfo}
         profileInfo={profileInfo}
         sessionInfo={sessionInfo}
@@ -249,19 +236,6 @@ export function ChatPageLoader() {
           </Box>
         </DialogContent>
       </Dialog>
-
-      {profileInfo && (
-        <ProfileForm
-          userId={userId}
-          mode="edit"
-          profile={profileInfo}
-          portraitUrl={profileRes.profilePortraits[profileInfo.profileId]}
-          avatarUrl={profileRes.profileAvatars[profileInfo.profileId]}
-          open={isEditModalOpen}
-          onClose={handleCloseEditModal}
-          onSubmit={handleEditSubmit}
-        />
-      )}
     </EmotionContext.Provider>
   );
 }

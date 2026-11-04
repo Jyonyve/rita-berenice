@@ -335,23 +335,26 @@ export const buildCharacterAvatarUrls = (
   return avatarUrls;
 };
 
-export const getCharacterPortraitUrls = async (characterId: string): Promise<PortraitUrlMap> => {
+export const getCharacterImageUrls = async (
+  characterId: string,
+): Promise<{
+  portraits: PortraitUrlMap;
+  avatars: PortraitUrlMap;
+}> => {
   const entries = await listImageAssetEntries(`${RUNTIME_CHARACTER_IMAGE_DIR}/${characterId}`);
-  return buildCharacterPortraitUrls(
-    characterId,
-    entries.map((entry) => entry.fileName),
-    Object.fromEntries(entries.map((entry) => [entry.fileName, entry.version || ''])),
-  );
+  const names = entries.map((entry) => entry.fileName);
+  const versions = Object.fromEntries(entries.map((entry) => [entry.fileName, entry.version || '']));
+  return {
+    portraits: buildCharacterPortraitUrls(characterId, names, versions),
+    avatars: buildCharacterAvatarUrls(characterId, names, versions),
+  };
 };
 
-export const getCharacterAvatarUrls = async (characterId: string): Promise<PortraitUrlMap> => {
-  const entries = await listImageAssetEntries(`${RUNTIME_CHARACTER_IMAGE_DIR}/${characterId}`);
-  return buildCharacterAvatarUrls(
-    characterId,
-    entries.map((entry) => entry.fileName),
-    Object.fromEntries(entries.map((entry) => [entry.fileName, entry.version || ''])),
-  );
-};
+export const getCharacterPortraitUrls = (characterId: string): Promise<PortraitUrlMap> =>
+  getCharacterImageUrls(characterId).then((images) => images.portraits);
+
+export const getCharacterAvatarUrls = (characterId: string): Promise<PortraitUrlMap> =>
+  getCharacterImageUrls(characterId).then((images) => images.avatars);
 
 export const getProfileImageUrls = async (profileId: string): Promise<{ portraitUrl?: string; avatarUrl?: string }> => {
   const entries = await listImageAssetEntries(`${RUNTIME_PROFILE_IMAGE_DIR}/${profileId}`);

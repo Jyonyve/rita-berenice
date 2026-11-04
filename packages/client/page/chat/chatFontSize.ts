@@ -21,7 +21,7 @@ export const readChatFontSize = (storage: Pick<Storage, 'getItem'> | undefined, 
     if (value === 'small') return 14;
     if (value === 'medium') return DEFAULT_CHAT_FONT_SIZE;
     if (value === 'large') return 18;
-    if (value === null || value === undefined || value.trim() === '') return DEFAULT_CHAT_FONT_SIZE;
+    if (value == undefined || value.trim() === '') return DEFAULT_CHAT_FONT_SIZE;
     const parsed = Number(value);
     return Number.isFinite(parsed) ? normalizeChatFontSize(parsed) : DEFAULT_CHAT_FONT_SIZE;
   } catch {

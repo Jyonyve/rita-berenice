@@ -77,10 +77,10 @@ export const useSessionApi = () => {
     },
     onSuccess: (_, variables) => {
       // Invalidate the specific session detail
-      queryClient.invalidateQueries({ queryKey: ['sessions', 'detail', variables.sessionId] });
+      queryClient.invalidateQueries({ queryKey: ['sessions', 'detail', 'getSession', variables.sessionId] });
 
       // Also invalidate all session lists since the "latest message" affects list ordering/preview
-      queryClient.invalidateQueries({ queryKey: ['sessions', 'list', userId] });
+      queryClient.invalidateQueries({ queryKey: ['sessions', 'list'] });
     },
   });
 
@@ -95,10 +95,10 @@ export const useSessionApi = () => {
     },
     onSuccess: (_, variables) => {
       // Invalidate the specific session detail
-      queryClient.invalidateQueries({ queryKey: ['sessions', 'detail', variables.sessionId] });
+      queryClient.invalidateQueries({ queryKey: ['sessions', 'detail', 'getSession', variables.sessionId] });
 
       // Also invalidate all session lists since the "latest message" affects list ordering/preview
-      queryClient.invalidateQueries({ queryKey: ['sessions', 'list', userId] });
+      queryClient.invalidateQueries({ queryKey: ['sessions', 'list'] });
     },
   });
 
@@ -112,8 +112,8 @@ export const useSessionApi = () => {
     },
     onSuccess: (_, variables) => {
       // Invalidate the specific session and all related lists
-      queryClient.invalidateQueries({ queryKey: ['sessions', 'detail', variables.sessionId] });
-      queryClient.invalidateQueries({ queryKey: ['sessions', 'list', userId] });
+      queryClient.invalidateQueries({ queryKey: ['sessions', 'detail', 'getSession', variables.sessionId] });
+      queryClient.invalidateQueries({ queryKey: ['sessions', 'list'] });
     },
   });
 
@@ -146,8 +146,19 @@ export const useSessionApi = () => {
       await apiClient.put(url, variables);
     },
     onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ queryKey: ['sessions', 'detail', variables.sessionId] });
-      queryClient.invalidateQueries({ queryKey: ['sessions', 'list', userId] });
+      queryClient.invalidateQueries({ queryKey: ['sessions', 'detail', 'getSession', variables.sessionId] });
+      queryClient.invalidateQueries({ queryKey: ['sessions', 'list'] });
+    },
+  });
+
+  const updateSessionTrackerPreset = useMutation<void, Error, { sessionId: string; trackerPresetId?: string }>({
+    mutationFn: async (variables) => {
+      const url = genApiUrl(MODULE_NAME, 'updateSessionTrackerPreset');
+      await apiClient.put(url, variables);
+    },
+    onSuccess: (_, variables) => {
+      queryClient.invalidateQueries({ queryKey: ['sessions', 'detail', 'getSession', variables.sessionId] });
+      queryClient.invalidateQueries({ queryKey: ['sessions', 'list'] });
     },
   });
 
@@ -164,7 +175,7 @@ export const useSessionApi = () => {
       queryClient.invalidateQueries({
         queryKey: ['sessions', 'detail', variables.sessionInfo.sessionId],
       });
-      queryClient.invalidateQueries({ queryKey: ['sessions', 'list', userId] });
+      queryClient.invalidateQueries({ queryKey: ['sessions', 'list'] });
     },
   });
 
@@ -178,6 +189,7 @@ export const useSessionApi = () => {
     updateSessionUserNote: updateSessionUserNote.mutateAsync,
     updateSessionTitle: updateSessionTitle.mutateAsync,
     updateSessionContentPolicy: updateSessionContentPolicy.mutateAsync,
+    updateSessionTrackerPreset: updateSessionTrackerPreset.mutateAsync,
     getSessionsByUserIdAndCharacterId,
   };
 };

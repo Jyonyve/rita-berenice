@@ -6,6 +6,7 @@ import {
   type DocumentDraftUpdate,
   type DocumentInfo,
 } from '@rita-berenice/shared/domain';
+import { DOCUMENT_STATUSES } from '@rita-berenice/shared/domain';
 import { buildDocumentId } from '@rita-berenice/shared/util';
 import { getDatabase } from '../db/postgresClient.js';
 import { documents } from '../db/schema.js';
@@ -42,12 +43,47 @@ export type CreateDocumentDraftInput = Pick<
 
 const normalizeDocumentInfo = (document: DocumentInfo): DocumentInfo => documentInfoSchema.parse(document);
 
+/**
+ * The fields that exist BOTH as a real column and as a key inside the `data` JSONB, where the column is
+ * authoritative.
+ *
+ * Retrieval eligibility, `lockCurrentEmbeddingSource`, `queryApproved`, and the embedding predicate all
+ * read `retrieval_enabled` and `status` from the columns. A read path that returns the JSONB copy
+ * instead can therefore report a value that contradicts the one retrieval actually uses. That is not
+ * theoretical: a production draft row had `retrieval_enabled = false` in the column and
+ * `data.retrievalEnabled = true`, so the documents API told a client the draft was retrievable when no
+ * query could ever return it. Every read overlays these from the row.
+ */
+/**
+ * Parses the JSONB payload and then overlays the authoritative column values, so the returned shape is
+ * what the rest of the system actually acts on rather than a possibly-stale copy of it.
+ */
+export const toAuthoritativeDocumentInfo = (row: {
+  data: DocumentInfo;
+  // The `status` column is plain text with no enum type, so it is validated rather than asserted. An
+  // unrecognised value must not silently become a retrievable document.
+  status: string;
+  retrievalEnabled: boolean;
+}): DocumentInfo => {
+  const parsed = normalizeDocumentInfo(row.data);
+  // The column is plain text, so an unrecognised value is a hard error rather than a document that
+  // silently fails the eligibility check with no explanation.
+  if (!(DOCUMENT_STATUSES as readonly string[]).includes(row.status)) {
+    throw new ApiError(500, `Document status '${row.status}' is not a recognised document status.`);
+  }
+  return {
+    ...parsed,
+    status: row.status as DocumentInfo['status'],
+    retrievalEnabled: row.retrievalEnabled,
+  };
+};
+
 const getOwnedDocument = async (documentId: string, userId: string): Promise<DocumentInfo> => {
   const row = await getDatabase().query.documents.findFirst({
     where: and(eq(documents.documentId, documentId), eq(documents.userId, userId)),
   });
   if (!row) throw new ApiError(404, `Document '${documentId}' was not found.`);
-  return normalizeDocumentInfo(row.data);
+  return toAuthoritativeDocumentInfo(row);
 };
 
 export const documentToEmbeddingContent = (document: DocumentInfo): string =>
@@ -66,6 +102,20 @@ export const documentToEmbeddingContent = (document: DocumentInfo): string =>
   ]
     .filter((line): line is string => line !== undefined)
     .join('\n');
+
+export const buildDocumentDraft = (
+  input: CreateDocumentDraftInput,
+  documentId = buildDocumentId(input.sessionId),
+  now = new Date().toISOString(),
+): DocumentInfo => ({
+  ...input,
+  documentId,
+  status: 'draft',
+  retrievalEnabled: input.retrievalEnabled,
+  revision: 1,
+  createdAt: now,
+  updatedAt: now,
+});
 
 export const applyDocumentDraftUpdate = (
   document: DocumentInfo,
@@ -88,7 +138,11 @@ export const applyDocumentDraftUpdate = (
     ...(input.viewpoint !== undefined ? { viewpoint: input.viewpoint || undefined } : {}),
     ...(input.claimMode !== undefined ? { claimMode: input.claimMode } : {}),
     ...(input.eventKey !== undefined ? { eventKey: input.eventKey || undefined } : {}),
-    ...(input.timelineOrder !== undefined ? { timelineOrder: input.timelineOrder ?? undefined } : {}),
+    ...(input.clearTimelineOrder
+      ? { timelineOrder: undefined }
+      : input.timelineOrder !== undefined
+        ? { timelineOrder: input.timelineOrder }
+        : {}),
     ...(input.inWorldTime !== undefined ? { inWorldTime: input.inWorldTime || undefined } : {}),
     ...(input.retrievalEnabled !== undefined ? { retrievalEnabled: input.retrievalEnabled } : {}),
     revision: document.revision + 1,
@@ -225,15 +279,7 @@ export const hydrateEligibleDocuments = (
 export const documentStore = {
   createDraft: async (input: CreateDocumentDraftInput): Promise<DocumentInfo> => {
     const now = new Date().toISOString();
-    const document: DocumentInfo = {
-      ...input,
-      documentId: buildDocumentId(input.sessionId),
-      status: 'draft',
-      retrievalEnabled: input.retrievalEnabled,
-      revision: 1,
-      createdAt: now,
-      updatedAt: now,
-    };
+    const document = buildDocumentDraft(input, buildDocumentId(input.sessionId), now);
     await getDatabase().insert(documents).values({
       documentId: document.documentId,
       userId: document.userId,
@@ -253,11 +299,15 @@ export const documentStore = {
 
   getDocumentsBySession: async (sessionId: string, userId: string): Promise<DocumentInfo[]> => {
     const rows = await getDatabase()
-      .select({ data: documents.data })
+      .select({
+        data: documents.data,
+        status: documents.status,
+        retrievalEnabled: documents.retrievalEnabled,
+      })
       .from(documents)
       .where(and(eq(documents.sessionId, sessionId), eq(documents.userId, userId)))
       .orderBy(desc(documents.updatedAt));
-    return rows.map((row) => normalizeDocumentInfo(row.data));
+    return rows.map(toAuthoritativeDocumentInfo);
   },
 
   queryApproved: async (
@@ -368,14 +418,22 @@ export const documentStore = {
         data: approved,
         updatedAt: now,
       })
-      .where(and(eq(documents.documentId, documentId), eq(documents.userId, userId), eq(documents.status, 'draft')))
+      .where(
+        and(
+          eq(documents.documentId, documentId),
+          eq(documents.userId, userId),
+          eq(documents.status, 'draft'),
+          sql`(${documents.data}->>'revision')::integer = ${current.revision}`,
+        ),
+      )
       .returning({ data: documents.data });
     if (!rows[0]) throw new ApiError(409, 'The document is no longer awaiting approval.');
 
     if (approved.retrievalEnabled)
-      embeddingJobService.enqueue({
+      await embeddingJobService.enqueue({
         sourceType: 'document',
         sourceId: documentId,
+        expectedSourceUpdatedAt: now,
         contentType: 'in-world-document',
         userId,
         characterId: approved.characterId,
@@ -389,7 +447,7 @@ export const documentStore = {
           viewpoint: approved.viewpoint ?? null,
           claimMode: approved.claimMode ?? 'unknown',
           eventKey: approved.eventKey ?? null,
-          timelineOrder: approved.timelineOrder ?? null,
+          ...(approved.timelineOrder !== undefined ? { timelineOrder: approved.timelineOrder } : {}),
           inWorldTime: approved.inWorldTime ?? null,
         },
       });
@@ -404,14 +462,22 @@ export const documentStore = {
     const rows = await getDatabase()
       .update(documents)
       .set({ retrievalEnabled: enabled, data: updated, updatedAt: now })
-      .where(and(eq(documents.documentId, documentId), eq(documents.userId, userId), eq(documents.status, 'approved')))
+      .where(
+        and(
+          eq(documents.documentId, documentId),
+          eq(documents.userId, userId),
+          eq(documents.status, 'approved'),
+          sql`(${documents.data}->>'revision')::integer = ${current.revision}`,
+        ),
+      )
       .returning({ data: documents.data });
     if (!rows[0]) throw new ApiError(409, 'The document retrieval setting changed concurrently.');
 
     if (enabled) {
-      embeddingJobService.enqueue({
+      await embeddingJobService.enqueue({
         sourceType: 'document',
         sourceId: documentId,
+        expectedSourceUpdatedAt: now,
         contentType: 'in-world-document',
         userId,
         characterId: updated.characterId,
@@ -425,7 +491,7 @@ export const documentStore = {
           viewpoint: updated.viewpoint ?? null,
           claimMode: updated.claimMode ?? 'unknown',
           eventKey: updated.eventKey ?? null,
-          timelineOrder: updated.timelineOrder ?? null,
+          ...(updated.timelineOrder !== undefined ? { timelineOrder: updated.timelineOrder } : {}),
           inWorldTime: updated.inWorldTime ?? null,
         },
       });
@@ -441,10 +507,19 @@ export const documentStore = {
     const now = new Date().toISOString();
     const archived = applyDocumentArchive(current, now);
     if (archived === current) return current;
-    await getDatabase()
+    const rows = await getDatabase()
       .update(documents)
       .set({ status: 'archived', retrievalEnabled: false, data: archived, updatedAt: now })
-      .where(and(eq(documents.documentId, documentId), eq(documents.userId, userId)));
+      .where(
+        and(
+          eq(documents.documentId, documentId),
+          eq(documents.userId, userId),
+          eq(documents.status, current.status),
+          sql`(${documents.data}->>'revision')::integer = ${current.revision}`,
+        ),
+      )
+      .returning({ documentId: documents.documentId });
+    if (!rows.length) throw new ApiError(409, 'The document changed concurrently. Reload it before archiving.');
     embeddingJobService.invalidate({ sourceType: 'document', sourceId: documentId });
     await deleteMemoryEmbeddings('document', documentId);
     return archived;

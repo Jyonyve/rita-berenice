@@ -11,10 +11,11 @@ import {
   validateSequenceRule,
   validateServiceId,
 } from '../util/routeHelpers.js';
-import { ApiError, ChatTurn } from '@rita-berenice/shared/domain';
-import { buildChatTurnId } from '@rita-berenice/shared/util';
+import { ApiError, ChatTurn, ChatTurnCdo } from '@rita-berenice/shared/domain';
+import { buildChatTurnId, createBasicChatTurn } from '@rita-berenice/shared/util';
 import { assertOwnedSession, getSessionUserId } from '../util/authUtils.js';
-import { UpdateChatTurnBodySchema } from '../util/schemaUtils.js';
+import { ChatTurnCdoSchema, UpdateChatTurnBodySchema } from '../util/schemaUtils.js';
+import { hasUnchangedNarrativeEntries, preserveTrackerAfterEdit } from '../util/trackerEditUtils.js';
 
 const router: Router = express.Router();
 router.use(verifySession());
@@ -32,15 +33,17 @@ const collectionType = RESOURCES.CHAT;
 router.post(
   genRoutePattern('storeChatTurn'),
   asyncHandler(async (req: Request, res: Response): Promise<void> => {
-    validateServiceId(req.body.sessionId, collectionType);
-    const requiredFields: (keyof ChatTurn)[] = ['sessionId', 'sequence', 'request', 'response'];
-    validateRequestData(req.body, 'body', requiredFields);
-    const session = await assertOwnedSession(req, req.body.sessionId);
-    req.body.userId = getSessionUserId(req);
-    req.body.characterId = session.characterId;
-    req.body.profileId = session.profileId;
-
-    const response = await chatStore.storeChatTurn(req.body);
+    const parsed = ChatTurnCdoSchema.safeParse({ ...req.body, userId: getSessionUserId(req) });
+    if (!parsed.success) throw new ApiError(400, 'Invalid chat turn.', undefined, parsed.error.flatten());
+    const session = await assertOwnedSession(req, parsed.data.sessionId);
+    const turn = createBasicChatTurn({
+      ...parsed.data,
+      characterId: session.characterId,
+      profileId: session.profileId,
+    } as unknown as ChatTurnCdo);
+    const existing = (await chatStore.getChatTurn(turn.chatTurnId)).chatTurns[0];
+    if (existing) throw new ApiError(409, 'This turn already exists. Use the edit endpoint to update it.');
+    const response = await chatStore.storeChatTurn(turn, { insertOnly: true });
     res.status(201).json(response);
   }),
 );
@@ -132,6 +135,20 @@ router.patch(
 
     const chatTurnId = buildChatTurnId(sessionId, sequence);
     const updates = parsedBody.data as unknown as Partial<Pick<ChatTurn, 'request' | 'response'>>;
+    const existing = (await chatStore.getChatTurnBySequence(sessionId, sequence)).chatTurns[0];
+    if (!existing) throw new ApiError(404, `Chat turn at sequence ${sequence} not found.`);
+    const tracker = updates.response
+      ? preserveTrackerAfterEdit(existing.response, updates.response)
+      : existing.response.tracker;
+    if (hasUnchangedNarrativeEntries(existing, updates)) {
+      if (JSON.stringify(tracker) !== JSON.stringify(existing.response.tracker)) {
+        await chatStore.updateChatTurnTracker(existing.chatTurnId, existing.updatedAt, tracker);
+      }
+      res.status(200).json({ chatTurnId: existing.chatTurnId });
+      return;
+    }
+    if (updates.response) updates.response = { ...existing.response, entries: updates.response.entries, tracker };
+    if (updates.request) updates.request = { ...existing.request, entries: updates.request.entries };
     const response = await chatStore.updateChatTurn(chatTurnId, updates);
     res.status(200).json(response);
   }),

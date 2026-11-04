@@ -1,10 +1,24 @@
-import { and, asc, desc, eq, gte, inArray, lt } from 'drizzle-orm';
+import { invalidateFactualRecaps } from './factualRecapInvalidation.js';
+import { recapStore } from './recapStore.js';
+import { and, asc, desc, eq, gte, inArray, lt, sql } from 'drizzle-orm';
 import { ChatResponse, Metadata } from '@rita-berenice/shared/api';
-import { ApiError, ChatTurn, DisplayTurn } from '@rita-berenice/shared/domain';
-import { chatTurnToMetadata, isResponseEditAllowed, serializeChatEntries } from '@rita-berenice/shared/util';
+import { ApiError, ChatTurn, ChatTurnCdo, DisplayTurn } from '@rita-berenice/shared/domain';
+import {
+  chatTurnToMetadata,
+  createBasicChatTurn,
+  isResponseEditAllowed,
+  serializeChatEntries,
+} from '@rita-berenice/shared/util';
 import { DEFAULT_LOADING_BATCH_TURN_COUNT, RECENT_CHAT_TURN } from '@rita-berenice/shared/config';
 import { getDatabase } from '../db/postgresClient.js';
-import { chatTurns as chatTurnTable, memoryEmbeddings } from '../db/schema.js';
+import {
+  chatTurns as chatTurnTable,
+  memoryEmbeddings,
+  finalizationJobs,
+  backgroundJobs,
+  recapEditIntents,
+  sessions,
+} from '../db/schema.js';
 import {
   deleteMemoryEmbeddings,
   QueryEmbeddingCache,
@@ -17,6 +31,14 @@ import { RagTraceContext } from '../util/ragTraceUtils.js';
 import { FilterCriteria } from '../util/schemaUtils.js';
 
 const emptyResponse = (): ChatResponse => ({ chatTurns: [], displayTurns: [] });
+
+const resumeInvalidatedRelationshipRecaps = (): void => {
+  // The source transaction already persisted the generation/range. Scheduling is deliberately
+  // best-effort: a process exit or enqueue failure is recovered from that durable state at startup.
+  void import('../service/relationshipRecapGenerationService.js')
+    .then(({ relationshipRecapJobService }) => relationshipRecapJobService.resumePendingJobs())
+    .catch(() => undefined);
+};
 
 export const orderRecentChatTurnsForPrompt = (turnsDescending: ChatTurn[]): ChatTurn[] =>
   [...turnsDescending].reverse();
@@ -68,40 +90,135 @@ const toResponse = (items: ChatTurn[], displayOnly = false): ChatResponse => ({
 
 export interface StoreChatTurnOptions {
   enqueueEmbedding?: boolean;
+  insertOnly?: boolean;
+  expectedUpdatedAt?: string;
+  invalidateRecaps?: boolean;
+  deactivateExistingEmbedding?: boolean;
+  /** Preserve auxiliary response tracker edits that do not change the narrative source version. */
+  preserveTracker?: boolean;
 }
 
 const upsertTurn = async (turn: ChatTurn, options: StoreChatTurnOptions = {}): Promise<void> => {
   const now = new Date().toISOString();
-  await getDatabase()
-    .insert(chatTurnTable)
-    .values({
-      chatTurnId: turn.chatTurnId,
-      sessionId: turn.sessionId,
-      characterId: turn.characterId,
-      profileId: turn.profileId,
-      userId: turn.userId,
-      sequence: turn.sequence,
-      data: turn,
-      createdAt: turn.createdAt || now,
-      updatedAt: turn.updatedAt || now,
-    })
-    .onConflictDoUpdate({
-      target: chatTurnTable.chatTurnId,
-      set: {
-        sessionId: turn.sessionId,
-        characterId: turn.characterId,
-        profileId: turn.profileId,
-        userId: turn.userId,
-        sequence: turn.sequence,
-        data: turn,
-        updatedAt: turn.updatedAt || now,
-      },
+  const values = {
+    chatTurnId: turn.chatTurnId,
+    sessionId: turn.sessionId,
+    characterId: turn.characterId,
+    profileId: turn.profileId,
+    userId: turn.userId,
+    sequence: turn.sequence,
+    data: turn,
+    createdAt: turn.createdAt || now,
+    updatedAt: turn.updatedAt || now,
+  };
+  if (options.expectedUpdatedAt) {
+    await getDatabase().transaction(async (tx) => {
+      // Common lock order with assessment publication: session, source, intent.
+      // This also fences insertion/removal of a predecessor that did not exist at read time.
+      await tx
+        .select({ id: sessions.sessionId })
+        .from(sessions)
+        .where(eq(sessions.sessionId, turn.sessionId))
+        .for('update');
+      let turnToStore = turn;
+      if (options.preserveTracker) {
+        const [current] = await tx
+          .select({ data: chatTurnTable.data })
+          .from(chatTurnTable)
+          .where(and(eq(chatTurnTable.chatTurnId, turn.chatTurnId), eq(chatTurnTable.userId, turn.userId)))
+          .for('update');
+        if (current?.data.response.tracker) {
+          turnToStore = {
+            ...turn,
+            response: { ...turn.response, tracker: current.data.response.tracker },
+          };
+        }
+      }
+      const rows = await tx
+        .update(chatTurnTable)
+        .set({ data: turnToStore, updatedAt: values.updatedAt })
+        .where(
+          and(
+            eq(chatTurnTable.chatTurnId, turn.chatTurnId),
+            eq(chatTurnTable.userId, turn.userId),
+            eq(chatTurnTable.updatedAt, options.expectedUpdatedAt!),
+          ),
+        )
+        .returning({ id: chatTurnTable.chatTurnId });
+      if (!rows.length) throw new ApiError(409, 'Chat turn changed or was deleted while processing.');
+      if (options.invalidateRecaps) {
+        const windowStart = Math.floor(turn.sequence / 4) * 4;
+        const editedSources = { [turn.chatTurnId]: values.updatedAt };
+        await tx
+          .insert(recapEditIntents)
+          .values({
+            sessionId: turn.sessionId,
+            userId: turn.userId,
+            windowStart,
+            windowEnd: windowStart + 3,
+            editedSources,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: [recapEditIntents.sessionId, recapEditIntents.windowStart],
+            set: {
+              revision: sql`${recapEditIntents.revision} + 1`,
+              editedSources: sql`${recapEditIntents.editedSources} || ${JSON.stringify(editedSources)}::jsonb`,
+              status: 'awaiting_finalization',
+              updatedAt: now,
+            },
+          });
+        await invalidateFactualRecaps(tx, turn.sessionId, turn.sequence, turn.sequence);
+        await recapStore.invalidateRelationshipRecaps(tx, turn.sessionId, turn.userId, turn.sequence);
+        await tx.delete(finalizationJobs).where(eq(finalizationJobs.jobId, turn.chatTurnId));
+        // Persist the refinalization handoff with the raw edit. A crash before the
+        // route's enqueue must not leave the local intent permanently unready.
+        await tx.insert(finalizationJobs).values({
+          jobId: turn.chatTurnId,
+          sessionId: turn.sessionId,
+          sequence: turn.sequence,
+          status: 'queued',
+          input: {
+            sessionId: turn.sessionId,
+            userId: turn.userId,
+            sequence: turn.sequence,
+            request: turn.request,
+            response: turn.response,
+            sourceVersion: values.updatedAt,
+          } satisfies ChatTurnCdo & { sourceVersion: string },
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      if (options.deactivateExistingEmbedding) {
+        await tx
+          .update(memoryEmbeddings)
+          .set({ active: false, updatedAt: values.updatedAt })
+          .where(and(eq(memoryEmbeddings.sourceType, 'chat'), eq(memoryEmbeddings.sourceId, turn.chatTurnId)));
+      }
     });
+    if (options.invalidateRecaps) resumeInvalidatedRelationshipRecaps();
+  } else if (options.insertOnly) {
+    await getDatabase().insert(chatTurnTable).values(values).onConflictDoNothing();
+  } else {
+    const rows = await getDatabase()
+      .insert(chatTurnTable)
+      .values(values)
+      .onConflictDoUpdate({
+        target: chatTurnTable.chatTurnId,
+        setWhere: and(eq(chatTurnTable.userId, turn.userId), eq(chatTurnTable.sessionId, turn.sessionId)),
+        set: { ...values, createdAt: undefined },
+      })
+      .returning({ id: chatTurnTable.chatTurnId });
+    if (!rows.length) throw new ApiError(403, 'Chat turn belongs to another session or user.');
+  }
   if (options.enqueueEmbedding === false) return;
 
-  embeddingJobService.enqueue({
+  await embeddingJobService.enqueue({
     sourceType: 'chat',
     sourceId: turn.chatTurnId,
+    expectedSourceUpdatedAt: turn.updatedAt,
     userId: turn.userId,
     characterId: turn.characterId,
     sessionId: turn.sessionId,
@@ -293,13 +410,49 @@ export const chatStore = {
       }
     }
 
-    const updatedTurn: ChatTurn = {
+    const updatedTurn = createBasicChatTurn({
       ...existing.data,
       request: updates.request ?? existing.data.request,
       response: updates.response ?? existing.data.response,
-      updatedAt: new Date().toISOString(),
-    };
-    await upsertTurn(updatedTurn);
+    } as ChatTurnCdo);
+    updatedTurn.createdAt = existing.data.createdAt;
+    updatedTurn.updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString();
+    await upsertTurn(updatedTurn, {
+      expectedUpdatedAt: existing.updatedAt,
+      invalidateRecaps: true,
+      deactivateExistingEmbedding: true,
+      enqueueEmbedding: false,
+    });
+    const { finalizationJobService } = await import('../service/finalizationJobService.js');
+    finalizationJobService.invalidate(updatedTurn.sessionId, updatedTurn.sequence);
+    await finalizationJobService.enqueue(updatedTurn);
+    return { chatTurnId };
+  },
+
+  /** Persist only auxiliary tracker corrections without changing source timestamps or embeddings. */
+  updateChatTurnTracker: async (
+    chatTurnId: string,
+    expectedUpdatedAt: string,
+    tracker: ChatTurn['response']['tracker'],
+  ): Promise<{ chatTurnId: string }> => {
+    if (!tracker) throw new ApiError(400, 'A tracker value is required.');
+    const rows = await getDatabase()
+      .update(chatTurnTable)
+      // Update only the JSON leaf in SQL, so a correction waiting behind finalization
+      // applies to the newly enriched row instead of writing a stale full-turn snapshot.
+      .set({
+        data: sql`jsonb_set(${chatTurnTable.data}, '{response,tracker}', ${JSON.stringify(tracker)}::jsonb, true)`,
+      })
+      .where(and(eq(chatTurnTable.chatTurnId, chatTurnId), eq(chatTurnTable.updatedAt, expectedUpdatedAt)))
+      .returning({ id: chatTurnTable.chatTurnId });
+    if (!rows.length) {
+      const exists = await getDatabase().query.chatTurns.findFirst({
+        where: eq(chatTurnTable.chatTurnId, chatTurnId),
+        columns: { chatTurnId: true },
+      });
+      if (!exists) throw new ApiError(404, `Chat turn ${chatTurnId} not found.`);
+      throw new ApiError(409, 'The turn changed. Reload before editing.');
+    }
     return { chatTurnId };
   },
 
@@ -317,13 +470,28 @@ export const chatStore = {
    */
   deleteChatTurnsFromSequence: async (sessionId: string, fromSequence: number): Promise<{ deletedCount: number }> => {
     const deletedChatTurnIds = await getDatabase().transaction(async (tx) => {
+      await tx.select({ id: sessions.sessionId }).from(sessions).where(eq(sessions.sessionId, sessionId)).for('update');
       const targets = await tx
-        .select({ chatTurnId: chatTurnTable.chatTurnId })
+        .select({ chatTurnId: chatTurnTable.chatTurnId, userId: chatTurnTable.userId })
         .from(chatTurnTable)
-        .where(and(eq(chatTurnTable.sessionId, sessionId), gte(chatTurnTable.sequence, fromSequence)));
+        .where(and(eq(chatTurnTable.sessionId, sessionId), gte(chatTurnTable.sequence, fromSequence)))
+        .for('update');
       const chatTurnIds = targets.map((target) => target.chatTurnId);
 
       if (chatTurnIds.length) {
+        await invalidateFactualRecaps(tx, sessionId, fromSequence);
+        await recapStore.invalidateRelationshipRecapsForDeletion(tx, sessionId, targets[0]!.userId, fromSequence);
+        await tx
+          .delete(recapEditIntents)
+          .where(and(eq(recapEditIntents.sessionId, sessionId), gte(recapEditIntents.windowEnd, fromSequence)));
+        await tx.delete(finalizationJobs).where(inArray(finalizationJobs.jobId, chatTurnIds));
+        await tx.delete(backgroundJobs).where(sql`
+          (${backgroundJobs.kind} = 'embedding' and ${backgroundJobs.input}->>'sourceType' = 'chat'
+            and ${backgroundJobs.input}->>'sourceId' in ${chatTurnIds})
+          or (${backgroundJobs.kind} in ('factual-recap', 'relationship-recap') and exists (
+            select 1 from jsonb_array_elements(${backgroundJobs.input}->'turns') turn
+            where turn->>'sessionId' = ${sessionId} and (turn->>'sequence')::integer >= ${fromSequence}
+          ))`);
         await tx
           .delete(memoryEmbeddings)
           .where(and(eq(memoryEmbeddings.sourceType, 'chat'), inArray(memoryEmbeddings.sourceId, chatTurnIds)));
@@ -336,6 +504,7 @@ export const chatStore = {
     for (const chatTurnId of deletedChatTurnIds) {
       embeddingJobService.invalidate({ sourceType: 'chat', sourceId: chatTurnId });
     }
+    if (deletedChatTurnIds.length) resumeInvalidatedRelationshipRecaps();
     return { deletedCount: deletedChatTurnIds.length };
   },
 

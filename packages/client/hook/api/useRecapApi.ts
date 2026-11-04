@@ -36,7 +36,7 @@ export const useRecapApi = () => {
    */
   const getRecapsBySessionId = (
     sessionId: string,
-    type: typeof METADATA_TYPES.RECAP | typeof METADATA_TYPES.RELATIONSHIP,
+    type: typeof METADATA_TYPES.RECAP | typeof METADATA_TYPES.RELATIONSHIP | typeof METADATA_TYPES.SUMMARY,
   ) =>
     useQuery<RecapInfo[], Error>({
       queryKey: ['recaps', 'list', 'getRecapsBySessionId', sessionId, type], // Hierarchical structure

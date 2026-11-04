@@ -7,6 +7,49 @@ type LanguageMap = Record<LangCode, string>;
 // The outer record now uses this dynamic LanguageMap type.
 
 export const LANG_KEYS = {
+  API_KEY_CONFIGURED: 'API_KEY_CONFIGURED',
+  API_KEY_NOT_CONFIGURED: 'API_KEY_NOT_CONFIGURED',
+  API_KEY_REPLACE_GUIDANCE: 'API_KEY_REPLACE_GUIDANCE',
+  DOCUMENT_BATCH_ACCEPTED: 'DOCUMENT_BATCH_ACCEPTED',
+  DOCUMENT_BATCH_COMPLETED: 'DOCUMENT_BATCH_COMPLETED',
+  DOCUMENT_BATCH_FAILED: 'DOCUMENT_BATCH_FAILED',
+  DOCUMENT_BATCH_PARTIAL: 'DOCUMENT_BATCH_PARTIAL',
+  DOCUMENT_BATCH_IN_PROGRESS: 'DOCUMENT_BATCH_IN_PROGRESS',
+  DOCUMENT_BATCH_SUBMISSION_UNKNOWN: 'DOCUMENT_BATCH_SUBMISSION_UNKNOWN',
+  DOCUMENT_BATCH_UNSUPPORTED_PROVIDER: 'DOCUMENT_BATCH_UNSUPPORTED_PROVIDER',
+  DOCUMENT_BATCH_PROVIDER_REJECTED: 'DOCUMENT_BATCH_PROVIDER_REJECTED',
+  DOCUMENT_BATCH_RECONCILE: 'DOCUMENT_BATCH_RECONCILE',
+  DOCUMENT_FAILURE_HISTORY: 'DOCUMENT_FAILURE_HISTORY',
+  DOCUMENT_FAILURE_HISTORY_SHORT: 'DOCUMENT_FAILURE_HISTORY_SHORT',
+  DOCUMENT_FAILURE_HISTORY_TITLE: 'DOCUMENT_FAILURE_HISTORY_TITLE',
+  DOCUMENT_FAILURE_HISTORY_EMPTY: 'DOCUMENT_FAILURE_HISTORY_EMPTY',
+  DOCUMENT_FAILURE_HISTORY_LOADING: 'DOCUMENT_FAILURE_HISTORY_LOADING',
+  DOCUMENT_FAILURE_HISTORY_ERROR: 'DOCUMENT_FAILURE_HISTORY_ERROR',
+  DOCUMENT_FAILURE_HISTORY_MORE: 'DOCUMENT_FAILURE_HISTORY_MORE',
+  DOCUMENT_FAILURE_HISTORY_ACK: 'DOCUMENT_FAILURE_HISTORY_ACK',
+  DOCUMENT_FAILURE_HISTORY_ACKED: 'DOCUMENT_FAILURE_HISTORY_ACKED',
+  DOCUMENT_FAILURE_HISTORY_REQUEST: 'DOCUMENT_FAILURE_HISTORY_REQUEST',
+  DOCUMENT_FAILURE_HISTORY_MODEL: 'DOCUMENT_FAILURE_HISTORY_MODEL',
+  DOCUMENT_FAILURE_HISTORY_TIME: 'DOCUMENT_FAILURE_HISTORY_TIME',
+  DOCUMENT_FAILURE_HISTORY_STATUS: 'DOCUMENT_FAILURE_HISTORY_STATUS',
+  DOCUMENT_FAILURE_HISTORY_STATUS_FAILED: 'DOCUMENT_FAILURE_HISTORY_STATUS_FAILED',
+  DOCUMENT_FAILURE_HISTORY_STATUS_PARTIAL: 'DOCUMENT_FAILURE_HISTORY_STATUS_PARTIAL',
+  DOCUMENT_FAILURE_HISTORY_DETAIL: 'DOCUMENT_FAILURE_HISTORY_DETAIL',
+  DOCUMENT_FAILURE_HISTORY_ACK_ERROR: 'DOCUMENT_FAILURE_HISTORY_ACK_ERROR',
+  DOCUMENT_FAILURE_KIND_PROVIDER_REJECTED: 'DOCUMENT_FAILURE_KIND_PROVIDER_REJECTED',
+  DOCUMENT_FAILURE_KIND_PROVIDER_TERMINAL: 'DOCUMENT_FAILURE_KIND_PROVIDER_TERMINAL',
+  DOCUMENT_FAILURE_KIND_INVALID_OUTPUT: 'DOCUMENT_FAILURE_KIND_INVALID_OUTPUT',
+  DOCUMENT_FAILURE_KIND_MISSING_RESULT: 'DOCUMENT_FAILURE_KIND_MISSING_RESULT',
+  DOCUMENT_FAILURE_KIND_SOURCE_STALE: 'DOCUMENT_FAILURE_KIND_SOURCE_STALE',
+  DOCUMENT_FAILURE_KIND_SUBMISSION_UNKNOWN: 'DOCUMENT_FAILURE_KIND_SUBMISSION_UNKNOWN',
+  DOCUMENT_FAILURE_KIND_OTHER: 'DOCUMENT_FAILURE_KIND_OTHER',
+  CLOSE: 'CLOSE',
+  RESPONSE_PREPARING: 'RESPONSE_PREPARING',
+  MEMORIES_RECALLING: 'MEMORIES_RECALLING',
+  RESPONSE_WRITING: 'RESPONSE_WRITING',
+  RESPONSE_SAVING: 'RESPONSE_SAVING',
+  JUMP_TO_LATEST_MESSAGE: 'JUMP_TO_LATEST_MESSAGE',
+
   STATIC_SESSION_DISABLE: 'STATIC_SESSION_DISABLE',
   STATIC_SENDING_DISABLE: 'STATIC_SENDING_DISABLE',
   SESSIONS_WITH_CHARACTER: 'SESSIONS_WITH_CHARACTER',
@@ -45,6 +88,20 @@ export const LANG_KEYS = {
   TURN_ENRICHMENT_FAILED: 'TURN_ENRICHMENT_FAILED',
   RESPONSE_LENGTH_LIMITED: 'RESPONSE_LENGTH_LIMITED',
   CONTINUE_RESPONSE: 'CONTINUE_RESPONSE',
+  CONTINUE_ACTION_LABEL: 'CONTINUE_ACTION_LABEL',
+  CONTINUE_ASK: 'CONTINUE_ASK',
+  CREATE_TEMP_TURN: 'CREATE_TEMP_TURN',
+  REROLL_NOTE_LABEL: 'REROLL_NOTE_LABEL',
+  REROLL_NOTE_PLACEHOLDER: 'REROLL_NOTE_PLACEHOLDER',
+  REROLL_NOTE_HELP: 'REROLL_NOTE_HELP',
+  REROLL_WITH_NOTE: 'REROLL_WITH_NOTE',
+  REQUEST_EDITOR_PLACEHOLDER: 'REQUEST_EDITOR_PLACEHOLDER',
+  CONTINUE_COMMAND_TEXT: 'CONTINUE_COMMAND_TEXT',
+  TEMP_TURN_SAVE_FAILED: 'TEMP_TURN_SAVE_FAILED',
+  REROLL_MISSING_CONTEXT: 'REROLL_MISSING_CONTEXT',
+  REROLL_FAILED: 'REROLL_FAILED',
+  CONTINUE_GENERATION_FAILED: 'CONTINUE_GENERATION_FAILED',
+  CONTINUE_STORY: 'CONTINUE_STORY',
   EDIT: 'EDIT',
   SAVE: 'SAVE',
   SAVE_ANYWAY: 'SAVE_ANYWAY',
@@ -131,8 +188,13 @@ export const LANG_KEYS = {
   LOADING_SESSION_SUMMARY: 'LOADING_SESSION_SUMMARY',
   SESSION_SUMMARY_LOAD_FAILED: 'SESSION_SUMMARY_LOAD_FAILED',
   FACTUAL_SUMMARY: 'FACTUAL_SUMMARY',
+  ROFAN_SUMMARY: 'ROFAN_SUMMARY',
+  ROFAN_SUMMARY_DESCRIPTION: 'ROFAN_SUMMARY_DESCRIPTION',
+  NO_ROFAN_SUMMARY: 'NO_ROFAN_SUMMARY',
   RELATIONSHIP_SUMMARY: 'RELATIONSHIP_SUMMARY',
   TURN_RANGE: 'TURN_RANGE',
+  RELATIONSHIP_STATE_AT: 'RELATIONSHIP_STATE_AT',
+  EVALUATION_WINDOW: 'EVALUATION_WINDOW',
   ADD_LORE: 'ADD_LORE',
   EDIT_LORE: 'EDIT_LORE',
   LORE_CATEGORY: 'LORE_CATEGORY',
@@ -214,6 +276,7 @@ export const LANG_KEYS = {
   SESSION_DOCUMENTS: 'SESSION_DOCUMENTS',
   BACK_TO_CONVERSATION: 'BACK_TO_CONVERSATION',
   NEW_DOCUMENT: 'NEW_DOCUMENT',
+  NEW_DOCUMENT_SHORT: 'NEW_DOCUMENT_SHORT',
   DOCUMENT_GENERATION_REQUEST: 'DOCUMENT_GENERATION_REQUEST',
   DOCUMENT_REWRITE_INSTRUCTION: 'DOCUMENT_REWRITE_INSTRUCTION',
   LAST_DOCUMENT_REQUEST: 'LAST_DOCUMENT_REQUEST',
@@ -277,11 +340,152 @@ export const LANG_KEYS = {
   CONFIRM_DELETE_CHAT_TURN: 'CONFIRM_DELETE_CHAT_TURN',
   DELETE_TEMP_TURN: 'DELETE_TEMP_TURN',
   CONFIRM_DELETE_TEMP_TURN: 'CONFIRM_DELETE_TEMP_TURN',
+
+  // --- Canonical term deletion confirmation (Term Manager) ---
+  //
+  // One screen was fully Korean while this confirmation flow was fully English, so a reviewer saw two
+  // languages on one dialog. These keys route every string that flow owns through the same catalog as the
+  // rest of the app, which is the only reason a screen can be translated rather than re-translated.
+  //
+  // `{name}`-style tokens are filled by `formatLang` in the client. They exist because these sentences
+  // report counts that only the plan knows; a catalog entry with no token would be a sentence this screen
+  // cannot say honestly.
+  TERM_DELETE_TITLE: 'TERM_DELETE_TITLE',
+  TERM_DELETE_STORED_SPELLING: 'TERM_DELETE_STORED_SPELLING',
+  TERM_DELETE_NO_STORED_SPELLING: 'TERM_DELETE_NO_STORED_SPELLING',
+  TERM_DELETE_SESSION_SCOPE_NOTE: 'TERM_DELETE_SESSION_SCOPE_NOTE',
+  TERM_DELETE_SAFETY_NOTICE: 'TERM_DELETE_SAFETY_NOTICE',
+  // --- The confirmation a reviewer actually reads ---
+  //
+  // Everything above this block describes *how* the delete works. Everything below it is what the dialog
+  // says before a person decides, and a non-developer has to be able to decide from that alone. The split
+  // is the reason the technical keys stay keys: none of them may appear in the default view.
+  //
+  // `{koreanTerm}` is quoted in the headline rather than followed by a josa. Korean particles agree with
+  // the last syllable of the word they follow, so a bare `{koreanTerm}을(를)` renders wrong for most terms;
+  // quoting the term sidesteps the problem without a per-syllable helper that no other screen has.
+  TERM_DELETE_CONFIRM_HEADLINE: 'TERM_DELETE_CONFIRM_HEADLINE',
+  TERM_DELETE_PREVIEWING_STATUS: 'TERM_DELETE_PREVIEWING_STATUS',
+  TERM_DELETE_ASSURANCE_CONVERSATIONS: 'TERM_DELETE_ASSURANCE_CONVERSATIONS',
+  TERM_DELETE_ASSURANCE_SEARCH_CLEANUP: 'TERM_DELETE_ASSURANCE_SEARCH_CLEANUP',
+  TERM_DELETE_ORDINARY_NOUN_ACK: 'TERM_DELETE_ORDINARY_NOUN_ACK',
+  TERM_DELETE_BLOCKED_HEADLINE: 'TERM_DELETE_BLOCKED_HEADLINE',
+  TERM_DELETE_DETAILS_TOGGLE: 'TERM_DELETE_DETAILS_TOGGLE',
+  TERM_DELETE_PREVIEW_FAILED_HEADLINE: 'TERM_DELETE_PREVIEW_FAILED_HEADLINE',
+  TERM_DELETE_STALE_HEADLINE: 'TERM_DELETE_STALE_HEADLINE',
+  TERM_DELETE_RECHECK_BUTTON: 'TERM_DELETE_RECHECK_BUTTON',
+  TERM_DELETE_APPLY_FAILED_HEADLINE: 'TERM_DELETE_APPLY_FAILED_HEADLINE',
+  TERM_DELETE_DESTRUCTIVE_BUTTON: 'TERM_DELETE_DESTRUCTIVE_BUTTON',
+
+  // --- Everything below is progressive disclosure: collapsed details, never the default view ---
+  TERM_DELETE_REMOVED_HEADING: 'TERM_DELETE_REMOVED_HEADING',
+  TERM_DELETE_REMOVED_ROW: 'TERM_DELETE_REMOVED_ROW',
+  TERM_DELETE_REMOVED_ROW_EMPTY: 'TERM_DELETE_REMOVED_ROW_EMPTY',
+  TERM_DELETE_REMOVED_SCOPE_NOTE: 'TERM_DELETE_REMOVED_SCOPE_NOTE',
+  TERM_DELETE_RETAINED_HEADING: 'TERM_DELETE_RETAINED_HEADING',
+  TERM_DELETE_RETAINED_ORIGINAL: 'TERM_DELETE_RETAINED_ORIGINAL',
+  TERM_DELETE_RETAINED_ORDINARY_NOUN: 'TERM_DELETE_RETAINED_ORDINARY_NOUN',
+  TERM_DELETE_RETAINED_ENUMERATED: 'TERM_DELETE_RETAINED_ENUMERATED',
+  TERM_DELETE_RETAINED_NOT_INVENTORIED: 'TERM_DELETE_RETAINED_NOT_INVENTORIED',
+  TERM_DELETE_RETAINED_NOT_INVENTORIED_SINGULAR: 'TERM_DELETE_RETAINED_NOT_INVENTORIED_SINGULAR',
+  TERM_DELETE_RETAINED_ALL_INVENTORIED: 'TERM_DELETE_RETAINED_ALL_INVENTORIED',
+  TERM_SCOPE_CHARACTER: 'TERM_SCOPE_CHARACTER',
+  TERM_SCOPE_SESSION: 'TERM_SCOPE_SESSION',
+  TERM_DELETE_SEARCH_INDEX_HEADING: 'TERM_DELETE_SEARCH_INDEX_HEADING',
+  TERM_DELETE_INDEX_NO_WORK: 'TERM_DELETE_INDEX_NO_WORK',
+  TERM_DELETE_INDEX_ROWS_DEACTIVATED: 'TERM_DELETE_INDEX_ROWS_DEACTIVATED',
+  TERM_DELETE_INDEX_ROWS_DEACTIVATED_SINGULAR: 'TERM_DELETE_INDEX_ROWS_DEACTIVATED_SINGULAR',
+  TERM_DELETE_INDEX_SOURCES_QUEUED: 'TERM_DELETE_INDEX_SOURCES_QUEUED',
+  TERM_DELETE_INDEX_SOURCES_QUEUED_SINGULAR: 'TERM_DELETE_INDEX_SOURCES_QUEUED_SINGULAR',
+  TERM_DELETE_INDEX_CLAUSE_JOIN: 'TERM_DELETE_INDEX_CLAUSE_JOIN',
+  TERM_DELETE_INDEX_REBUILD_NOTE: 'TERM_DELETE_INDEX_REBUILD_NOTE',
+  TERM_DELETE_PROVENANCE_LINEAGE_PROVEN: 'TERM_DELETE_PROVENANCE_LINEAGE_PROVEN',
+  TERM_DELETE_PROVENANCE_SCOPE_INFERRED: 'TERM_DELETE_PROVENANCE_SCOPE_INFERRED',
+  TERM_DELETE_PROVENANCE_LEGACY_ROWS: 'TERM_DELETE_PROVENANCE_LEGACY_ROWS',
+  TERM_DELETE_PROVENANCE_LEGACY_ROWS_SINGULAR: 'TERM_DELETE_PROVENANCE_LEGACY_ROWS_SINGULAR',
+  TERM_DELETE_PROVENANCE_DEACTIVATED_ROWS: 'TERM_DELETE_PROVENANCE_DEACTIVATED_ROWS',
+  TERM_DELETE_PROVENANCE_DEACTIVATED_ROWS_SINGULAR: 'TERM_DELETE_PROVENANCE_DEACTIVATED_ROWS_SINGULAR',
+  TERM_DELETE_PROVENANCE_QUEUED_SOURCES: 'TERM_DELETE_PROVENANCE_QUEUED_SOURCES',
+  TERM_DELETE_PROVENANCE_QUEUED_SOURCES_SINGULAR: 'TERM_DELETE_PROVENANCE_QUEUED_SOURCES_SINGULAR',
+  TERM_DELETE_PLAN_NOTICES_HEADING: 'TERM_DELETE_PLAN_NOTICES_HEADING',
+  TERM_DELETE_SERVER_NOTICE_PREFIX: 'TERM_DELETE_SERVER_NOTICE_PREFIX',
+  TERM_DELETE_NO_TERM_ROW: 'TERM_DELETE_NO_TERM_ROW',
+  TERM_DELETE_SERVER_ORDINARY_NOUN_OCCURRENCES: 'TERM_DELETE_SERVER_ORDINARY_NOUN_OCCURRENCES',
+  TERM_DELETE_SERVER_STALE_OCCURRENCES_BLOCKED: 'TERM_DELETE_SERVER_STALE_OCCURRENCES_BLOCKED',
+  TERM_DELETE_ORDINARY_NOUN_QUESTION: 'TERM_DELETE_ORDINARY_NOUN_QUESTION',
+  TERM_DELETE_ORDINARY_NOUN_CAPTION: 'TERM_DELETE_ORDINARY_NOUN_CAPTION',
+  TERM_DELETE_CLOSE_BUTTON: 'TERM_DELETE_CLOSE_BUTTON',
+  TERM_DELETE_APPLIED: 'TERM_DELETE_APPLIED',
+  TERM_DELETE_APPLYING_BUTTON: 'TERM_DELETE_APPLYING_BUTTON',
+
+  // Shared plan sentences this screen renders. They live here rather than in the screen because
+  // `termPreviewView` composes them from the plan's own numbers, and a second wording would be a second
+  // claim about money.
+  TERM_PLAN_PAID_CALL_NONE_INCOMPLETE: 'TERM_PLAN_PAID_CALL_NONE_INCOMPLETE',
+  TERM_PLAN_PAID_CALL_FLOOR_CAVEAT: 'TERM_PLAN_PAID_CALL_FLOOR_CAVEAT',
+  TERM_PLAN_PAID_CALL_REGENERATION: 'TERM_PLAN_PAID_CALL_REGENERATION',
+  TERM_PLAN_PAID_CALL_INDEX_REBUILD: 'TERM_PLAN_PAID_CALL_INDEX_REBUILD',
+  TERM_PLAN_PAID_CALL_AUTHORIZES: 'TERM_PLAN_PAID_CALL_AUTHORIZES',
+  TERM_PLAN_REASON_NO_PREVIEW: 'TERM_PLAN_REASON_NO_PREVIEW',
+  TERM_PLAN_REASON_REQUEST_CHANGED: 'TERM_PLAN_REASON_REQUEST_CHANGED',
+  TERM_PLAN_REASON_BLOCKED: 'TERM_PLAN_REASON_BLOCKED',
+  TERM_PLAN_REASON_NOTHING_TO_CHANGE: 'TERM_PLAN_REASON_NOTHING_TO_CHANGE',
+  TERM_PLAN_REASON_UNREVIEWED: 'TERM_PLAN_REASON_UNREVIEWED',
+  TERM_PLAN_APPLIED: 'TERM_PLAN_APPLIED',
+  TERM_PLAN_QUEUED_REGENERATION: 'TERM_PLAN_QUEUED_REGENERATION',
+  TERM_PLAN_QUEUED_INDEX_REBUILD: 'TERM_PLAN_QUEUED_INDEX_REBUILD',
+  TERM_PLAN_NO_PAID_WORK: 'TERM_PLAN_NO_PAID_WORK',
+  TERM_PLAN_REBUILD_ALREADY_COMPLETED: 'TERM_PLAN_REBUILD_ALREADY_COMPLETED',
+  TERM_PLAN_REBUILD_ALREADY_COMPLETED_SINGULAR: 'TERM_PLAN_REBUILD_ALREADY_COMPLETED_SINGULAR',
+  TERM_PLAN_VERIFIED_CLEAN: 'TERM_PLAN_VERIFIED_CLEAN',
+  TERM_PLAN_VERIFIED_REMAINING: 'TERM_PLAN_VERIFIED_REMAINING',
+  TERM_PLAN_LIST_JOIN: 'TERM_PLAN_LIST_JOIN',
+  TERM_PLAN_REGENERATION_NOUN_SINGULAR: 'TERM_PLAN_REGENERATION_NOUN_SINGULAR',
+  TERM_PLAN_REGENERATION_NOUN_PLURAL: 'TERM_PLAN_REGENERATION_NOUN_PLURAL',
+  TERM_PLAN_REBUILD_NOUN_SINGULAR: 'TERM_PLAN_REBUILD_NOUN_SINGULAR',
+  TERM_PLAN_REBUILD_NOUN_PLURAL: 'TERM_PLAN_REBUILD_NOUN_PLURAL',
+  TERM_PLAN_PAID_CALL_REGENERATION_PLURAL: 'TERM_PLAN_PAID_CALL_REGENERATION_PLURAL',
+  TERM_PLAN_PAID_CALL_INDEX_REBUILD_PLURAL: 'TERM_PLAN_PAID_CALL_INDEX_REBUILD_PLURAL',
+  TERM_PLAN_QUEUE_JOIN: 'TERM_PLAN_QUEUE_JOIN',
+  TERM_PLAN_SENTENCE_JOIN: 'TERM_PLAN_SENTENCE_JOIN',
+  TERM_PLAN_QUEUED_SUFFIX: 'TERM_PLAN_QUEUED_SUFFIX',
+  TERM_PLAN_REBUILD_QUEUED_SUFFIX: 'TERM_PLAN_REBUILD_QUEUED_SUFFIX',
+  TRACKER_PRESET: 'TRACKER_PRESET',
+  TRACKER_PRESET_NONE: 'TRACKER_PRESET_NONE',
+  TRACKER_PRESET_UNAVAILABLE: 'TRACKER_PRESET_UNAVAILABLE',
+  TRACKER_FRAME_TITLE: 'TRACKER_FRAME_TITLE',
+  TRACKER_VALUES_UNAVAILABLE: 'TRACKER_VALUES_UNAVAILABLE',
 } as const;
 export type LangKey = keyof typeof LANG_KEYS;
 
 export type LangRecord = Record<LangKey[number], LanguageMap>;
 export const langConstants: LangRecord = {
+  [LANG_KEYS.API_KEY_CONFIGURED]: {
+    kor: '키가 등록되어 있습니다. 저장하면 기존 키를 교체하며, 기존 값은 표시되지 않습니다.',
+    eng: 'A key is configured. Saving replaces it; the existing value cannot be viewed.',
+  },
+  [LANG_KEYS.TRACKER_PRESET]: { kor: '대화 상태판', eng: 'Conversation tracker' },
+  [LANG_KEYS.TRACKER_PRESET_NONE]: { kor: '상태판 사용 안 함', eng: 'No tracker' },
+  [LANG_KEYS.TRACKER_PRESET_UNAVAILABLE]: { kor: '이전 상태판 (사용 불가)', eng: 'Previous tracker (unavailable)' },
+  [LANG_KEYS.TRACKER_FRAME_TITLE]: { kor: '대화 상태판', eng: 'Conversation tracker' },
+  [LANG_KEYS.TRACKER_VALUES_UNAVAILABLE]: {
+    kor: '상태판 값을 사용할 수 없습니다.',
+    eng: 'Tracker values are unavailable.',
+  },
+  [LANG_KEYS.API_KEY_NOT_CONFIGURED]: {
+    kor: '이 제공업체의 API 키가 등록되어 있지 않습니다.',
+    eng: 'No key is configured for this provider.',
+  },
+  [LANG_KEYS.API_KEY_REPLACE_GUIDANCE]: {
+    kor: '저장된 키는 표시되지 않습니다. 키를 추가하거나 교체하려면 새 값을 입력하세요.',
+    eng: 'Saved keys are never shown. Enter a new value to add or replace a key.',
+  },
+  [LANG_KEYS.RESPONSE_PREPARING]: { kor: '응답 준비 중...', eng: 'Preparing response...' },
+  [LANG_KEYS.MEMORIES_RECALLING]: { kor: '기억을 불러오는 중...', eng: 'Recalling memories...' },
+  [LANG_KEYS.RESPONSE_WRITING]: { kor: '작성 중...', eng: 'Writing...' },
+  [LANG_KEYS.RESPONSE_SAVING]: { kor: '응답 저장 중...', eng: 'Saving response...' },
+  [LANG_KEYS.JUMP_TO_LATEST_MESSAGE]: { kor: '최신 메시지로 이동', eng: 'Jump to latest message' },
+
   MESSAGE_PLACEHOLDER: { kor: '메시지를 입력하세요', eng: 'Enter your message' },
   SESSION_SETTINGS: { kor: '세션 설정', eng: 'Session settings' },
   CHARACTER_LORE: { kor: '캐릭터 로어', eng: 'Character Lore' },
@@ -318,9 +522,20 @@ export const langConstants: LangRecord = {
   NO_SESSION_SUMMARY: { kor: '아직 생성된 요약이 없습니다.', eng: 'No summaries have been generated yet.' },
   LOADING_SESSION_SUMMARY: { kor: '요약 불러오는 중', eng: 'Loading summaries' },
   SESSION_SUMMARY_LOAD_FAILED: { kor: '요약을 불러오지 못했습니다.', eng: 'Unable to load summaries.' },
+  ROFAN_SUMMARY: { kor: '로판 summary', eng: 'Rofan summaries' },
+  ROFAN_SUMMARY_DESCRIPTION: {
+    kor: '로판에서 제공한 읽기 전용 자료입니다. 턴 범위는 원문 대응을 추정한 참고값입니다. 자체 recap 생성이나 기억 검색에는 사용하지 않습니다.',
+    eng: 'Read-only summaries supplied by Rofan. Turn ranges are estimated references to the source. Excluded from recap generation and memory retrieval.',
+  },
+  NO_ROFAN_SUMMARY: {
+    kor: '이 세션에 등록된 로판 summary가 없습니다.',
+    eng: 'No Rofan summaries are registered for this session.',
+  },
   FACTUAL_SUMMARY: { kor: '사실 요약', eng: 'Factual summary' },
   RELATIONSHIP_SUMMARY: { kor: '관계 요약', eng: 'Relationship summary' },
   TURN_RANGE: { kor: '대화 범위', eng: 'Turns' },
+  RELATIONSHIP_STATE_AT: { kor: '상태 시점 (턴)', eng: 'State at turn' },
+  EVALUATION_WINDOW: { kor: '평가 범위', eng: 'Evaluation window' },
   ADD_LORE: { kor: '새 로어 추가', eng: 'Add lore' },
   EDIT_LORE: { kor: '로어 수정', eng: 'Edit lore' },
   LORE_CATEGORY: { kor: '분류', eng: 'Category' },
@@ -346,6 +561,7 @@ export const langConstants: LangRecord = {
   SESSION_DOCUMENTS: { kor: '문서', eng: 'Documents' },
   BACK_TO_CONVERSATION: { kor: '대화로 돌아가기', eng: 'Back to conversation' },
   NEW_DOCUMENT: { kor: '새 문서', eng: 'New Document' },
+  NEW_DOCUMENT_SHORT: { kor: '새 문서', eng: 'New' },
   DOCUMENT_GENERATION_REQUEST: {
     kor: '만들 문서를 자연어로 요청',
     eng: 'Describe the document to create',
@@ -366,6 +582,85 @@ export const langConstants: LangRecord = {
     kor: '문서를 작성하고 있습니다...',
     eng: 'Generating the document...',
   },
+  DOCUMENT_BATCH_ACCEPTED: {
+    kor: '문서 생성 요청을 접수했습니다. 완료되면 알려드릴게요.',
+    eng: 'Document generation was queued. We’ll notify you when it finishes.',
+  },
+  DOCUMENT_BATCH_COMPLETED: { kor: '문서 생성이 완료되었습니다.', eng: 'Document generation completed.' },
+  DOCUMENT_BATCH_FAILED: {
+    kor: '문서 생성에 실패했습니다. 문서 화면에서 상태를 확인해 주세요.',
+    eng: 'Document generation failed. Check its status on the Documents page.',
+  },
+  DOCUMENT_BATCH_PARTIAL: {
+    kor: '문서 생성 일부에 실패했습니다. 완료된 결과를 확인해 주세요.',
+    eng: 'Some document generation requests failed. Review the completed results.',
+  },
+  DOCUMENT_BATCH_IN_PROGRESS: {
+    kor: '문서 생성 처리 중입니다. 완료될 때까지 최대 24시간이 걸릴 수 있습니다.',
+    eng: 'Document generation is processing and may take up to 24 hours.',
+  },
+  DOCUMENT_BATCH_SUBMISSION_UNKNOWN: {
+    kor: '제공자에게 요청이 접수되었는지 확인할 수 없습니다. 중복 결제를 막기 위해 자동 재전송하지 않았습니다. 제공자에서 정확한 항목 ID가 확인되면 작업을 이어가며, 확인되지 않으면 검토가 필요합니다.',
+    eng: 'We could not confirm whether the provider accepted the request. It was not resubmitted automatically. We can resume only when provider results prove the exact item IDs; otherwise the request remains unresolved for review.',
+  },
+  DOCUMENT_BATCH_UNSUPPORTED_PROVIDER: {
+    kor: '선택한 제공자 또는 모델은 비동기 문서 생성을 지원하지 않습니다. 배치 지원 모델을 선택해 주세요.',
+    eng: 'The selected provider or model does not support asynchronous document generation. Choose a batch-capable model.',
+  },
+  DOCUMENT_BATCH_PROVIDER_REJECTED: {
+    kor: '제공자가 이 배치 요청을 접수하지 않았습니다. 선택한 모델이나 요청 옵션을 확인해 주세요.',
+    eng: 'The provider rejected this batch request before accepting it. Check the selected model and request options.',
+  },
+  DOCUMENT_BATCH_RECONCILE: { kor: '제공자에서 접수 여부를 다시 확인', eng: 'Check provider acceptance again' },
+  DOCUMENT_FAILURE_HISTORY: { kor: '문서 내역', eng: 'Document history' },
+  DOCUMENT_FAILURE_HISTORY_SHORT: { kor: '내역', eng: 'History' },
+  DOCUMENT_FAILURE_HISTORY_TITLE: { kor: '실패한 문서 생성 내역', eng: 'Failed document requests' },
+  DOCUMENT_FAILURE_HISTORY_EMPTY: {
+    kor: '실패한 문서 생성 요청이 없습니다.',
+    eng: 'There are no failed document requests.',
+  },
+  DOCUMENT_FAILURE_HISTORY_LOADING: { kor: '문서 내역을 불러오는 중…', eng: 'Loading document history…' },
+  DOCUMENT_FAILURE_HISTORY_ERROR: { kor: '문서 내역을 불러오지 못했습니다.', eng: 'Could not load document history.' },
+  DOCUMENT_FAILURE_HISTORY_MORE: { kor: '이전 내역 더 보기', eng: 'Load older history' },
+  DOCUMENT_FAILURE_HISTORY_ACK: { kor: '확인했어요', eng: 'Acknowledge' },
+  DOCUMENT_FAILURE_HISTORY_ACKED: { kor: '확인함', eng: 'Acknowledged' },
+  DOCUMENT_FAILURE_HISTORY_REQUEST: { kor: '내 요청', eng: 'Your request' },
+  DOCUMENT_FAILURE_HISTORY_MODEL: { kor: '모델', eng: 'Model' },
+  DOCUMENT_FAILURE_HISTORY_TIME: { kor: '요청 시간', eng: 'Requested' },
+  DOCUMENT_FAILURE_HISTORY_STATUS: { kor: '상태', eng: 'Status' },
+  DOCUMENT_FAILURE_HISTORY_STATUS_FAILED: { kor: '실패', eng: 'Failed' },
+  DOCUMENT_FAILURE_HISTORY_STATUS_PARTIAL: { kor: '일부 실패', eng: 'Partially failed' },
+  DOCUMENT_FAILURE_HISTORY_DETAIL: { kor: '실패 내용', eng: 'Failure detail' },
+  DOCUMENT_FAILURE_HISTORY_ACK_ERROR: {
+    kor: '확인 상태를 저장하지 못했습니다. 다시 시도해 주세요.',
+    eng: 'Could not save the acknowledgement. Please try again.',
+  },
+  DOCUMENT_FAILURE_KIND_PROVIDER_REJECTED: {
+    kor: '제공자가 요청을 접수하지 않았습니다. 모델이나 요청 옵션을 확인해 주세요.',
+    eng: 'The provider rejected the request. Check the model and request options.',
+  },
+  DOCUMENT_FAILURE_KIND_PROVIDER_TERMINAL: {
+    kor: '제공자가 요청 처리를 완료하지 못했습니다.',
+    eng: 'The provider could not complete the request.',
+  },
+  DOCUMENT_FAILURE_KIND_INVALID_OUTPUT: {
+    kor: '생성 결과가 문서 형식 검증을 통과하지 못했습니다.',
+    eng: 'The generated result did not pass document validation.',
+  },
+  DOCUMENT_FAILURE_KIND_MISSING_RESULT: {
+    kor: '요청 항목에 대한 결과가 제공되지 않았습니다.',
+    eng: 'No result was returned for this request.',
+  },
+  DOCUMENT_FAILURE_KIND_SOURCE_STALE: {
+    kor: '원본 문서가 변경되어 결과를 적용하지 않았습니다. 최신 문서를 확인해 주세요.',
+    eng: 'The source document changed, so the result was not applied. Review the latest document.',
+  },
+  DOCUMENT_FAILURE_KIND_SUBMISSION_UNKNOWN: {
+    kor: '제공자 접수 여부를 확인하지 못했습니다.',
+    eng: 'Provider acceptance could not be confirmed.',
+  },
+  DOCUMENT_FAILURE_KIND_OTHER: { kor: '문서 생성에 실패했습니다.', eng: 'Document generation failed.' },
+  CLOSE: { kor: '닫기', eng: 'Close' },
   USE_IN_CONVERSATION_RAG: { kor: '기억에 포함', eng: 'Include in memory' },
   GENERATE_DOCUMENT: { kor: '생성', eng: 'Generate' },
   REWRITE_DOCUMENT: { kor: 'AI로 고치기', eng: 'Rewrite with AI' },
@@ -408,6 +703,37 @@ export const langConstants: LangRecord = {
   VIEW_CHARACTER_IMAGE: { kor: '캐릭터 이미지 보기', eng: 'View character image' },
   AVATAR_MISSING: { kor: '아바타 없음', eng: 'Avatar missing' },
   SAVE_CHANGES: { kor: '변경 사항 저장', eng: 'Save changes' },
+  CONTINUE_ACTION_LABEL: { kor: '이어서 진행', eng: 'Continue' },
+  CONTINUE_ASK: { kor: '이어서 진행', eng: 'Continue story' },
+  CREATE_TEMP_TURN: { kor: '요청 보내기', eng: 'Send request' },
+  REROLL_NOTE_LABEL: { kor: '이번 리롤에 바라는 점', eng: 'What you’d like in this reroll' },
+  REROLL_NOTE_PLACEHOLDER: {
+    kor: '이번 답변에서 달라졌으면 하는 점을 적어 주세요.',
+    eng: 'Describe what you’d like to change in this response.',
+  },
+  REROLL_NOTE_HELP: {
+    kor: '이번 답변을 만들 때만 참고하며 대화 기록에는 추가되지 않습니다.',
+    eng: 'Used only for this response and not added to the conversation.',
+  },
+  REROLL_WITH_NOTE: { kor: '이 입력으로 다시 생성', eng: 'Reroll with these edits' },
+  REQUEST_EDITOR_PLACEHOLDER: { kor: '이어서 진행하려면 @를 입력하세요.', eng: 'Type @ to continue the story.' },
+  CONTINUE_COMMAND_TEXT: { kor: '@continue', eng: '@continue' },
+  TEMP_TURN_SAVE_FAILED: {
+    kor: '임시 턴을 저장하지 못했습니다. 변경 사항을 확인하고 다시 시도해 주세요.',
+    eng: 'The temporary turn could not be saved. Check the changes and try again.',
+  },
+  REROLL_MISSING_CONTEXT: {
+    kor: '다시 생성할 응답을 찾지 못했습니다. 대화를 새로고침한 뒤 다시 시도해 주세요.',
+    eng: 'The response to reroll could not be found. Refresh the conversation and try again.',
+  },
+  REROLL_FAILED: {
+    kor: '응답을 다시 만들지 못했습니다. 다시 시도해 주세요.',
+    eng: 'The response could not be generated again. Please try again.',
+  },
+  CONTINUE_GENERATION_FAILED: {
+    kor: '이야기를 이어서 만들지 못했습니다. 다시 시도해 주세요.',
+    eng: 'The story could not be continued. Please try again.',
+  },
   PROFILE_CARD_TABS: { kor: '프로필 카드 탭', eng: 'Profile card tabs' },
   ERROR_OCCURRED: { kor: '오류가 발생했습니다.', eng: 'An error occurred.' },
   AI_MODELS: { kor: 'AI 모델', eng: 'AI Models' },
@@ -430,6 +756,327 @@ export const langConstants: LangRecord = {
     kor: '이 임시 턴과 생성된 응답이 영구히 삭제됩니다. 계속할까요?',
     eng: 'This temporary turn and its generated response will be permanently deleted. Continue?',
   },
+
+  // --- Canonical term deletion confirmation (Term Manager) ---
+  // Korean is not a translation of the English here: the English was written to be read by someone
+  // auditing a destructive plan, and so is the Korean. The retained-prose and rebuild sentences in
+  // particular must not be softened, because their whole job is to stop a reviewer refusing a correct
+  // delete over prose that was never wrong.
+  TERM_DELETE_TITLE: {
+    kor: '용어 삭제',
+    eng: 'Delete term',
+  },
+  TERM_DELETE_STORED_SPELLING: { kor: '현재 저장된 영문 표기: {spelling}', eng: 'currently stored as {spelling}' },
+  TERM_DELETE_NO_STORED_SPELLING: {
+    kor: '저장된 영문 표기가 없습니다',
+    eng: 'with no stored spelling',
+  },
+  TERM_DELETE_SESSION_SCOPE_NOTE: {
+    kor: ' (이 세션에서 따로 저장된 표기이며, 캐릭터의 표기도 함께 삭제돼요)',
+    eng: " (saved separately for this session; the character's spelling is removed too)",
+  },
+  TERM_DELETE_SAFETY_NOTICE: {
+    kor: '삭제되는 용어 정보만 지우고, 대화 원문이나 가져온 요약은 그대로 남아요.',
+    eng: 'Only the term information is removed. Your conversations and imported summaries stay as they are.',
+  },
+
+  // --- What a reviewer reads before deciding (the default view) ---
+  //
+  // These are the only strings a non-developer is asked to decide from, so they are deliberately the
+  // shortest sentences in the catalog: no scope ids, no counts the reviewer cannot act on, no internal
+  // vocabulary. Every fact that needs qualification lives under the collapsed details instead, which is
+  // why the technical keys below are still keys and this block stays this small.
+  //
+  // The question takes no `{koreanTerm}`. A Korean particle has to agree with the last syllable of the word
+  // it follows, so any template that ends in a particle is wrong for most terms, and no other screen in this
+  // repo carries a per-syllable particle helper worth introducing for one sentence. The term is shown as its
+  // own line next to the question instead, where it reads the same for every term.
+  //
+  // "고유명사 / 일반 명사" wording is confined to the short actionable reason for a blocked delete and to the
+  // required acknowledgement, the two places where the distinction is the reviewer's to make. The server's own
+  // sentences stay in the collapsed details, verbatim.
+  TERM_DELETE_CONFIRM_HEADLINE: {
+    kor: '이 용어를 삭제할까요?',
+    eng: 'Delete this term?',
+  },
+  TERM_DELETE_PREVIEWING_STATUS: {
+    kor: '삭제할 내용을 확인하고 있어요.',
+    eng: 'Checking what will be deleted.',
+  },
+  TERM_DELETE_ASSURANCE_CONVERSATIONS: {
+    kor: '기존 대화와 원문은 삭제되지 않아요.',
+    eng: 'Your existing conversations and original text are not deleted.',
+  },
+  // Shown only where the plan's own numbers prove there is search data to clean up. Asserting it
+  // unconditionally would promise work that does not exist, which is the same class of lie as denying
+  // work that does.
+  TERM_DELETE_ASSURANCE_SEARCH_CLEANUP: {
+    kor: '검색 데이터는 삭제 후 자동으로 정리돼요.',
+    eng: 'Search data is cleaned up automatically after the delete.',
+  },
+  TERM_DELETE_ORDINARY_NOUN_ACK: {
+    kor: '이 항목은 인물·장소 등의 이름이 아닌 일반 용어예요.',
+    eng: 'This is an ordinary word, not a name of a person or place.',
+  },
+  TERM_DELETE_BLOCKED_HEADLINE: {
+    kor: '지금은 삭제할 수 없어요.',
+    eng: 'This cannot be deleted right now.',
+  },
+  TERM_DELETE_DETAILS_TOGGLE: {
+    kor: '영향 자세히 보기',
+    eng: 'Show the full impact',
+  },
+  TERM_DELETE_PREVIEW_FAILED_HEADLINE: {
+    kor: '삭제할 내용을 확인하지 못했어요.',
+    eng: 'We could not check what will be deleted.',
+  },
+  TERM_DELETE_STALE_HEADLINE: {
+    kor: '데이터가 변경되어 다시 확인이 필요해요.',
+    eng: 'The data changed, so this needs to be checked again.',
+  },
+  TERM_DELETE_RECHECK_BUTTON: {
+    kor: '다시 확인',
+    eng: 'Check again',
+  },
+  TERM_DELETE_APPLY_FAILED_HEADLINE: {
+    kor: '삭제하지 못했어요. 다시 확인한 뒤 시도해 주세요.',
+    eng: 'The delete did not go through. Check again and try once more.',
+  },
+  TERM_DELETE_DESTRUCTIVE_BUTTON: {
+    kor: '삭제',
+    eng: 'Delete',
+  },
+
+  // --- Progressive disclosure only. Never the default view. ---
+  TERM_DELETE_REMOVED_HEADING: { kor: '삭제되는 용어 정보', eng: 'Term information removed' },
+  TERM_DELETE_REMOVED_ROW: {
+    kor: '{scope} · {scopeId} · {koreanTerm} → "{spelling}"',
+    eng: '{scope} · {scopeId} · {koreanTerm} → "{spelling}"',
+  },
+  TERM_DELETE_REMOVED_ROW_EMPTY: {
+    kor: '삭제할 용어 정보가 없습니다.',
+    eng: 'No term information to remove.',
+  },
+  TERM_DELETE_REMOVED_SCOPE_NOTE: {
+    kor: '캐릭터와 이 용어를 사용하는 모든 세션에 적용돼요.',
+    eng: 'This applies to the character and every session that uses this term.',
+  },
+  TERM_DELETE_RETAINED_HEADING: { kor: '그대로 남는 내용', eng: 'Content kept as-is' },
+  TERM_DELETE_RETAINED_ORIGINAL: {
+    kor: '기존 대화, 가져온 요약, 원문은 그대로 남아요.',
+    eng: 'Existing conversations, imported summaries, and original text stay as they are.',
+  },
+  TERM_DELETE_RETAINED_ORDINARY_NOUN: {
+    kor: '일반 용어로 확인한 내용은 그대로 남아요.',
+    eng: 'Content confirmed as ordinary wording stays as it is.',
+  },
+  TERM_DELETE_RETAINED_ENUMERATED: {
+    kor: '확인된 항목 {count}건',
+    eng: '{count} items checked',
+  },
+  // "Never queried" is deliberately a separate sentence from the enumerated count, and deliberately not a
+  // number of artifacts. Korean and English both read these as two facts, because they are two facts.
+  TERM_DELETE_RETAINED_NOT_INVENTORIED: {
+    kor: '확인하지 못한 종류 {count}개가 있어요.',
+    eng: '; {count} types could not be checked.',
+  },
+  TERM_DELETE_RETAINED_NOT_INVENTORIED_SINGULAR: {
+    kor: '조회하지 않은 종류가 {count}종 있어, 그 개수는 0이 아니라 알 수 없습니다.',
+    eng: '; 1 kind was never queried, so its count is unknown rather than zero.',
+  },
+  TERM_DELETE_RETAINED_ALL_INVENTORIED: {
+    kor: '확인할 내용을 모두 확인했어요.',
+    eng: '.',
+  },
+  TERM_SCOPE_CHARACTER: { kor: '캐릭터', eng: 'Character' },
+  TERM_SCOPE_SESSION: { kor: '세션', eng: 'Session' },
+  TERM_DELETE_SEARCH_INDEX_HEADING: { kor: '검색 데이터', eng: 'Search data' },
+  TERM_DELETE_INDEX_NO_WORK: {
+    kor: '자동으로 정리할 검색 데이터가 없어요.',
+    eng: 'There is no search data to clean up automatically.',
+  },
+  TERM_DELETE_INDEX_WORK: {
+    kor: '검색 데이터 {deactivations}건을 정리하고, {rebuilds}건을 자동으로 갱신해요.',
+    eng: '{deactivations} search items will be cleaned up and {rebuilds} will be refreshed automatically.',
+  },
+  // Split into two clauses so each count agrees with its own noun independently: a plan can deactivate one
+  // row and still rebuild two parents, and a single combined entry could only ever get one of those right.
+  // Korean is identical in both forms, which is exactly why the pair has to be exercised in both languages
+  // rather than assumed to follow from the English one.
+  TERM_DELETE_INDEX_ROWS_DEACTIVATED: {
+    kor: '검색 데이터 {deactivations}건을 정리해요.',
+    eng: '{deactivations} search items cleaned up now — reversible, and out of results immediately ',
+  },
+  TERM_DELETE_INDEX_ROWS_DEACTIVATED_SINGULAR: {
+    kor: '검색 데이터 {deactivations}건을 지금 정리합니다(되돌릴 수 있으며 즉시 검색 결과에서 빠집니다).',
+    eng: '{deactivations} search item cleaned up now — reversible, and out of results immediately ',
+  },
+  TERM_DELETE_INDEX_SOURCES_QUEUED: {
+    kor: '검색 데이터 {rebuilds}건을 자동으로 갱신해요.',
+    eng: '{rebuilds} search items will be refreshed automatically.',
+  },
+  TERM_DELETE_INDEX_SOURCES_QUEUED_SINGULAR: {
+    kor: '원래 저장된 내용에 맞춰 다시 정리하도록 {rebuilds}건을 대기열에 넣습니다.',
+    eng: '{rebuilds} item queued to be refreshed from the saved content.',
+  },
+  TERM_DELETE_INDEX_CLAUSE_JOIN: { kor: ' ', eng: '— and ' },
+  TERM_DELETE_INDEX_REBUILD_NOTE: {
+    kor: '검색 데이터는 원문을 바꾸지 않고 자동으로 다시 정리해요.',
+    eng: 'Search data is refreshed automatically without changing the original text.',
+  },
+  TERM_DELETE_PROVENANCE_LINEAGE_PROVEN: {
+    kor: '추가 확인이 필요한 검색 데이터는 범위에 없었습니다.',
+    eng: 'No search data needing additional checking was in reach.',
+  },
+  TERM_DELETE_PROVENANCE_LEGACY_ROWS: {
+    kor: '그중 검색 데이터 {legacy}건은 추가 확인이 필요해요. ',
+    eng: 'Of those, {legacy} search items need additional checking; ',
+  },
+  TERM_DELETE_PROVENANCE_LEGACY_ROWS_SINGULAR: {
+    kor: '그중 검색 데이터 {legacy}건은 추가 확인이 필요해요. ',
+    eng: 'Of those, {legacy} search item needs additional checking; ',
+  },
+  TERM_DELETE_PROVENANCE_DEACTIVATED_ROWS: {
+    kor: '그중 {deactivated}건을 비활성화하고, ',
+    eng: '{deactivated} rows of those deactivated, and ',
+  },
+  TERM_DELETE_PROVENANCE_DEACTIVATED_ROWS_SINGULAR: {
+    kor: '그중 {deactivated}건을 비활성화하고, ',
+    eng: '{deactivated} row of those deactivated, and ',
+  },
+  TERM_DELETE_PROVENANCE_QUEUED_SOURCES: {
+    kor: '상위 원본 {sources}건을 대기열에 넣었습니다.',
+    eng: '{sources} parent sources queued.',
+  },
+  TERM_DELETE_PROVENANCE_QUEUED_SOURCES_SINGULAR: {
+    kor: '상위 원본 {sources}건을 대기열에 넣었습니다.',
+    eng: '{sources} parent source queued.',
+  },
+  TERM_DELETE_PLAN_NOTICES_HEADING: {
+    kor: '확인이 필요한 항목',
+    eng: 'Items that need attention',
+  },
+  TERM_DELETE_SERVER_NOTICE_PREFIX: { kor: '원문', eng: 'Original' },
+  TERM_DELETE_NO_TERM_ROW: {
+    kor: '이 캐릭터에는 삭제할 용어 정보가 없습니다.',
+    eng: 'No term row exists for this Korean term in this character, so there is nothing to delete.',
+  },
+  TERM_DELETE_SERVER_ORDINARY_NOUN_OCCURRENCES: {
+    kor: '생성된 값 {count}개에 "{spellings}"이 남아 있습니다. 고유명사가 아닌 일반 명사라고 확인하셨으므로, 해당 본문은 올바른 문장으로 보고 의도적으로 그대로 둡니다. 해당 용어 정보만 제거됩니다.',
+    eng: '{count} generated values contain "{spellings}". You confirmed this is ordinary wording rather than a proper name, so those occurrences are deliberately left unchanged. Only the term information is removed.',
+  },
+  TERM_DELETE_SERVER_STALE_OCCURRENCES_BLOCKED: {
+    kor: '생성된 값 {count}개에 삭제된 표기가 그대로 남아 있습니다. 삭제는 대체 표기를 정하지 않으므로 직접 확인하거나 고유명사를 수정해 주세요. 애초에 고유명사가 아닌 일반 명사라면 대신 일반 명사라고 확인해 주세요. 일반 명사의 본문은 그대로 두어도 되므로 다시 쓸 필요가 없습니다.',
+    eng: '{count} generated values still contain the removed spelling. A delete does not choose a replacement spelling, so review them by hand or correct the term instead. If this is an ordinary noun that was never a proper name, confirm that instead: its occurrences are ordinary prose and do not need rewriting.',
+  },
+  TERM_DELETE_ORDINARY_NOUN_QUESTION: {
+    kor: '이것은 애초에 고유명사가 아니었던 일반 명사이므로, 본문에 남아 있는 표기는 올바른 문장입니다',
+    eng: 'This is an ordinary noun that was never a proper name, so its occurrences are correct prose',
+  },
+  TERM_DELETE_ORDINARY_NOUN_CAPTION: {
+    kor: '확실할 때만 선택하세요. 고유명사인데 삭제 후에도 표기가 남아 있다면 어디에서도 더 이상 해석되지 않기 때문에, 이 확인이 없으면 서버가 삭제를 거부합니다.',
+    eng: 'Only tick this if you are sure. A proper noun whose occurrences survive the delete would stop resolving anywhere, which is why the server refuses the delete until this is stated.',
+  },
+  TERM_DELETE_CLOSE_BUTTON: { kor: '닫기', eng: 'Close' },
+  TERM_DELETE_APPLIED: { kor: '용어를 삭제했어요.', eng: 'The term was deleted.' },
+  TERM_DELETE_APPLYING_BUTTON: { kor: '삭제 중…', eng: 'Deleting…' },
+
+  // Shared plan sentences. `{and}` joins two work items, so one entry covers both Korean and English
+  // conjunction without either language's copy choosing how a list reads aloud.
+  TERM_PLAN_PAID_CALL_NONE_INCOMPLETE: {
+    kor: '계산된 자동 갱신은 0회이지만, 이 집계는 완전하지 않습니다.',
+    eng: '0 automatic refreshes are counted, but that count is not complete.',
+  },
+  TERM_PLAN_PAID_CALL_FLOOR_CAVEAT: {
+    kor: '다만 모든 관련 데이터를 확인하지 않았으므로, 이 값은 총합이 아니라 최소치입니다.',
+    eng: ' This is a floor rather than a total because not every relevant item was checked.',
+  },
+  TERM_PLAN_PAID_CALL_REGENERATION: {
+    kor: '자동 갱신 작업 {count}건',
+    eng: '{count} automatic refresh',
+  },
+  TERM_PLAN_PAID_CALL_REGENERATION_PLURAL: {
+    kor: '자동 갱신 작업 {count}건',
+    eng: '{count} automatic refreshes',
+  },
+  TERM_PLAN_PAID_CALL_INDEX_REBUILD: {
+    kor: '정리된 검색 데이터의 재구성 작업 {count}건',
+    eng: '{count} queued search-data refresh',
+  },
+  TERM_PLAN_PAID_CALL_INDEX_REBUILD_PLURAL: {
+    kor: '정리된 검색 데이터의 재구성 작업 {count}건',
+    eng: '{count} queued search-data refreshes',
+  },
+  TERM_PLAN_PAID_CALL_AUTHORIZES: {
+    kor: '에 각각 자동 갱신 1회가 사용됩니다. 이 계획을 확인하면 해당 작업이 승인됩니다.',
+    eng: ' will each use one automatic refresh. Confirming this plan authorizes those refreshes.',
+  },
+  TERM_PLAN_REASON_NO_PREVIEW: {
+    kor: '먼저 삭제를 미리보기해 정확히 무엇이 바뀌는지 확인해 주세요.',
+    eng: 'Request a preview first so you can see exactly what would change.',
+  },
+  TERM_PLAN_REASON_REQUEST_CHANGED: {
+    kor: '미리보기 이후 요청이 변경되었습니다. 삭제 계획을 다시 계산해 주세요.',
+    eng: 'The form changed after this preview. Request a new preview.',
+  },
+  TERM_PLAN_REASON_BLOCKED: {
+    kor: '서버가 이 삭제를 막고 있습니다. 아래 차단 사유를 확인해 주세요.',
+    eng: 'This plan is blocked, so it cannot be applied.',
+  },
+  TERM_PLAN_REASON_NOTHING_TO_CHANGE: {
+    kor: '이 계획으로는 아무것도 바뀌지 않습니다.',
+    eng: 'This plan would change nothing.',
+  },
+  TERM_PLAN_REASON_UNREVIEWED: {
+    kor: '적용하기 전에 이 계획을 확인했다는 점에 동의해 주세요.',
+    eng: 'Confirm that you have reviewed the plan before applying it.',
+  },
+  TERM_PLAN_APPLIED: { kor: '변경을 적용했습니다({groups}).', eng: 'Applied the term change ({groups}).' },
+  TERM_PLAN_QUEUED_REGENERATION: {
+    kor: '자동 갱신 {count}건을 큐에 올렸습니다',
+    eng: '{count} automatic refreshes queued',
+  },
+  TERM_PLAN_QUEUED_INDEX_REBUILD: {
+    kor: '검색 데이터 재구축 {count}건을 큐에 올렸습니다',
+    eng: '{count} search-data refreshes queued',
+  },
+  TERM_PLAN_NO_PAID_WORK: {
+    kor: '유료 재임베딩은 필요하지 않았습니다.',
+    eng: 'No paid re-embedding was needed.',
+  },
+  TERM_PLAN_REBUILD_ALREADY_COMPLETED: {
+    kor: '이미 완료되어 다시 큐에 올리지 않은 검색 인덱스 재구축 작업이 {count}건 있었습니다',
+    eng: '{count} index rebuilds had already completed and were not queued again',
+  },
+  TERM_PLAN_REBUILD_ALREADY_COMPLETED_SINGULAR: {
+    kor: '이미 완료되어 다시 큐에 올리지 않은 검색 인덱스 재구축 작업이 {count}건 있었습니다',
+    eng: '{count} index rebuild had already completed and was not queued again',
+  },
+  TERM_PLAN_VERIFIED_CLEAN: {
+    kor: '검증 결과 남아 있는 이전 표기는 발견되지 않았습니다.',
+    eng: 'Verification found no remaining stale spelling.',
+  },
+  TERM_PLAN_VERIFIED_REMAINING: {
+    kor: '검증 결과 이전 표기가 {count}건 남아 있습니다.',
+    eng: 'Verification still found {count} stale value(s).',
+  },
+  TERM_PLAN_LIST_JOIN: { kor: ' 및 ', eng: ' and ' },
+  TERM_PLAN_QUEUE_JOIN: { kor: '; ', eng: '; ' },
+  TERM_PLAN_SENTENCE_JOIN: { kor: ' ', eng: ' ' },
+  TERM_PLAN_QUEUED_SUFFIX: { kor: '을 큐에 올렸습니다', eng: ' queued' },
+  // A rebuild is one clause rather than two: "queued, and each of those calls the provider" is one fact,
+  // and splitting it would let the queue count and the provider call be read as separate sentences.
+  TERM_PLAN_REBUILD_QUEUED_SUFFIX: {
+    kor: '을 큐에 올렸으며, 각각 임베딩 제공자를 호출합니다',
+    eng: ' queued, each of which calls the embedding provider',
+  },
+  // English needs the noun to agree with the count; Korean does not, so both forms carry the same `{count}`
+  // and the count is what differs. The pair exists so an English sentence never reads "1 embedding
+  // regenerations", which is the cheapest way to make a reviewer distrust every other number on the screen.
+  TERM_PLAN_REGENERATION_NOUN_SINGULAR: { kor: '임베딩 재생성 {count}건', eng: '{count} embedding regeneration' },
+  TERM_PLAN_REGENERATION_NOUN_PLURAL: { kor: '임베딩 재생성 {count}건', eng: '{count} embedding regenerations' },
+  TERM_PLAN_REBUILD_NOUN_SINGULAR: { kor: '검색 인덱스 재구축 {count}건', eng: '{count} index rebuild' },
+  TERM_PLAN_REBUILD_NOUN_PLURAL: { kor: '검색 인덱스 재구축 {count}건', eng: '{count} index rebuilds' },
   ADULT_SESSION: { kor: '성인', eng: 'Adult' },
   GENERAL_SESSION: { kor: '일반', eng: 'General' },
   SESSIONS_WITH_CHARACTER: { kor: '지난 이야기', eng: 'Past Sessions' },
@@ -735,5 +1382,49 @@ export const alertToastConstants: LangRecord = {
   CONTINUE_RESPONSE: {
     kor: '이 답변 이어쓰기',
     eng: 'Continue this response',
+  },
+  CONTINUE_ACTION_LABEL: {
+    kor: '이어서 진행',
+    eng: 'Continue',
+  },
+  CONTINUE_ASK: {
+    kor: '이어서 진행',
+    eng: 'Continue story',
+  },
+  CREATE_TEMP_TURN: {
+    kor: '요청 보내기',
+    eng: 'Send request',
+  },
+  REROLL_NOTE_LABEL: { kor: '이번 리롤에 바라는 점', eng: 'What you’d like in this reroll' },
+  REROLL_NOTE_PLACEHOLDER: {
+    kor: '이번 답변에서 달라졌으면 하는 점을 적어 주세요.',
+    eng: 'Describe what you’d like to change in this response.',
+  },
+  REROLL_NOTE_HELP: {
+    kor: '이번 답변을 만들 때만 참고하며 대화 기록에는 추가되지 않습니다.',
+    eng: 'Used only for this response and not added to the conversation.',
+  },
+  REROLL_WITH_NOTE: { kor: '이 입력으로 다시 생성', eng: 'Reroll with these edits' },
+  REQUEST_EDITOR_PLACEHOLDER: { kor: '이어서 진행하려면 @를 입력하세요.', eng: 'Type @ to continue the story.' },
+  CONTINUE_COMMAND_TEXT: { kor: '@continue', eng: '@continue' },
+  TEMP_TURN_SAVE_FAILED: {
+    kor: '임시 턴을 저장하지 못했습니다. 변경 사항을 확인하고 다시 시도해 주세요.',
+    eng: 'The temporary turn could not be saved. Check the changes and try again.',
+  },
+  REROLL_MISSING_CONTEXT: {
+    kor: '다시 생성할 응답을 찾지 못했습니다. 대화를 새로고침한 뒤 다시 시도해 주세요.',
+    eng: 'The response to reroll could not be found. Refresh the conversation and try again.',
+  },
+  REROLL_FAILED: {
+    kor: '응답을 다시 만들지 못했습니다. 다시 시도해 주세요.',
+    eng: 'The response could not be generated again. Please try again.',
+  },
+  CONTINUE_GENERATION_FAILED: {
+    kor: '이야기를 이어서 만들지 못했습니다. 다시 시도해 주세요.',
+    eng: 'The story could not be continued. Please try again.',
+  },
+  CONTINUE_STORY: {
+    kor: '이야기 이어가기',
+    eng: 'Continue story',
   },
 };

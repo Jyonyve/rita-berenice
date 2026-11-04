@@ -6,7 +6,10 @@
     "jsx": "react-jsx",
     "types": ["vite/client"],
     "noEmit": true,
-    "allowImportingTsExtensions": true
+    "allowImportingTsExtensions": true,
+    // TypeScript 7 defaults this to true; restore the 5.x behavior so CSS
+    // side-effect imports (swiper) keep resolving without declaration files.
+    "noUncheckedSideEffectImports": false
   },
   "references": [{ "path": "../shared" }],
   "include": ["./**/*.ts", "./**/*.tsx", "./**/*.d.ts", "vite.config.ts"],

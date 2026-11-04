@@ -1,7 +1,9 @@
 import Session from 'supertokens-web-js/recipe/session/index.js';
 import axios, { AxiosInstance, AxiosRequestConfig } from 'axios';
 import { ApiError } from '@rita-berenice/shared/domain';
+import { RITA_CORRELATION_HEADER } from '@rita-berenice/shared/config';
 import { toKebabCase } from '@rita-berenice/shared/util';
+import { newCorrelationId } from './streamTimingUtils.js';
 
 export type ApiRequestConfig = AxiosRequestConfig & {
   _suppressToast?: boolean;
@@ -49,12 +51,13 @@ export const installSessionInterceptors = (
   const responseInterceptor = client.interceptors.response.use(
     (response) => response,
     async (error) => {
-      const originalRequest = error.config as ApiRequestConfig;
+      const originalRequest = (error.config ?? {}) as ApiRequestConfig;
       if (error?.response?.status === 404 && originalRequest._suppress404Error) {
         console.log(
           '%cINTERCEPTOR: Suppressing expected 404 as requested. Please ignore the 404 error console.',
           'color: green; font-weight: bold;',
         );
+        // AxiosResponse requires a data field; null is the established empty `/user/me` payload.
         return Promise.resolve({ data: null });
       }
 
@@ -104,16 +107,15 @@ export const getClientErrorMessage = (error: unknown, fallback: string): string 
   error instanceof ApiError && error.clientMessage?.trim() ? error.clientMessage : fallback;
 
 export const processApiError = (err: unknown): ApiError => {
-  // Log the raw error for developer debugging
-  console.error('API Error Intercepted:', err);
+  if (err instanceof ApiError) return err;
 
   // This is the key part that handles the translation
-  if (axios.isAxiosError(err) && err.response?.data) {
-    const serverError = err.response.data;
+  if (axios.isAxiosError(err) && err.response) {
+    const serverError = err.response.data && typeof err.response.data === 'object' ? err.response.data : {};
 
     // Correctly read the "code" from the server's JSON payload
     // and map it to the "status" of the client-side ApiError.
-    const statusCode = serverError.code || err.response.status || 500;
+    const statusCode = err.response.status || (typeof serverError.code === 'number' ? serverError.code : 500);
 
     return new ApiError(
       statusCode,
@@ -146,22 +148,41 @@ const buildAuthenticatedHeaders = async (): Promise<Headers> => {
   return headers;
 };
 
+export interface NdjsonStreamOptions {
+  /** Joins browser timing with server phase timing; generated when absent. */
+  correlationId?: string;
+  /**
+   * Fires once when the first non-empty byte chunk arrives on the stream, before line
+   * parsing - so an incomplete first chunk that yields no parsed event still counts.
+   * Empty keep-alive reads never fire it.
+   */
+  onFirstChunk?: () => void;
+}
+
+export interface NdjsonStreamResult {
+  /** Server-echoed correlation ID when present, otherwise the sent one. */
+  correlationId: string;
+}
+
 const openAuthenticatedStream = async (
   url: string,
   body: unknown,
   signal?: AbortSignal,
   canRetry: boolean = true,
-): Promise<Response> => {
+  correlationId: string = newCorrelationId(),
+): Promise<{ response: Response; correlationId: string }> => {
+  const headers = await buildAuthenticatedHeaders();
+  headers.set(RITA_CORRELATION_HEADER, correlationId);
   const response = await fetch(`/api${url}`, {
     method: 'POST',
-    headers: await buildAuthenticatedHeaders(),
+    headers,
     body: JSON.stringify(body),
     credentials: 'include',
     signal,
   });
 
   if (response.status === 401 && canRetry && (await Session.attemptRefreshingSession())) {
-    return openAuthenticatedStream(url, body, signal, false);
+    return openAuthenticatedStream(url, body, signal, false, correlationId);
   }
 
   if (!response.ok) {
@@ -172,7 +193,7 @@ const openAuthenticatedStream = async (
       errorBody.clientMessage,
     );
   }
-  return response;
+  return { response, correlationId };
 };
 
 export const consumeNdjsonStream = async <T>(
@@ -180,8 +201,11 @@ export const consumeNdjsonStream = async <T>(
   body: unknown,
   onEvent: (event: T) => void,
   signal?: AbortSignal,
-): Promise<void> => {
-  const response = await openAuthenticatedStream(url, body, signal);
+  options: NdjsonStreamOptions = {},
+): Promise<NdjsonStreamResult> => {
+  const sentCorrelationId = options.correlationId ?? newCorrelationId();
+  const { response } = await openAuthenticatedStream(url, body, signal, true, sentCorrelationId);
+  const correlationId = response.headers.get(RITA_CORRELATION_HEADER) || sentCorrelationId;
   if (!response.body) {
     throw new ApiError(502, 'Streaming response body is missing.');
   }
@@ -189,10 +213,15 @@ export const consumeNdjsonStream = async <T>(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let firstChunkReported = false;
 
   try {
     while (true) {
       const { done, value } = await reader.read();
+      if (!firstChunkReported && !done && value && value.byteLength > 0) {
+        firstChunkReported = true;
+        options.onFirstChunk?.();
+      }
       buffer += decoder.decode(value, { stream: !done });
       const lines = buffer.split('\n');
       buffer = lines.pop() || '';
@@ -211,6 +240,7 @@ export const consumeNdjsonStream = async <T>(
   } finally {
     reader.releaseLock();
   }
+  return { correlationId };
 };
 
 /**

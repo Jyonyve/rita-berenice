@@ -39,7 +39,8 @@ export const apiRequestLogger = (req: Request, res: Response, next: NextFunction
 };
 
 export const validateServiceId = (serviceId: string, collection: ResourceType) => {
-  if (!serviceId) throw new ApiError(400, `valid ${collection === 'chat' ? 'session' : collection} ID is required.`);
+  if (typeof serviceId !== 'string' || !serviceId.trim())
+    throw new ApiError(400, `valid ${collection === 'chat' ? 'session' : collection} ID is required.`);
 };
 
 /**
@@ -58,7 +59,7 @@ export const validateRequestData = (
   customValidations?: CustomValidationRule[],
 ) => {
   // Check if the data source itself is an object (params and query are objects, body should be)
-  if (!dataSource || typeof dataSource !== 'object') {
+  if (!dataSource || typeof dataSource !== 'object' || Array.isArray(dataSource)) {
     throw new ApiError(
       400,
       `Invalid request ${sourceName}: Expected an object.`,
@@ -105,8 +106,9 @@ export const validateSequenceRule = (
       // dataSource is req.query, req.params, or req.body
       const value = dataSource[seqParamName]; // Access the field dynamically using its name
       if (typeof value !== 'string') return true; // Fails validation
-      const num = parseInt(value, 10);
-      if (isNaN(num)) return true; // Fails
+      if (!/^(0|[1-9]\d*)$/.test(value)) return true;
+      const num = Number(value);
+      if (!Number.isSafeInteger(num)) return true; // Fails
       return allowZero ? num < 0 : num <= 0; // Fails if not in the allowed range
     },
     status: options?.status || 400,

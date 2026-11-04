@@ -4,6 +4,9 @@ import { TempTurnDisplay } from './TempTurnDisplay.jsx';
 import { DisplayTurn, TempChatTurn } from '@rita-berenice/shared/domain';
 import type { ChatDisplayMode } from './chatDisplayMode.js';
 import type { PortraitUrlMap } from '@rita-berenice/shared/config';
+import type { ChatMessage } from '@rita-berenice/shared/domain';
+import type { RerollDisplayPhase } from './rerollDisplay.js';
+import type { TempTurnEditState } from './rerollDisplay.js';
 
 // The props interface is now much simpler.
 // It receives the specific 'turn' to render, not the whole list.
@@ -11,21 +14,30 @@ export interface ChatLogRowProps {
   turn: DisplayTurn | TempChatTurn;
   isTemp: boolean; // Flag to determine which component to render
   isProcessing: boolean;
+  rerollPhase: RerollDisplayPhase;
+  onEditStateChange: (state: TempTurnEditState) => void;
   currentTempSetNo: number;
   changeTempSetNo: (index: number) => void;
-  userEditInput: string;
-  botEditInput: string;
-  onEditTempTurnText: (value: string, req: boolean) => void;
-  onSaveTempTurnText: () => void;
-  onRegenerateResponse: () => void;
+  onSaveTempTurnText: (
+    request: ChatMessage,
+    responseText: string,
+    trackerValues?: Record<string, string>,
+  ) => Promise<boolean>;
+  onRegenerateResponse: (request?: ChatMessage, note?: string) => Promise<boolean>;
   onContinueResponse: () => void;
   onDeleteTempTurn: () => Promise<void>;
-  onUpdateFixedTurn: (sequence: number, userText: string, botText: string) => Promise<void>;
+  onUpdateFixedTurn: (
+    sequence: number,
+    userText: string,
+    botText: string,
+    trackerValues?: Record<string, string>,
+  ) => Promise<void>;
   onDeleteTurnsFromSequence: (sequence: number) => Promise<void>;
   displayMode: ChatDisplayMode;
   characterPortraitUrls?: PortraitUrlMap;
   characterAvatarUrls?: PortraitUrlMap;
   profileAvatarUrl?: string;
+  userShowName: string;
   localizeDirections?: boolean;
 }
 
@@ -36,11 +48,10 @@ const ChatLogRow: FC<ChatLogRowProps> = memo(
     turn,
     isTemp,
     isProcessing,
+    rerollPhase,
+    onEditStateChange,
     currentTempSetNo,
     changeTempSetNo,
-    userEditInput,
-    botEditInput,
-    onEditTempTurnText,
     onSaveTempTurnText,
     onRegenerateResponse,
     onContinueResponse,
@@ -51,6 +62,7 @@ const ChatLogRow: FC<ChatLogRowProps> = memo(
     characterPortraitUrls,
     characterAvatarUrls,
     profileAvatarUrl,
+    userShowName,
     localizeDirections,
   }) => {
     // All the logic for measuring height (useRef, useEffect, setSize) has been removed.
@@ -62,20 +74,20 @@ const ChatLogRow: FC<ChatLogRowProps> = memo(
       return (
         <TempTurnDisplay
           isProcessing={isProcessing}
+          rerollPhase={rerollPhase}
+          onEditStateChange={onEditStateChange}
           onRegenerate={onRegenerateResponse}
           onContinueResponse={onContinueResponse}
           onDelete={onDeleteTempTurn}
           tempTurn={turn as TempChatTurn}
           currentTempSetNo={currentTempSetNo}
           changeTempSetNo={changeTempSetNo}
-          userEditInput={userEditInput}
-          botEditInput={botEditInput}
-          onEditTempTurnText={onEditTempTurnText}
           onSaveTempTurnText={onSaveTempTurnText}
           displayMode={displayMode}
           characterPortraitUrls={characterPortraitUrls}
           characterAvatarUrls={characterAvatarUrls}
           profileAvatarUrl={profileAvatarUrl}
+          userShowName={userShowName}
           localizeDirections={localizeDirections}
         />
       );

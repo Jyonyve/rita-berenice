@@ -13,12 +13,14 @@ import {
   ReceiveBotResponseStreamEvent,
 } from '@rita-berenice/shared/api';
 import { ApiError } from '@rita-berenice/shared/domain';
+import type { ClientStreamTiming } from '../../util/streamTimingUtils.js';
 
 interface ReceiveBotResponseStreamVariables {
   request: ReceiveBotResponseRequest;
   onDelta?: (text: string) => void;
   onStatus?: (stage: ChatGenerationStage) => void;
   signal?: AbortSignal;
+  timing?: ClientStreamTiming;
 }
 
 interface EnqueueFinalizationVariables {
@@ -31,6 +33,7 @@ interface ContinueTempResponseStreamVariables {
   onDelta?: (text: string) => void;
   onStatus?: (stage: ChatGenerationStage) => void;
   signal?: AbortSignal;
+  timing?: ClientStreamTiming;
 }
 
 /**
@@ -85,7 +88,7 @@ export const useOrchestrationApi = () => {
     Error, // Error type
     ReceiveBotResponseStreamVariables
   >({
-    mutationFn: async ({ request, onDelta, onStatus, signal }) => {
+    mutationFn: async ({ request, onDelta, onStatus, signal, timing }) => {
       const url = genApiUrl(MODULE_NAME, 'receiveBotResponseStream');
       let completedTurn: TempChatTurn | undefined;
 
@@ -113,6 +116,7 @@ export const useOrchestrationApi = () => {
           }
         },
         signal,
+        timing ? { correlationId: timing.correlationId, onFirstChunk: () => timing.markFirstChunk() } : undefined,
       );
 
       if (!completedTurn) {
@@ -123,7 +127,7 @@ export const useOrchestrationApi = () => {
   });
 
   const continueTempResponse = useMutation<TempChatTurn, Error, ContinueTempResponseStreamVariables>({
-    mutationFn: async ({ request, onDelta, onStatus, signal }) => {
+    mutationFn: async ({ request, onDelta, onStatus, signal, timing }) => {
       const url = genApiUrl(MODULE_NAME, 'continueTempResponseStream');
       let completedTurn: TempChatTurn | undefined;
 
@@ -149,6 +153,7 @@ export const useOrchestrationApi = () => {
           }
         },
         signal,
+        timing ? { correlationId: timing.correlationId, onFirstChunk: () => timing.markFirstChunk() } : undefined,
       );
 
       if (!completedTurn) throw new ApiError(502, 'The continuation stream ended before completion.');

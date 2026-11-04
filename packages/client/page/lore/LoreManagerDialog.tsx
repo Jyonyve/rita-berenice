@@ -32,7 +32,7 @@ import { GlassButton, GlassCard } from '../../layout/component/glass/index.js';
 import { mobileVisualViewportDialogSx } from '../../style/mobileDialogStyles.js';
 import { getClientErrorMessage } from '../../util/clientApiHelpers.js';
 import { getLangText } from '../../util/translateUtils.js';
-import { sortSessionSummaries, syncEditingLoreRetrievalPreference } from './loreScope.js';
+import { formatSummaryTurnScope, syncEditingLoreRetrievalPreference } from './loreScope.js';
 
 const CATEGORIES: Exclude<LoreCategory, 'World'>[] = [
   'Character',
@@ -51,7 +51,7 @@ const CATEGORIES: Exclude<LoreCategory, 'World'>[] = [
 ];
 
 type LoreDraft = { title: string; content: string; category: LoreCategory };
-type SessionDialogTab = 'memory' | 'summary';
+type SessionDialogTab = 'memory' | 'summary' | 'rofan';
 const emptyDraft: LoreDraft = { title: '', content: '', category: 'Other' };
 
 export const LoreManagerDialog: FC<{
@@ -67,10 +67,11 @@ export const LoreManagerDialog: FC<{
   const sessionQuery = getLoresBySession(sessionId ?? '');
   const factualSummaryQuery = getRecapsBySessionId(sessionId ?? '', METADATA_TYPES.RECAP);
   const relationshipSummaryQuery = getRecapsBySessionId(sessionId ?? '', METADATA_TYPES.RELATIONSHIP);
+  const rofanQuery = getRecapsBySessionId(sessionId ?? '', METADATA_TYPES.SUMMARY);
   const query = sessionId ? sessionQuery : characterQuery;
   const lores = useMemo(() => query.data?.loreInfos ?? [], [query.data?.loreInfos]);
   const summaries = useMemo(
-    () => sortSessionSummaries([...(factualSummaryQuery.data ?? []), ...(relationshipSummaryQuery.data ?? [])]),
+    () => [...(factualSummaryQuery.data ?? []), ...(relationshipSummaryQuery.data ?? [])],
     [factualSummaryQuery.data, relationshipSummaryQuery.data],
   );
   const summaryIsPending = factualSummaryQuery.isPending || relationshipSummaryQuery.isPending;
@@ -193,6 +194,7 @@ export const LoreManagerDialog: FC<{
           >
             <Tab value="memory" label={getLangText(LANG_KEYS.SESSION_LORE)} />
             <Tab value="summary" label={getLangText(LANG_KEYS.SESSION_SUMMARY)} />
+            <Tab value="rofan" label={getLangText(LANG_KEYS.ROFAN_SUMMARY)} />
           </Tabs>
         ) : null}
 
@@ -286,6 +288,7 @@ export const LoreManagerDialog: FC<{
 
             <Box
               component="form"
+              id="session-lore-form"
               onSubmit={(event) => {
                 event.preventDefault();
                 void handleSave();
@@ -340,34 +343,38 @@ export const LoreManagerDialog: FC<{
                   helperText={sessionId ? `${draft.content.length}/${SESSION_LORE_CONTENT_MAX_LENGTH}` : undefined}
                 />
                 {saveError ? <Alert severity="error">{saveError}</Alert> : null}
-                <Box sx={{ display: 'flex', justifyContent: 'flex-end', gap: 1 }}>
-                  {editingLore ? (
-                    <GlassButton onClick={resetEditor} disabled={isSaving}>
-                      {getLangText(LANG_KEYS.CANCEL)}
-                    </GlassButton>
-                  ) : null}
-                  <GlassButton
-                    type="submit"
-                    colorVariant="secondary"
-                    disabled={
-                      isSaving ||
-                      !draft.title.trim() ||
-                      !draft.content.trim() ||
-                      Boolean(
-                        sessionId &&
-                          (draft.title.trim().length > SESSION_LORE_TITLE_MAX_LENGTH ||
-                            draft.content.trim().length > SESSION_LORE_CONTENT_MAX_LENGTH),
-                      )
-                    }
-                    aria-busy={isSaving}
-                    startIcon={editingLore ? <EditOutlinedIcon /> : <AddIcon />}
-                  >
-                    {getLangText(isSaving ? LANG_KEYS.SAVING : LANG_KEYS.SAVE)}
-                  </GlassButton>
-                </Box>
               </Stack>
             </Box>
           </>
+        ) : activeTab === 'rofan' ? (
+          <Stack spacing={1.5}>
+            <Alert severity="info">{getLangText(LANG_KEYS.ROFAN_SUMMARY_DESCRIPTION)}</Alert>
+            {rofanQuery.isPending ? (
+              <Box role="status">
+                <CircularProgress aria-label={getLangText(LANG_KEYS.LOADING_SESSION_SUMMARY)} />
+              </Box>
+            ) : rofanQuery.error ? (
+              <Alert
+                severity="error"
+                action={
+                  <GlassButton onClick={() => void rofanQuery.refetch()}>{getLangText(LANG_KEYS.RETRY)}</GlassButton>
+                }
+              >
+                {getClientErrorMessage(rofanQuery.error, getLangText(LANG_KEYS.SESSION_SUMMARY_LOAD_FAILED))}
+              </Alert>
+            ) : rofanQuery.data?.length ? (
+              rofanQuery.data.map((item) => (
+                <GlassCard key={item.recapId} variant="outlined">
+                  <Typography variant="caption">
+                    {getLangText(LANG_KEYS.TURN_RANGE)} {item.turnStart}–{item.turnEnd}
+                  </Typography>
+                  <Typography sx={{ whiteSpace: 'pre-wrap' }}>{item.content}</Typography>
+                </GlassCard>
+              ))
+            ) : (
+              <Typography color="text.secondary">{getLangText(LANG_KEYS.NO_ROFAN_SUMMARY)}</Typography>
+            )}
+          </Stack>
         ) : (
           <>
             <Alert severity="info" sx={{ mb: 2 }}>
@@ -413,7 +420,11 @@ export const LoreManagerDialog: FC<{
                           )}
                         />
                         <Typography variant="caption" color="text.secondary">
-                          {getLangText(LANG_KEYS.TURN_RANGE)} {summaryItem.turnStart}–{summaryItem.turnEnd}
+                          {formatSummaryTurnScope(summaryItem, {
+                            stateAt: getLangText(LANG_KEYS.RELATIONSHIP_STATE_AT),
+                            evaluation: getLangText(LANG_KEYS.EVALUATION_WINDOW),
+                            turns: getLangText(LANG_KEYS.TURN_RANGE),
+                          })}
                         </Typography>
                       </Stack>
                       <Typography sx={{ whiteSpace: 'pre-wrap' }}>{summaryItem.content}</Typography>
@@ -429,6 +440,27 @@ export const LoreManagerDialog: FC<{
         <GlassButton onClick={handleClose} disabled={isSaving}>
           {getLangText(LANG_KEYS.CANCEL)}
         </GlassButton>
+        {activeTab === 'memory' ? (
+          <GlassButton
+            type="submit"
+            form="session-lore-form"
+            colorVariant="secondary"
+            disabled={
+              isSaving ||
+              !draft.title.trim() ||
+              !draft.content.trim() ||
+              Boolean(
+                sessionId &&
+                  (draft.title.trim().length > SESSION_LORE_TITLE_MAX_LENGTH ||
+                    draft.content.trim().length > SESSION_LORE_CONTENT_MAX_LENGTH),
+              )
+            }
+            aria-busy={isSaving}
+            startIcon={editingLore ? <EditOutlinedIcon /> : <AddIcon />}
+          >
+            {getLangText(isSaving ? LANG_KEYS.SAVING : LANG_KEYS.SAVE)}
+          </GlassButton>
+        ) : null}
       </DialogActions>
     </Dialog>
   );

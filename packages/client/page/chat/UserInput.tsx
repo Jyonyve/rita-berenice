@@ -15,18 +15,21 @@ import {
   Typography,
 } from '@mui/material';
 import React, { ChangeEventHandler, FC, useCallback, useEffect, useState } from 'react';
+import { useNavigate } from 'react-router';
 import { createPortal } from 'react-dom';
 import { GlassMenu, GlassMenuItem } from '../../layout/component/glass/index.js';
 import { useToast } from '../../provider/ToastProvider.jsx';
 import { getLangAlertText, getLangText } from '../../util/translateUtils.js';
 import { AiModelSelector } from './AiModelSelector.jsx';
 import SettingsIcon from '@mui/icons-material/Settings';
+import PlayArrowRoundedIcon from '@mui/icons-material/PlayArrowRounded';
 import ForumOutlinedIcon from '@mui/icons-material/ForumOutlined';
 import MenuBookOutlinedIcon from '@mui/icons-material/MenuBookOutlined';
 import KeyIcon from '@mui/icons-material/Key';
 import StopCircleOutlinedIcon from '@mui/icons-material/StopCircleOutlined';
 import SendRoundedIcon from '@mui/icons-material/SendRounded';
 import NoteAltOutlinedIcon from '@mui/icons-material/NoteAltOutlined';
+import TranslateOutlinedIcon from '@mui/icons-material/TranslateOutlined';
 import { LANG_KEYS, REQUEST_CHARACTER_LIMIT } from '@rita-berenice/shared/config';
 import {
   API_KEY_TYPE_LABELS,
@@ -50,14 +53,18 @@ import { AdultSwitch } from '../../layout/component/AdultSwitch.js';
 import { HeaderIconButton } from '../../layout/component/HeaderIconButton.js';
 import { SESSION_CONTROLS_ID } from '../../layout/SessionHeader.js';
 import { silver } from '../../style/colors.js';
+import { getComposerMode } from './actionTurnDisplay.js';
+import { TrackerPresetPicker } from './TrackerPresetPicker.js';
 
 interface UserInputProps {
+  sessionId: string;
   userId: string;
   value: string;
   isProcessing: boolean;
   isDisabled: boolean;
   onChange: ChangeEventHandler<HTMLInputElement | HTMLTextAreaElement>;
   onSend: () => void;
+  onContinueStory: () => void;
   onCancel: () => void;
   modelName: string;
   onAiModel: (modelName: string) => void;
@@ -71,6 +78,9 @@ interface UserInputProps {
   contentPolicy: SessionContentPolicy;
   isContentPolicyUpdating: boolean;
   onContentPolicy: (contentPolicy: SessionContentPolicy) => void;
+  trackerPresetId?: string;
+  isTrackerPresetUpdating: boolean;
+  onTrackerPreset: (trackerPresetId?: string) => void;
   onOpenUserNoteModal: () => void;
   isMobileLayout: boolean;
   onFocusChange: (focused: boolean) => void;
@@ -80,12 +90,14 @@ interface UserInputProps {
 }
 
 export const UserInput: FC<UserInputProps> = ({
+  sessionId,
   userId,
   value,
   isProcessing,
   isDisabled,
   onChange,
   onSend,
+  onContinueStory,
   onCancel,
   modelName,
   onAiModel,
@@ -99,12 +111,16 @@ export const UserInput: FC<UserInputProps> = ({
   contentPolicy,
   isContentPolicyUpdating,
   onContentPolicy,
+  trackerPresetId,
+  isTrackerPresetUpdating,
+  onTrackerPreset,
   onOpenUserNoteModal,
   isMobileLayout,
   onFocusChange,
   apiKeyPrompt,
   onApiKeyPromptHandled,
 }) => {
+  const navigate = useNavigate();
   const { addToast } = useToast();
   const theme = useTheme();
   const [apiKeyDialogOpen, setApiKeyDialogOpen] = useState(false);
@@ -133,8 +149,8 @@ export const UserInput: FC<UserInputProps> = ({
   }, [apiKeyPrompt, openApiKeyDialog, onApiKeyPromptHandled]);
 
   // State for controlling the settings dropdown menu
-  const [anchorEl, setAnchorEl] = useState<null | HTMLElement>(null);
-  const [headerControlsTarget, setHeaderControlsTarget] = useState<HTMLElement | null>(null);
+  const [anchorEl, setAnchorEl] = useState<HTMLElement>();
+  const [headerControlsTarget, setHeaderControlsTarget] = useState<HTMLElement>();
   const isMenuOpen = Boolean(anchorEl);
   const canDecreaseFontSize = chatFontSize > MIN_CHAT_FONT_SIZE;
   const canIncreaseFontSize = chatFontSize < MAX_CHAT_FONT_SIZE;
@@ -153,7 +169,7 @@ export const UserInput: FC<UserInputProps> = ({
   };
 
   useEffect(() => {
-    setHeaderControlsTarget(document.getElementById(SESSION_CONTROLS_ID));
+    setHeaderControlsTarget(document.getElementById(SESSION_CONTROLS_ID) ?? undefined);
   }, []);
 
   useEffect(() => () => onFocusChange(false), [onFocusChange]);
@@ -164,7 +180,7 @@ export const UserInput: FC<UserInputProps> = ({
   };
 
   const handleMenuClose = () => {
-    setAnchorEl(null);
+    setAnchorEl(undefined);
   };
 
   const handleSend = async () => {
@@ -180,6 +196,14 @@ export const UserInput: FC<UserInputProps> = ({
     }
   };
 
+  const handleContinueStory = () => {
+    if (import.meta.env.VITE_APP_MODE === 'static') {
+      addToast(getLangAlertText(LANG_KEYS.STATIC_SENDING_DISABLE), 'warning');
+      return;
+    }
+    onContinueStory();
+  };
+
   const handleKeyDown = (event: React.KeyboardEvent) => {
     if (event.key === 'Enter') {
       if (event.ctrlKey || event.metaKey) {
@@ -191,19 +215,39 @@ export const UserInput: FC<UserInputProps> = ({
     }
   };
 
-  const isSendDisabled = !isProcessing && (isDisabled || !value.trim());
+  const isContinueRequest = getComposerMode(value) === 'continue';
+  const isSendDisabled =
+    !isProcessing && (isDisabled || (isContinueRequest ? !modelName : value.length > REQUEST_CHARACTER_LIMIT));
   const sendControl = (
-    <Tooltip title={isProcessing ? getLangText(LANG_KEYS.STOP_GENERATION) : getLangText(LANG_KEYS.SEND)}>
-      <IconButton
-        size="small"
-        onPointerDown={(event) => event.preventDefault()}
-        onClick={isProcessing ? onCancel : handleSend}
-        disabled={isSendDisabled}
-        aria-label={isProcessing ? getLangText(LANG_KEYS.STOP_GENERATION) : getLangText(LANG_KEYS.SEND)}
-        sx={{ color: isProcessing ? 'text.secondary' : 'secondary.main' }}
-      >
-        {isProcessing ? <StopCircleOutlinedIcon /> : <SendRoundedIcon />}
-      </IconButton>
+    <Tooltip
+      title={
+        isProcessing
+          ? getLangText(LANG_KEYS.STOP_GENERATION)
+          : getLangText(isContinueRequest ? LANG_KEYS.CONTINUE_ASK : LANG_KEYS.CREATE_TEMP_TURN)
+      }
+    >
+      <span>
+        <IconButton
+          size="small"
+          onPointerDown={(event) => event.preventDefault()}
+          onClick={isProcessing ? onCancel : isContinueRequest ? handleContinueStory : handleSend}
+          disabled={isSendDisabled}
+          aria-label={
+            isProcessing
+              ? getLangText(LANG_KEYS.STOP_GENERATION)
+              : getLangText(isContinueRequest ? LANG_KEYS.CONTINUE_ASK : LANG_KEYS.CREATE_TEMP_TURN)
+          }
+          sx={{ color: isProcessing ? 'text.secondary' : 'secondary.main' }}
+        >
+          {isProcessing ? (
+            <StopCircleOutlinedIcon />
+          ) : isContinueRequest ? (
+            <PlayArrowRoundedIcon />
+          ) : (
+            <SendRoundedIcon />
+          )}
+        </IconButton>
+      </span>
     </Tooltip>
   );
 
@@ -294,6 +338,15 @@ export const UserInput: FC<UserInputProps> = ({
               {getLangText(LANG_KEYS.USER_NOTE)}
             </GlassMenuItem>
             <GlassMenuItem
+              onClick={() => navigate(`/term/${sessionId}`)}
+              colorVariant="silver"
+              compact
+              sx={{ height: sessionSettingControlHeight, minHeight: sessionSettingControlHeight, py: 0 }}
+            >
+              <TranslateOutlinedIcon fontSize="small" sx={{ mr: 1 }} />
+              고유명사
+            </GlassMenuItem>
+            <GlassMenuItem
               onClick={() => {
                 handleMenuClose();
                 openApiKeyDialog(requiredKeyType);
@@ -305,13 +358,21 @@ export const UserInput: FC<UserInputProps> = ({
               <KeyIcon fontSize="small" sx={{ mr: 1 }} />
               {getLangText(LANG_KEYS.API_KEYS)}
             </GlassMenuItem>
+            <Box sx={{ px: 1, py: 0.75, width: '100%' }} onClick={(event) => event.stopPropagation()}>
+              <TrackerPresetPicker
+                value={trackerPresetId}
+                disabled={isProcessing || isTrackerPresetUpdating}
+                onChange={onTrackerPreset}
+              />
+            </Box>
             <Box
               sx={{
                 px: 1,
                 py: 0.5,
                 display: 'flex',
                 alignItems: 'center',
-                justifyContent: 'space-between',
+                justifyContent: 'flex-start',
+                flexWrap: { xs: 'wrap', sm: 'nowrap' },
                 gap: 1,
                 width: '100%',
               }}
@@ -359,7 +420,10 @@ export const UserInput: FC<UserInputProps> = ({
                 py: 0.5,
                 display: 'flex',
                 alignItems: 'center',
-                justifyContent: 'flex-end',
+                // Keep the second controls row aligned with the first when the
+                // menu is too narrow to accommodate every control in one row.
+                justifyContent: 'flex-start',
+                flexWrap: { xs: 'wrap', sm: 'nowrap' },
                 gap: 1,
               }}
               onClick={(event) => event.stopPropagation()}

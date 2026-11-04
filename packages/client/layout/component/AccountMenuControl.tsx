@@ -12,7 +12,7 @@ export type AccountMenuControlProps = {
   isLoggedIn: boolean;
   isSessionLoading: boolean;
   isMenuOpen: boolean;
-  menuAnchor: HTMLElement | null;
+  menuAnchor?: HTMLElement;
   userAvatarUrl?: string;
   onAccountMenuOpen: (event: MouseEvent<HTMLElement>) => void;
   onAccountMenuClose: () => void;

@@ -5,6 +5,7 @@ import SaveIcon from '@mui/icons-material/Save';
 import { Box, IconButton, TextField, Typography, useTheme } from '@mui/material';
 import { FC, memo, useState } from 'react';
 import { DisplayTurn } from '@rita-berenice/shared/domain';
+import { shouldShowUserMessage } from './actionTurnDisplay.js';
 import type { ChatDisplayMode } from './chatDisplayMode.js';
 import { LANG_KEYS, REQUEST_CHARACTER_LIMIT, RESPONSE_EDIT_CHARACTER_LIMIT } from '@rita-berenice/shared/config';
 import type { PortraitUrlMap } from '@rita-berenice/shared/config';
@@ -14,11 +15,18 @@ import { ConversationEntry } from './ConversationEntry.js';
 import { GlassBox } from '../../layout/component/glass/index.js';
 import { getLangText } from '../../util/translateUtils.js';
 import { parseEntriesToText } from '../../util/chatParseUtils.js';
-import { isResponseEditAllowed, isResponseEditChangeAllowed } from '@rita-berenice/shared/util';
+import { isResponseEditAllowed, isResponseEditChangeAllowed, validateTrackerValues } from '@rita-berenice/shared/util';
+import { ConversationTrackerDisplay, getTrackerDefinition } from './ConversationTracker.js';
+import { getResponseDisplayEntries } from './responseDisplay.js';
 
 interface FixedTurnDisplayProps {
   turn: DisplayTurn;
-  onUpdateTurn: (sequence: number, userText: string, botText: string) => Promise<void>;
+  onUpdateTurn: (
+    sequence: number,
+    userText: string,
+    botText: string,
+    trackerValues?: Record<string, string>,
+  ) => Promise<void>;
   onDeleteFromHere: (sequence: number) => Promise<void>;
   displayMode: ChatDisplayMode;
   characterPortraitUrls?: PortraitUrlMap;
@@ -43,6 +51,7 @@ export const FixedTurnDisplay: FC<FixedTurnDisplayProps> = memo(
     const [isBusy, setIsBusy] = useState(false);
     const [userEditInput, setUserEditInput] = useState('');
     const [botEditInput, setBotEditInput] = useState('');
+    const [trackerEditValues, setTrackerEditValues] = useState<Record<string, string>>({});
     const [showActions, setShowActions] = useState(false);
 
     const handleToggleActions = () => {
@@ -56,6 +65,7 @@ export const FixedTurnDisplay: FC<FixedTurnDisplayProps> = memo(
     const handleStartEdit = () => {
       setUserEditInput(parseEntriesToText(turn.request.entries));
       setBotEditInput(parseEntriesToText(turn.response.entries));
+      setTrackerEditValues({ ...(turn.response.tracker?.values ?? {}) });
       setIsEditing(true);
     };
 
@@ -64,7 +74,12 @@ export const FixedTurnDisplay: FC<FixedTurnDisplayProps> = memo(
     const handleSaveEdit = async () => {
       setIsBusy(true);
       try {
-        await onUpdateTurn(turn.sequence, userEditInput, botEditInput);
+        await onUpdateTurn(
+          turn.sequence,
+          userEditInput,
+          botEditInput,
+          turn.response.tracker ? trackerEditValues : undefined,
+        );
         setIsEditing(false);
         setShowActions(false);
       } finally {
@@ -85,6 +100,9 @@ export const FixedTurnDisplay: FC<FixedTurnDisplayProps> = memo(
     const originalBotText = parseEntriesToText(turn.response.entries);
     const isUserTextOverflow = userEditInput.length > REQUEST_CHARACTER_LIMIT;
     const isBotEditInvalid = !isResponseEditAllowed(originalBotText, botEditInput);
+    const trackerDefinition =
+      turn.response.tracker?.status === 'complete' ? getTrackerDefinition(turn.response.tracker) : undefined;
+    const isTrackerEditInvalid = !!trackerDefinition && !validateTrackerValues(trackerDefinition, trackerEditValues);
 
     return (
       <Box
@@ -141,15 +159,37 @@ export const FixedTurnDisplay: FC<FixedTurnDisplayProps> = memo(
               }}
               error={isBotEditInvalid}
             />
+            {turn.response.tracker
+              ? getTrackerDefinition(turn.response.tracker)?.fields.map((field) => (
+                  <TextField
+                    key={field.key}
+                    fullWidth
+                    multiline={field.presentation !== 'percent'}
+                    label={field.label}
+                    value={trackerEditValues[field.key] ?? ''}
+                    onChange={(event) =>
+                      setTrackerEditValues((current) => ({ ...current, [field.key]: event.target.value }))
+                    }
+                    disabled={isBusy}
+                    inputProps={{
+                      maxLength: 2000,
+                      inputMode: field.presentation === 'percent' ? 'decimal' : undefined,
+                    }}
+                    sx={{ mt: 1 }}
+                  />
+                ))
+              : null}
           </GlassBox>
         ) : isConversationMode ? (
           <>
-            <ConversationMessage
-              message={turn.request}
-              role="user"
-              avatarUrl={profileAvatarUrl}
-              localizeDirections={localizeDirections}
-            />
+            {shouldShowUserMessage(turn.request.actionKind) ? (
+              <ConversationMessage
+                message={turn.request}
+                role="user"
+                avatarUrl={profileAvatarUrl}
+                localizeDirections={localizeDirections}
+              />
+            ) : null}
             <ConversationMessage
               message={turn.response}
               role="assistant"
@@ -160,18 +200,21 @@ export const FixedTurnDisplay: FC<FixedTurnDisplayProps> = memo(
         ) : (
           <>
             <Box sx={{ mb: 1 }}>
-              {turn.request.entries.map((entry, idx) => (
-                <Box key={`req-${turn.sequence}-${idx}`}>
-                  <ConversationEntry entry={entry} role="user" localizeDirections={localizeDirections} />
-                </Box>
-              ))}
+              {shouldShowUserMessage(turn.request.actionKind)
+                ? turn.request.entries.map((entry, idx) => (
+                    <Box key={`req-${turn.sequence}-${idx}`}>
+                      <ConversationEntry entry={entry} role="user" localizeDirections={localizeDirections} />
+                    </Box>
+                  ))
+                : null}
             </Box>
             <Box sx={{ mb: 1 }}>
-              {turn.response.entries.map((entry, idx) => (
+              {getResponseDisplayEntries(turn.response).map((entry, idx) => (
                 <Box key={`res-${turn.sequence}-${idx}`}>
                   <ConversationEntry entry={entry} role="assistant" localizeDirections={localizeDirections} />
                 </Box>
               ))}
+              {turn.response.tracker ? <ConversationTrackerDisplay tracker={turn.response.tracker} /> : null}
             </Box>
           </>
         )}
@@ -210,32 +253,41 @@ export const FixedTurnDisplay: FC<FixedTurnDisplayProps> = memo(
               >
                 <CancelIcon sx={{ fontSize: '14px' }} />
               </IconButton>
-              <IconButton
-                size="small"
-                onClick={handleSaveEdit}
-                disabled={
-                  isBusy || !userEditInput.trim() || !botEditInput.trim() || isUserTextOverflow || isBotEditInvalid
-                }
-                title={getLangText(LANG_KEYS.SAVE_CHANGES)}
-                color="secondary"
-              >
-                <SaveIcon sx={{ fontSize: '14px' }} />
-              </IconButton>
+              {shouldShowUserMessage(turn.request.actionKind) ? (
+                <IconButton
+                  size="small"
+                  onClick={handleSaveEdit}
+                  disabled={
+                    isBusy ||
+                    !userEditInput.trim() ||
+                    !botEditInput.trim() ||
+                    isUserTextOverflow ||
+                    isBotEditInvalid ||
+                    isTrackerEditInvalid
+                  }
+                  title={getLangText(LANG_KEYS.SAVE_CHANGES)}
+                  color="secondary"
+                >
+                  <SaveIcon sx={{ fontSize: '14px' }} />
+                </IconButton>
+              ) : null}
             </>
           ) : (
             <>
-              <IconButton
-                size="small"
-                onClick={handleStartEdit}
-                disabled={isBusy}
-                title={getLangText(LANG_KEYS.EDIT_THIS_TURN)}
-                sx={{
-                  transition: 'color 0.2s ease-in-out',
-                  '&:hover': { color: theme.palette.primary.dark },
-                }}
-              >
-                <EditIcon sx={{ fontSize: '14px' }} />
-              </IconButton>
+              {!turn.request.actionKind ? (
+                <IconButton
+                  size="small"
+                  onClick={handleStartEdit}
+                  disabled={isBusy}
+                  title={getLangText(LANG_KEYS.EDIT_THIS_TURN)}
+                  sx={{
+                    transition: 'color 0.2s ease-in-out',
+                    '&:hover': { color: theme.palette.primary.dark },
+                  }}
+                >
+                  <EditIcon sx={{ fontSize: '14px' }} />
+                </IconButton>
+              ) : null}
               {turn.sequence > 0 && (
                 <IconButton
                   size="small"

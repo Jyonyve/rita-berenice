@@ -23,20 +23,13 @@ export interface OperationLogger {
 class SingleFlowLogger {
   private static instance: SingleFlowLogger;
   private filePath: string;
+  private pending: Promise<void> = Promise.resolve();
+  private queuedBytes = 0;
+  private lastFailureAt = 0;
 
   private constructor() {
     // Single flow log file for all modules
     this.filePath = path.resolve(process.cwd(), 'logs', 'rita-combined-flow.jsonl');
-
-    if (this.isDisabled()) {
-      return;
-    }
-
-    // Ensure directory exists
-    const dir = path.dirname(this.filePath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
   }
 
   public static getInstance(): SingleFlowLogger {
@@ -63,8 +56,40 @@ class SingleFlowLogger {
       ...(data !== undefined && { data }),
     };
 
-    const jsonLine = JSON.stringify(logEntry);
-    fs.appendFileSync(this.filePath, jsonLine + '\n', 'utf8');
+    let line: string;
+    try {
+      line = JSON.stringify(logEntry) + '\n';
+    } catch {
+      this.reportFailure('Log entry could not be serialized');
+      return;
+    }
+    const bytes = Buffer.byteLength(line);
+    if (this.queuedBytes + bytes > 8 * 1024 * 1024) {
+      this.reportFailure('Log write backlog exceeded 8 MiB; entry dropped');
+      return;
+    }
+    this.queuedBytes += bytes;
+    this.pending = this.pending.then(async () => {
+      try {
+        await fs.promises.mkdir(path.dirname(this.filePath), { recursive: true });
+        await fs.promises.appendFile(this.filePath, line, 'utf8');
+      } catch {
+        this.reportFailure('Unable to write JSONL log');
+      } finally {
+        this.queuedBytes -= bytes;
+      }
+    });
+  }
+
+  private reportFailure(message: string): void {
+    if (Date.now() - this.lastFailureAt > 10_000) {
+      this.lastFailureAt = Date.now();
+      console.error(`[flowLogger] ${message}`);
+    }
+  }
+
+  public async flush(): Promise<void> {
+    await this.pending;
   }
 
   public log(module: string, message: string, data?: LogContext): void {

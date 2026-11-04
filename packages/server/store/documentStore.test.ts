@@ -14,6 +14,7 @@ import {
   applyDocumentRetrievalPreference,
   documentToEmbeddingContent,
   hydrateEligibleDocuments,
+  toAuthoritativeDocumentInfo,
   type DocumentRetrievalRow,
 } from './documentStore.js';
 
@@ -25,13 +26,13 @@ const draft = (overrides: Partial<DocumentInfo> = {}): DocumentInfo => ({
   origin: 'manual',
   status: 'draft',
   retrievalEnabled: false,
-  title: '관측소 사건 보고서',
-  body: '신호 단절과 관련한 내부 보고 내용.',
+  title: '화이트아웃 사건 보고서',
+  body: '엔스테 실종과 관련한 내부 보고 내용.',
   documentKind: '사건 보고서',
-  issuer: '북부 관측소',
-  viewpoint: '현장 조사팀',
+  issuer: '화이트아웃 한국지부',
+  viewpoint: '한국지부 조사팀',
   claimMode: 'report',
-  eventKey: 'observatory-incident-2',
+  eventKey: 'sample_setting-incident-2',
   timelineOrder: 42,
   inWorldTime: '두 번째 습격 직후',
   groundingMode: 'invented',
@@ -71,6 +72,25 @@ test('draft update increments revision and preserves retrieval isolation', () =>
   assert.equal(updated.retrievalEnabled, false);
 });
 
+test('timeline order treats null like omission and clears only with the explicit clear flag', () => {
+  const omitted = documentDraftUpdateSchema.parse({ title: 'Untouched timeline', expectedRevision: 1 });
+  const nullValue = documentDraftUpdateSchema.parse({
+    timelineOrder: null,
+    title: 'Untouched timeline',
+    expectedRevision: 1,
+  });
+  assert.equal(omitted.timelineOrder, undefined);
+  assert.equal(nullValue.timelineOrder, undefined);
+  assert.equal(documentDraftUpdateSchema.parse({ timelineOrder: 0, expectedRevision: 1 }).timelineOrder, 0);
+  assert.equal(
+    documentDraftUpdateSchema.safeParse({ timelineOrder: 7, clearTimelineOrder: true, expectedRevision: 1 }).success,
+    false,
+  );
+  const clearRequest = documentDraftUpdateSchema.parse({ clearTimelineOrder: true, expectedRevision: 1 });
+  const updated = applyDocumentDraftUpdate(draft(), clearRequest, '2026-07-21T01:00:00.000Z');
+  assert.equal(updated.timelineOrder, undefined);
+});
+
 test('approved documents cannot be edited as drafts', () => {
   assert.throws(
     () =>
@@ -99,14 +119,14 @@ test('embedding text labels the document as viewpoint-bound material', () => {
   const content = documentToEmbeddingContent(draft({ groundingMode: 'mixed' }));
 
   assert.match(content, /In-world document/);
-  assert.match(content, /Issuer: 북부 관측소/);
-  assert.match(content, /Viewpoint: 현장 조사팀/);
+  assert.match(content, /Issuer: 화이트아웃 한국지부/);
+  assert.match(content, /Viewpoint: 한국지부 조사팀/);
   assert.match(content, /Claim mode: report/);
-  assert.match(content, /Event identity: observatory-incident-2/);
+  assert.match(content, /Event identity: sample_setting-incident-2/);
   assert.match(content, /In-world timeline order: 42/);
   assert.match(content, /In-world time: 두 번째 습격 직후/);
   assert.match(content, /Grounding: mixed/);
-  assert.match(content, /신호 단절/);
+  assert.match(content, /엔스테 실종/);
 });
 
 test('draft metadata keeps repeated in-world events distinct and can clear timeline order', () => {
@@ -114,8 +134,8 @@ test('draft metadata keeps repeated in-world events distinct and can clear timel
     draft(),
     {
       claimMode: 'opinion',
-      eventKey: 'observatory-incident-1',
-      timelineOrder: null,
+      eventKey: 'sample_setting-incident-1',
+      clearTimelineOrder: true,
       inWorldTime: '첫 번째 습격 다음 날',
       expectedRevision: 1,
     },
@@ -123,7 +143,7 @@ test('draft metadata keeps repeated in-world events distinct and can clear timel
   );
 
   assert.equal(updated.claimMode, 'opinion');
-  assert.equal(updated.eventKey, 'observatory-incident-1');
+  assert.equal(updated.eventKey, 'sample_setting-incident-1');
   assert.equal(updated.timelineOrder, undefined);
   assert.equal(updated.inWorldTime, '첫 번째 습격 다음 날');
 });
@@ -143,19 +163,20 @@ test('AI draft rewrite preserves draft isolation and existing RAG preference', (
   const updated = applyDocumentDraftRewrite(
     draft({ retrievalEnabled: true }),
     {
-      editInstruction: 'Rewrite as an observatory internal report.',
+      editInstruction: 'Rewrite as a fictional setting report.',
       modelName: 'model-1',
       expectedRevision: 1,
+      clientRequestId: '00000000-0000-4000-8000-000000000001',
     },
     {
-      title: '관측소 내부 보고서',
+      title: '화이트아웃 내부 보고서',
       body: '개정된 보고 내용.',
       documentKind: '내부 보고서',
-      issuer: '북부 관측소',
+      issuer: '화이트아웃',
       viewpoint: '기록 담당자',
       claimMode: 'report',
       groundingMode: 'grounded',
-      requestText: 'Rewrite as an observatory internal report.',
+      requestText: 'Rewrite as a Fictional Setting internal report.',
       sourceRefs: {
         chatTurnIds: ['turn-1'],
         loreIds: [],
@@ -205,7 +226,12 @@ test('manual, generated, and rewritten drafts receive identical approval eligibi
     draft({ origin: 'generated' }),
     applyDocumentDraftRewrite(
       draft({ origin: 'manual' }),
-      { editInstruction: 'Rewrite.', modelName: 'model-1', expectedRevision: 1 },
+      {
+        editInstruction: 'Rewrite.',
+        modelName: 'model-1',
+        expectedRevision: 1,
+        clientRequestId: '00000000-0000-4000-8000-000000000002',
+      },
       {
         title: 'Rewritten',
         body: 'Rewritten body',
@@ -240,7 +266,12 @@ test('approved content cannot be directly edited or rewritten with a stale embed
     () =>
       applyDocumentDraftRewrite(
         approved,
-        { editInstruction: 'Replace it.', modelName: 'model-1', expectedRevision: approved.revision },
+        {
+          editInstruction: 'Replace it.',
+          modelName: 'model-1',
+          expectedRevision: approved.revision,
+          clientRequestId: '00000000-0000-4000-8000-000000000003',
+        },
         {
           title: 'Replacement',
           body: 'Replacement',
@@ -289,8 +320,8 @@ test('current PostgreSQL lifecycle state is authoritative over stale vector matc
 
   const [hydrated] = hydrateEligibleDocuments([retrievalRow()], staleResult, scope);
   assert.equal(hydrated.body, 'Current PostgreSQL document body.');
-  assert.equal(hydrated.issuer, '북부 관측소');
-  assert.equal(hydrated.viewpoint, '현장 조사팀');
+  assert.equal(hydrated.issuer, '화이트아웃 한국지부');
+  assert.equal(hydrated.viewpoint, '한국지부 조사팀');
 });
 
 test('document hydration enforces owner, session, and character isolation', () => {
@@ -317,6 +348,79 @@ test('document origin never grants different retrieval privileges', () => {
         scope,
       ).length,
       0,
+    );
+  }
+});
+
+// --- Authoritative column vs JSONB shadow -------------------------------------------------------------
+//
+// A production draft row had `retrieval_enabled = false` in the column and `data.retrievalEnabled =
+// true` in the JSONB, and `getDocumentsBySession` returned the JSONB. Since retrieval eligibility,
+// `lockCurrentEmbeddingSource`, `queryApproved` and the embedding predicate all read the COLUMN, the
+// documents API was telling a client that a draft was retrievable when no query could ever return it.
+// These pin that a read can never report a value that contradicts the columns retrieval actually uses.
+
+test('a read reports the retrieval_enabled column, not the JSONB copy', () => {
+  const row = {
+    data: draft({ retrievalEnabled: true }),
+    status: 'draft' as const,
+    retrievalEnabled: false,
+  };
+  const projected = toAuthoritativeDocumentInfo(row);
+  assert.equal(projected.retrievalEnabled, false, 'the column must win over the JSONB copy');
+  // A draft that asks to be retrievable must still be reported as such only if the column says so.
+  assert.notEqual(projected.retrievalEnabled, true);
+});
+
+test('a read reports the status column, not the JSONB copy', () => {
+  const projected = toAuthoritativeDocumentInfo({
+    data: draft({ status: 'draft' }),
+    status: 'archived',
+    retrievalEnabled: true,
+  });
+  assert.equal(projected.status, 'archived');
+});
+
+test('draft/approved/archived isolation survives a stale JSONB shadow in both directions', () => {
+  const cases = [
+    { column: 'draft', columnRetrieval: false, jsonb: { status: 'approved', retrievalEnabled: true } },
+    { column: 'approved', columnRetrieval: true, jsonb: { status: 'draft', retrievalEnabled: false } },
+    { column: 'archived', columnRetrieval: true, jsonb: { status: 'approved', retrievalEnabled: true } },
+  ] as const;
+  for (const testCase of cases) {
+    const projected = toAuthoritativeDocumentInfo({
+      data: draft({ status: testCase.jsonb.status, retrievalEnabled: testCase.jsonb.retrievalEnabled }),
+      status: testCase.column,
+      retrievalEnabled: testCase.columnRetrieval,
+    });
+    assert.equal(projected.status, testCase.column, `${testCase.column}: status must come from the column`);
+    assert.equal(
+      projected.retrievalEnabled,
+      testCase.columnRetrieval,
+      `${testCase.column}: retrievalEnabled must come from the column`,
+    );
+  }
+});
+
+test('the projected shape is the eligibility predicate the retrieval path uses', () => {
+  // The returned object must agree with the SQL predicate verbatim, or a client reading it is being
+  // told something retrieval does not do.
+  for (const testCase of [
+    { status: 'draft', retrievalEnabled: true },
+    { status: 'approved', retrievalEnabled: false },
+    { status: 'archived', retrievalEnabled: true },
+    { status: 'approved', retrievalEnabled: true },
+  ] as const) {
+    const projected = toAuthoritativeDocumentInfo({
+      data: draft({ status: 'draft', retrievalEnabled: true }),
+      status: testCase.status,
+      retrievalEnabled: testCase.retrievalEnabled,
+    });
+    const sqlSaysRetrievable = testCase.retrievalEnabled && testCase.status === 'approved';
+    assert.equal(
+      projected.retrievalEnabled && projected.status === 'approved',
+      sqlSaysRetrievable,
+      `${testCase.status}/${testCase.retrievalEnabled}: API shape must match the SQL predicate`,
     );
   }
 });

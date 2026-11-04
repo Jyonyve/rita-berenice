@@ -4,6 +4,7 @@ import React, { createContext, useState, useContext, FC, ReactNode, useEffect, u
 import { useSessionContext } from 'supertokens-auth-react/recipe/session/index.js';
 import { signOut } from 'supertokens-auth-react/recipe/session/index.js';
 import { useUserApi } from '../hook/api/useUserApi.js';
+import { clearUserChatCache } from '../util/idbUtils.js';
 import { UserInfo } from '@rita-berenice/shared/domain';
 
 // --- Define the shape of our unified context ---
@@ -128,8 +129,16 @@ export const AuthProvider: FC<{ children: ReactNode }> = ({ children }) => {
     }
   }, [userId, fetchAndSetUserProfile]);
 
+  useEffect(
+    () => () => {
+      if (userId) void clearUserChatCache(userId).catch(() => {});
+    },
+    [userId],
+  );
+
   const logout = async (): Promise<void> => {
     console.log('🔵 [Auth] Logging out user...');
+    if (userId) await clearUserChatCache(userId).catch(() => {});
     await signOut();
     // State cleanup is handled by the main useEffect below when `isLoggedIn` becomes false.
   };

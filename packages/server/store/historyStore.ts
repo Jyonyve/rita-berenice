@@ -77,7 +77,7 @@ export const historyStore = {
     if (!storedRows.length) {
       throw new ApiError(403, `History '${historyInfo.historyId}' is owned by another user.`);
     }
-    embeddingJobService.enqueue({
+    await embeddingJobService.enqueue({
       sourceType: 'history',
       sourceId: historyInfo.historyId,
       userId: historyInfo.userId,

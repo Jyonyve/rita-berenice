@@ -10,6 +10,7 @@ import {
   AllModelNames,
   AiModelInfo,
   ApiKeyType,
+  API_KEY_TYPE_LABELS,
   DEFAULT_EXTRACTION_MODEL,
   AiPlatform,
   getRequiredApiKeyType,
@@ -161,7 +162,7 @@ export const resolveUtilityModelInfo = (turnModelName?: string): AiModelInfo => 
 
 /**
  * Picks the utility model for work that has no chat turn to inherit a provider from - character
- * glossary scanning, the standalone NER and translation endpoints.
+ * term scanning, the standalone NER and translation endpoints.
  *
  * Takes the key types the user has registered (never the keys themselves) and returns the first
  * entry in `UTILITY_MODEL_PREFERENCE` they can actually pay for. Falling back to
@@ -183,6 +184,176 @@ export const resolveUtilityModelInfoForKeyTypes = (configuredKeyTypes: readonly 
   }
 
   return DEFAULT_EXTRACTION_MODEL;
+};
+
+// --- Model-first route resolution -------------------------------------------------
+//
+// Policy: the requested *model* is immutable. Only the *route* (direct vs OpenRouter) is chosen,
+// and it is chosen by which route has a configured credential. A missing key must never change
+// which model runs - substituting Luna, Gemini, or any other tier would silently downgrade
+// quality-validated work to whatever happens to be affordable.
+
+const PLATFORM_DIRECT = 'direct';
+
+/** One way of reaching a given model: an exact platform/provider/model-id triple. */
+export interface ModelRouteCandidate {
+  platform: string;
+  provider: string;
+  /** The exact id to put on the wire for this route, e.g. `gpt-5.6-terra` or `openai/gpt-5.6-terra`. */
+  modelId: string;
+}
+
+/**
+ * Builds an OpenRouter model id, composing the `provider/` prefix exactly once.
+ *
+ * Idempotent by design: an id that already carries a prefix is returned untouched. That guard is
+ * what prevents the `google/google/gemini-3.8-flash` doubling, where a platform-qualified model
+ * string was passed as the bare model and prefixed again by the route.
+ */
+export const toOpenRouterModelId = (provider: string, model: string): string =>
+  model.includes('/') ? model : `${provider}/${model}`;
+
+/**
+ * Strips the OpenRouter `provider/` prefix to get the platform-independent model name.
+ *
+ * `openai/gpt-5.6-terra` and `gpt-5.6-terra` are the same model reached two ways, so they share
+ * one semantic key and can be compared across routes.
+ */
+export const toSemanticModelId = (model: string): string => {
+  const slash = model.indexOf('/');
+  return slash === -1 ? model : model.slice(slash + 1);
+};
+
+/**
+ * Every route that can serve each semantic model, derived from `SUPPORTED_MODEL_INFO`.
+ *
+ * Derived rather than hand-maintained so a model added to the catalog is automatically routable on
+ * whichever platforms list it. Built once at module load; the catalog is static config.
+ */
+const buildSemanticRouteIndex = (): Map<string, ModelRouteCandidate[]> => {
+  const index = new Map<string, ModelRouteCandidate[]>();
+
+  for (const [platform, providers] of Object.entries(SUPPORTED_MODEL_INFO)) {
+    for (const [provider, models] of Object.entries(providers)) {
+      if (!Array.isArray(models)) continue;
+      for (const model of models) {
+        const semantic = toSemanticModelId(model);
+        const candidates = index.get(semantic) ?? [];
+        candidates.push({ platform, provider, modelId: model });
+        index.set(semantic, candidates);
+      }
+    }
+  }
+
+  return index;
+};
+
+const SEMANTIC_MODEL_ROUTES = buildSemanticRouteIndex();
+
+/** The routes that can serve `model`, preferring the caller's platform then direct then OpenRouter. */
+export const getModelRoutes = (model: string, preferredPlatform?: string): ModelRouteCandidate[] => {
+  const candidates = SEMANTIC_MODEL_ROUTES.get(toSemanticModelId(model)) ?? [];
+  if (candidates.length <= 1) return candidates;
+
+  const rank = (candidate: ModelRouteCandidate): number => {
+    if (preferredPlatform && candidate.platform === preferredPlatform) return 0;
+    // Direct before OpenRouter: no routing markup, and it is the cheaper route for the same model.
+    return candidate.platform === PLATFORM_DIRECT ? 1 : 2;
+  };
+
+  return [...candidates].sort((a, b) => rank(a) - rank(b));
+};
+
+const routeHasCredential = (candidate: ModelRouteCandidate, configured: ReadonlySet<ApiKeyType>): boolean => {
+  const keyType = getRequiredApiKeyType(candidate.platform, candidate.provider);
+  return keyType !== undefined && configured.has(keyType);
+};
+
+/**
+ * Raised when no route to the requested model has a credential.
+ *
+ * Deliberately thrown instead of falling back to another model. The alternative - quietly
+ * substituting a cheaper tier - is how a quality-validated Terra policy turns into Luna output
+ * without anybody deciding it should. The message names the model and the key types that would
+ * satisfy it, and never any key material.
+ */
+export class ModelRouteUnavailableError extends Error {
+  readonly model: string;
+  readonly requiredKeyTypes: ApiKeyType[];
+
+  constructor(model: string, requiredKeyTypes: ApiKeyType[]) {
+    const wanted = requiredKeyTypes.length
+      ? requiredKeyTypes.map((type) => API_KEY_TYPE_LABELS[type]).join(' or ')
+      : '';
+    super(
+      `No configured credential can reach model "${model}"` + (wanted ? `. Register a ${wanted} key to run it.` : '.'),
+    );
+    this.name = 'ModelRouteUnavailableError';
+    this.model = model;
+    this.requiredKeyTypes = requiredKeyTypes;
+  }
+}
+
+const buildRoutedModelInfo = (candidate: ModelRouteCandidate, requested: AiModelInfo): AiModelInfo => {
+  const limits = MODEL_LIMITS_INFO[candidate.modelId];
+  const maxTokens = limits ? Math.min(requested.maxTokens, limits.maxOutputTokens) : requested.maxTokens;
+
+  return {
+    platform: candidate.platform,
+    provider: candidate.provider,
+    model: candidate.modelId,
+    maxTokens,
+    ...(requested.temperature === undefined ? {} : { temperature: requested.temperature }),
+  } as AiModelInfo;
+};
+
+/**
+ * Whether any route to `requested.model` has a credential, without building the route.
+ *
+ * Used for pre-flight checks that must run *before* work is queued, so a missing key costs one
+ * cheap lookup instead of a queue row per window.
+ */
+export const hasModelRoute = (
+  requested: Pick<AiModelInfo, 'model' | 'platform'>,
+  configuredKeyTypes: readonly ApiKeyType[],
+): boolean => {
+  const configured = new Set(configuredKeyTypes);
+  return getModelRoutes(requested.model, requested.platform).some((candidate) =>
+    routeHasCredential(candidate, configured),
+  );
+};
+
+/**
+ * Resolves the route for a requested model, keeping the model itself fixed.
+ *
+ * Order of preference:
+ * 1. The caller's explicitly requested platform, when that route has a credential. An explicit
+ *    preference is honoured rather than second-guessed.
+ * 2. Otherwise the remaining routes for the *same* model, direct before OpenRouter.
+ *
+ * The model id is never rewritten to a different model - only re-spelled for the chosen route
+ * (`gpt-5.6-terra` <-> `openai/gpt-5.6-terra`). When no route has a credential this throws
+ * `ModelRouteUnavailableError` so the caller can fail once, early, instead of per provider call.
+ */
+export const resolveModelRouteInfo = (
+  requested: AiModelInfo,
+  configuredKeyTypes: readonly ApiKeyType[],
+): AiModelInfo => {
+  const configured = new Set(configuredKeyTypes);
+  const candidates = getModelRoutes(requested.model, requested.platform);
+
+  for (const candidate of candidates) {
+    if (routeHasCredential(candidate, configured)) return buildRoutedModelInfo(candidate, requested);
+  }
+
+  const requiredKeyTypes = [
+    ...new Set(
+      candidates
+        .map((candidate) => getRequiredApiKeyType(candidate.platform, candidate.provider))
+        .filter((keyType): keyType is ApiKeyType => keyType !== undefined),
+    ),
+  ];
+  throw new ModelRouteUnavailableError(toSemanticModelId(requested.model), requiredKeyTypes);
 };
 
 /**

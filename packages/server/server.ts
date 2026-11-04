@@ -1,3 +1,4 @@
+import { startDurableBackgroundWorkers, stopDurableBackgroundWorkers } from './util/durableBackgroundQueue.js';
 // src/server/server.ts
 
 import path from 'node:path';
@@ -42,6 +43,7 @@ import documentRoutes from './route/document.routes.js';
 import { buildRitaAccessTokenPayload } from './service/authIdentityService.js';
 import { ensureProvisionedUser } from './service/userProvisioningService.js';
 import { finalizationJobService } from './service/finalizationJobService.js';
+import { relationshipRecapJobService } from './service/relationshipRecapGenerationService.js';
 import { ApiErrorResponse } from '@rita-berenice/shared/api';
 import { APPNAME, DEFAULT_CHARACTER_AVATAR, DEFAULT_USER_AVATAR, MODULE_NAMES } from '@rita-berenice/shared/config';
 import { ApiError } from '@rita-berenice/shared/domain';
@@ -49,11 +51,10 @@ import { getServerEnv } from './config/env.js';
 import { getDatabase } from './db/postgresClient.js';
 import { flowLogger, serializeError } from './util/jsonlLogger.js';
 import { apiRequestLogger, asyncHandler } from './util/routeHelpers.js';
-import {
-  ensureLocalImageStorageRoot,
-  getImageAsset,
-  isObjectImageStorageConfigured,
-} from './util/imageStorageUtils.js';
+import { getSessionUserId } from './util/authUtils.js';
+import { assertImageAccess } from './util/imageAccessUtils.js';
+import { getImageAsset, isObjectImageStorageConfigured } from './util/imageStorageUtils.js';
+import { shouldServeSpaFallback } from './util/spaFallbackUtils.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url)); // src/server
 const serverEnv = getServerEnv();
@@ -67,9 +68,10 @@ const BASE_API = `/${API_PATH}`;
 // --- Helper Function to Resolve Project Root ---
 const resolve = (p: string) => (isProduction ? path.resolve(process.cwd(), p) : path.resolve(__dirname, p));
 
-// --- Template HTML paths ---
-const templateDevHtmlFile = path.resolve(__dirname, '../client/index.html');
-const templateProdHtmlBuilt = resolve('dist/client/index.html');
+// --- CSR shell HTML paths (the Vite `index.html`, served as-is; the browser
+// router renders every page, so there are no server placeholders to fill) ---
+const spaDevHtmlFile = path.resolve(__dirname, '../client/index.html');
+const spaProdHtmlBuilt = resolve('dist/client/index.html');
 const dashboardAdmins = serverEnv.DASHBOARD_ADMIN_EMAILS;
 
 const canBindPort = (port: number, listenHost: string): Promise<boolean> =>
@@ -145,40 +147,6 @@ const shouldUseLocalDevOrigin = (configuredOrigin: string | undefined, preferred
   } catch {
     return false;
   }
-};
-
-// --- Language detection middleware (Korean-priority) ---
-const detectLanguageMiddleware = (req: Request, res: Response, next: NextFunction) => {
-  let detectedLang: 'kor' | 'eng' = 'eng';
-
-  // Priority 1: Use Express's built-in acceptsLanguages method (most reliable)
-  const acceptedLang = req.acceptsLanguages('ko', 'en') || 'en';
-
-  if (acceptedLang === 'ko') {
-    detectedLang = 'kor';
-  }
-
-  // Priority 2: Manual header check as fallback
-  if (detectedLang !== 'kor') {
-    const acceptLang = req.headers['accept-language'] || '';
-
-    if (acceptLang.toLowerCase().includes('ko')) {
-      detectedLang = 'kor';
-    }
-  }
-
-  // Priority 3: Check Cloudflare country header
-  if (detectedLang !== 'kor') {
-    const cfCountry = req.headers['cf-ipcountry'] as string;
-    if (cfCountry === 'KR') {
-      detectedLang = 'kor';
-    }
-  }
-
-  res.locals.detectedLang = detectedLang;
-  res.cookie('server-detected-lang', detectedLang, { maxAge: 24 * 60 * 60 * 1000, httpOnly: false });
-
-  next();
 };
 
 async function createServer() {
@@ -296,9 +264,11 @@ async function createServer() {
   // normal model output envelope. Keep a deliberate transport guard without imposing a chat
   // character limit or truncating authoritative text.
   app.use(express.json({ limit: '2mb' }));
-  app.use(detectLanguageMiddleware);
 
-  // --- Vite Development Server Middleware (Development ONLY) ---
+  // --- Private runtime images and legacy originals (before Vite/static/fallback) ---
+  // These must never fall through to the dev middleware, the static host, or the
+  // SPA shell: the runtime prefixes require session verification plus per-image
+  // access checks, and legacy development originals are always 404.
   let vite: ViteDevServer | undefined;
   const runtimeImagePrefixes = ['/assets/character', '/assets/profile', '/assets/user'] as const;
   // The bundled default avatars sit under the same prefixes as uploaded images, but they are
@@ -312,93 +282,40 @@ async function createServer() {
     (req, res, next) =>
       bundledDefaultImagePaths.has(`${runtimePrefix}${req.path}`) ? next() : handler(req, res, next);
 
+  // Legacy development originals must never fall through to Vite or the static host.
+  app.use('/temp_image', (_req, res) => {
+    res.status(404).end();
+  });
+
   for (const runtimePrefix of runtimeImagePrefixes) {
-    if (isObjectImageStorageConfigured()) {
-      app.use(
+    app.use(
+      runtimePrefix,
+      skipBundledDefaults(runtimePrefix, verifySession()),
+      skipBundledDefaults(
         runtimePrefix,
-        skipBundledDefaults(runtimePrefix, verifySession()),
-        skipBundledDefaults(
-          runtimePrefix,
-          asyncHandler(async (req: Request, res: Response): Promise<void> => {
-            const decodedPath = req.path
-              .split('/')
-              .map((segment) => decodeURIComponent(segment))
-              .join('/');
-            const asset = await getImageAsset(`${runtimePrefix}${decodedPath}`);
-            if (!asset) {
-              res.status(404).end();
+        asyncHandler(async (req: Request, res: Response): Promise<void> => {
+          const runtimePath = await assertImageAccess(`${runtimePrefix}${req.path}`, getSessionUserId(req));
+          const asset = await getImageAsset(runtimePath);
+          if (!asset) {
+            res.status(404).end();
+            return;
+          }
+          res.setHeader('Content-Type', asset.contentType);
+          res.setHeader('Cache-Control', 'private, no-cache');
+          if (asset.etag) {
+            res.setHeader('ETag', asset.etag);
+            if (req.headers['if-none-match'] === asset.etag) {
+              res.status(304).end();
               return;
             }
-
-            res.setHeader('Content-Type', asset.contentType);
-            res.setHeader('Cache-Control', 'private, no-cache');
-            if (asset.etag) {
-              res.setHeader('ETag', asset.etag);
-              if (req.headers['if-none-match'] === asset.etag) {
-                res.status(304).end();
-                return;
-              }
-            }
-            res.status(200).send(asset.body);
-          }),
-        ),
-      );
-    } else {
-      app.use(
-        runtimePrefix,
-        skipBundledDefaults(runtimePrefix, verifySession()),
-        skipBundledDefaults(
-          runtimePrefix,
-          express.static(path.join(ensureLocalImageStorageRoot(), runtimePrefix.slice('/assets/'.length)), {
-            fallthrough: false,
-            maxAge: 0,
-          }),
-        ),
-      );
-    }
+          }
+          res.status(200).send(asset.body);
+        }),
+      ),
+    );
   }
 
-  if (!isProduction) {
-    const { createServer: createViteServer } = await import('vite');
-    vite = await createViteServer({
-      cacheDir: path.resolve(__dirname, '../../.vite_cache/ssr-host'),
-      server: { middlewareMode: true, hmr: { server: httpServer } },
-      appType: 'custom',
-      base: BASE,
-      root: path.resolve(__dirname, '../client'),
-      ssr: {
-        // Optimize SSR deps
-        noExternal: ['@mui/material', '@mui/system', '@emotion/react', '@emotion/styled'],
-      },
-    });
-
-    app.use(vite.middlewares);
-    flowLogger.info('server', 'vite.middleware.attached');
-  } else {
-    // Production optimizations
-    const serveOptions = {
-      dev: false,
-      immutable: true,
-      maxAge: 31536000,
-      // Add compression
-      gzip: true,
-      brotli: true,
-    };
-    // `dist/client/index.html` is the SSR *template*, not a servable page: it still contains the
-    // <!--app-html--> / <!--emotion-styles--> / <!--server-data--> placeholders. sirv answers a bare
-    // directory request with that file, which would bypass the SSR handler below and ship an empty
-    // #root to the browser (React then fails hydration with error #418). Let the document requests
-    // fall through to SSR and keep sirv for real static assets only.
-    const serveStaticAssets = sirv(resolve('dist/client'), serveOptions);
-    app.use(BASE, (req: Request, res: Response, next: NextFunction) => {
-      if (req.path === '/' || req.path === '/index.html') {
-        return next();
-      }
-      return serveStaticAssets(req, res, next);
-    });
-  }
-
-  // --- API Routes ---
+  // --- API Routes (before Vite/static/fallback so API traffic never reaches them) ---
   flowLogger.info('server', 'apiRoutes.mount.start');
   app.use(BASE_API, apiRequestLogger);
   app.use(`${BASE_API}/${MODULE_NAMES.CHARACTER}`, characterRoutes);
@@ -417,28 +334,86 @@ async function createServer() {
   app.use(`${BASE_API}/${MODULE_NAMES.CREDENTIAL}`, credentialRoutes);
   app.use(`${BASE_API}/${MODULE_NAMES.DOCUMENT}`, documentRoutes);
 
-  // ✅ CORRECT for Express v5 - matches /auth, /auth/reset-password, etc.
-  app.get(`/${AUTH_PATH}{*splat}`, async (req: Request, res: Response) => {
+  // Unknown /api routes (including unknown /api/auth/* that SuperTokens did not
+  // handle) answer JSON/API 404 here, never the HTML shell.
+  app.use(BASE_API, (_req: Request, res: Response) => {
+    res.status(404).json({ status: 'error', code: 404, message: 'Route not found' });
+  });
+
+  // --- SuperTokens Error Handler (after API routes, before static/fallback and
+  // custom error handlers: the SuperTokens middleware/error-handler contract) ---
+  app.use(supertokensErrorHandler());
+
+  // --- Vite Development Server Middleware, assets/HMR/transform only (Development ONLY) ---
+  // appType 'custom' deliberately disables Vite's own index.html SPA fallback so the
+  // explicit Express shell handler below stays authoritative: it applies
+  // shouldServeSpaFallback and serves the shell with no-store headers after
+  // vite.transformIndexHtml. This is not SSR: no ssrLoadModule, no server
+  // render, no Emotion extraction, no HTML placeholders.
+  if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
+    vite = await createViteServer({
+      cacheDir: path.resolve(__dirname, '../../.vite_cache/spa-host'),
+      server: { middlewareMode: true, ws: { server: httpServer } },
+      appType: 'custom',
+      base: BASE,
+      root: path.resolve(__dirname, '../client'),
+    });
+
+    app.use(vite.middlewares);
+    flowLogger.info('server', 'vite.middleware.attached');
+  } else {
+    // Production static host: real files in `dist/client` win. Hashed build
+    // assets stay immutable for a year; the CSR shell (`/` and `/index.html`)
+    // falls through to the SPA fallback below so it is served with no-cache
+    // headers instead. Misses fall through as well, so missing `.js`/`.css`/
+    // image requests 404 instead of being disguised as the shell.
+    const serveStaticAssets = sirv(resolve('dist/client'), {
+      dev: false,
+      immutable: true,
+      maxAge: 31536000,
+      gzip: true,
+      brotli: true,
+      single: false,
+    });
+    app.use(BASE, (req: Request, res: Response, next: NextFunction) => {
+      if (req.path === '/' || req.path === '/index.html') {
+        return next();
+      }
+      return serveStaticAssets(req, res, next);
+    });
+  }
+
+  // --- CSR SPA fallback: browser routes answer the shell, nothing else does ---
+  // `/auth/*` renders the SuperTokens login UI; `/character`, `/chat/*`,
+  // `/document/*`, `/lore/*` (and the other client routes) render after the
+  // client router loads. API, runtime images, temp originals, and missing
+  // static assets never reach here (see shouldServeSpaFallback).
+  // ✅ Express v5 catch-all syntax.
+  app.get('/{*splat}', async (req: Request, res: Response, next: NextFunction) => {
+    if (!shouldServeSpaFallback(req.path)) {
+      return next();
+    }
+
+    flowLogger.info('server', 'spa.shell.serve', { path: req.originalUrl });
+
     try {
       let template: string;
 
       if (!isProduction && vite) {
-        template = await fs.readFile(templateDevHtmlFile, 'utf-8');
+        // DEVELOPMENT: let Vite transform the shell (HMR client, env defines).
+        template = await fs.readFile(spaDevHtmlFile, 'utf-8');
         template = await vite.transformIndexHtml(req.originalUrl, template);
       } else {
-        template = await fs.readFile(templateProdHtmlBuilt, 'utf-8');
+        // PRODUCTION: the built shell is served as-is.
+        template = await fs.readFile(spaProdHtmlBuilt, 'utf-8');
       }
 
-      const detectedLang = res.locals.detectedLang || 'eng';
-
-      const finalHtml = template
-        .replace(`<!--app-html-->`, '')
-        .replace(`<!--emotion-styles-->`, '')
-        .replace(`<!--server-data-->`, `<script>window.__INITIAL_LANG__="${detectedLang}"</script>`);
-
-      res.status(200).set({ 'Content-Type': 'text/html' }).end(finalHtml);
+      // The shell itself is never cached: it references hashed assets that
+      // carry their own immutable cache headers.
+      res.status(200).set({ 'Content-Type': 'text/html', 'Cache-Control': 'no-store' }).end(template);
     } catch (error) {
-      flowLogger.error('server', 'authRoute.render.failed', {
+      flowLogger.error('server', 'spa.shell.serve.failed', {
         path: req.originalUrl,
         ...serializeError(error),
       });
@@ -446,84 +421,7 @@ async function createServer() {
     }
   });
 
-  // --- SSR Catch-all Handler ---
-  app.get('/{*splat}', async (req: Request, res: Response, next: NextFunction) => {
-    // Skip SSR for API routes
-    if (req.originalUrl.startsWith(`${BASE_API}`) || req.originalUrl.startsWith(`/${AUTH_PATH}`)) {
-      return next();
-    }
-    // Optional: Skip potential static files (basic check)
-    const fileExtension = path.extname(req.originalUrl);
-    if (
-      [
-        '.js',
-        '.css',
-        '.json',
-        '.ico',
-        '.png',
-        '.jpg',
-        '.jpeg',
-        '.gif',
-        '.svg',
-        '.avif',
-        '.webp',
-        '.woff',
-        '.woff2',
-        '.map',
-      ].includes(fileExtension)
-    ) {
-      return next();
-    }
-
-    flowLogger.info('server', 'ssr.render.start', { path: req.originalUrl });
-
-    try {
-      let template: string;
-      // Type for the render function from entry-server (adjust if render signature changes)
-      let render: (url: string, initialLang?: 'kor' | 'eng') => { html: string; emotionStyleTags: string };
-
-      const detectedLang = res.locals.detectedLang || 'eng';
-
-      if (!isProduction && vite) {
-        // DEVELOPMENT
-        template = await fs.readFile(templateDevHtmlFile, 'utf-8');
-        template = await vite.transformIndexHtml(req.originalUrl, template);
-        const serverEntry = await vite.ssrLoadModule('/entry-server.tsx');
-        render = serverEntry.render;
-      } else {
-        // PRODUCTION
-        template = await fs.readFile(templateProdHtmlBuilt, 'utf-8');
-        const serverEntryPath = resolve('packages/client/dist/ssr/entry-server.js');
-        const serverEntry = await import(serverEntryPath);
-        render = serverEntry.render;
-      }
-
-      // --- Render the React application ---
-      // Call the render function from entry-server (NO Helmet context needed now)
-      const { html: appHtml, emotionStyleTags } = render(req.originalUrl, detectedLang);
-
-      // 🎯 INJECT LANGUAGE DATA VIA HTML TEMPLATE
-      const finalHtml = template
-        .replace(`<!--app-html-->`, appHtml)
-        .replace(`<!--emotion-styles-->`, emotionStyleTags)
-        .replace(`<!--server-data-->`, `<script>window.__INITIAL_LANG__="${detectedLang}"</script>`);
-
-      // --- Send the final HTML response ---
-      res.status(200).set({ 'Content-Type': 'text/html' }).end(finalHtml);
-    } catch (e: any) {
-      if (vite) {
-        // Let Vite fix stack trace in dev
-        vite.ssrFixStacktrace(e);
-      }
-      flowLogger.error('server', 'ssr.render.failed', { path: req.originalUrl, ...serializeError(e) });
-      next(e); // Pass error to default handler
-    }
-  });
-
-  // --- SuperTokens Error Handler (should come after routes but before custom error handlers) ---
-  app.use(supertokensErrorHandler());
-
-  // --- Route-level 404 handler (MUST be after all routes and SSR) ---
+  // --- Route-level 404 handler (MUST be after all routes and the SPA fallback) ---
   app.use((req: Request, res: Response, next: NextFunction) => {
     res.status(404).json({ status: 'error', code: 404, message: 'Route not found' });
   });
@@ -571,6 +469,7 @@ async function createServer() {
       port,
       base: BASE,
     });
+    startDurableBackgroundWorkers();
     void finalizationJobService
       .resumePendingJobs()
       .then((resumedCount) => {
@@ -579,6 +478,10 @@ async function createServer() {
       .catch((error) => {
         flowLogger.error('server', 'finalizationJobs.resume.failed', serializeError(error));
       });
+    void relationshipRecapJobService
+      .resumePendingJobs()
+      .then((resumedCount) => flowLogger.info('server', 'relationshipRecapJobs.resume.complete', { resumedCount }))
+      .catch((error) => flowLogger.error('server', 'relationshipRecapJobs.resume.failed', serializeError(error)));
   });
 
   let isShuttingDown = false;
@@ -587,10 +490,13 @@ async function createServer() {
       return;
     }
     isShuttingDown = true;
+    stopDurableBackgroundWorkers();
     flowLogger.info('server', 'shutdown.start', { signal });
 
     await vite?.close();
-    httpServer.close(() => process.exit(0));
+    httpServer.close(() => {
+      void flowLogger.flush().finally(() => process.exit(0));
+    });
   };
 
   process.once('SIGINT', () => void shutdown('SIGINT'));

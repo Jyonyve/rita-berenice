@@ -1,7 +1,7 @@
 import type { ChatMessage, ChatTurn } from '@rita-berenice/shared/domain';
 
 /** Prompt projection only: never rewrites imported messages or their source hashes. */
-export const narrativeSourceContract = `Envelope names identify the session participants, not every narrator, actor or quoted speaker.
+export const narrativeSourceContract = `Envelope names identify the session participants, not every narrator, actor or quoted speaker. A server-authored continuation has no user envelope or user-authored passages; attribute its source only to the character response.
 Entry type is formatting, not proof of who spoke: an entry can contain narration, thoughts, quotations and status text.
 Embedded status is context, not output content. Establish relationship parties from the narrative context.
 Never assign a marriage label to the people sharing the current scene or treat its repetition as a new relationship change.
@@ -33,6 +33,14 @@ export const projectNarrativeMessage = (message: ChatMessage) => {
 
 export const projectNarrativeTurn = (turn: ChatTurn) => {
   if (turn.type !== 'turn') throw new Error('Narrative input requires an original chat turn, never a recap or summary');
+  if (turn.request.actionKind === 'continue') {
+    return {
+      sequence: turn.sequence,
+      createdAt: turn.createdAt,
+      sessionPair: { character: turn.response.showName },
+      character: projectNarrativeMessage(turn.response),
+    };
+  }
   return {
     sequence: turn.sequence,
     createdAt: turn.createdAt,

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   boostByQueryTerms,
+  buildRetrievalQueryTexts,
   extractQueryBoostTerms,
   extractRetrievalBoostTerms,
   hasEarliestEventIntent,
@@ -9,39 +10,53 @@ import {
   selectHighConfidenceQueryMatches,
 } from './ragKeywordUtils.js';
 
-test('extractQueryBoostTerms keeps meaningful Korean and numeric tokens', () => {
-  const terms = extractQueryBoostTerms('강변동 2동 301호 주소를 듣고 동요했던 장면');
+test('retrieval query texts preserve Korean source text alongside English translation and expansions', () => {
+  assert.deepEqual(
+    buildRetrievalQueryTexts('가상구역 주소', 'the the neighborhood address', ['address', 'the neighborhood']),
+    ['가상구역 주소', 'the the neighborhood address', 'address', 'the neighborhood'],
+  );
+});
 
-  assert.ok(terms.includes('강변동'));
-  assert.ok(terms.includes('2동'));
-  assert.ok(terms.includes('301호'));
+test('retrieval query texts trim and deduplicate translation fallbacks', () => {
+  assert.deepEqual(buildRetrievalQueryTexts(' 샘플 마법 ', '샘플 마법', ['', ' Sample Lore ', 'Sample Lore']), [
+    '샘플 마법',
+    'Sample Lore',
+  ]);
+});
+
+test('extractQueryBoostTerms keeps meaningful Korean and numeric tokens', () => {
+  const terms = extractQueryBoostTerms('가상구역 105동 1504호 주소를 듣고 동요했던 장면');
+
+  assert.ok(terms.includes('가상구역'));
+  assert.ok(terms.includes('105동'));
+  assert.ok(terms.includes('1504호'));
   assert.ok(terms.includes('주소'));
   assert.equal(terms.includes('듣고'), false);
 });
 
-test('extractQueryBoostTerms expands session-glossary aliases bidirectionally', () => {
-  const aliases = [{ koreanTerm: '\uC2E0\uD638 \uC7A5\uB9C9', englishTerm: 'Signal Veil' }];
-  const koreanTerms = extractQueryBoostTerms('\uC2E0\uD638 \uC7A5\uB9C9', aliases);
-  const englishTerms = extractQueryBoostTerms('Signal Veil first meeting', aliases);
+test('extractQueryBoostTerms expands session term aliases bidirectionally', () => {
+  const aliases = [{ koreanTerm: '가상설정', englishTerm: 'Sample Lore' }];
+  const koreanTerms = extractQueryBoostTerms('가상설정', aliases);
+  const englishTerms = extractQueryBoostTerms('Sample Lore first meeting', aliases);
 
-  assert.ok(koreanTerms.includes('\uC2E0\uD638 \uC7A5\uB9C9'));
-  assert.ok(koreanTerms.includes('signal veil'));
-  assert.ok(englishTerms.includes('signal veil'));
-  assert.ok(englishTerms.includes('\uC2E0\uD638 \uC7A5\uB9C9'));
+  assert.ok(koreanTerms.includes('가상설정'));
+  assert.ok(koreanTerms.includes('sample_lore'));
+  assert.ok(englishTerms.includes('sample_lore'));
+  assert.ok(englishTerms.includes('가상설정'));
 });
 
-test('extractQueryBoostTerms does not invent aliases without glossary data', () => {
-  const terms = extractQueryBoostTerms('\uC2E0\uD638 \uC7A5\uB9C9');
+test('extractQueryBoostTerms does not invent aliases without term data', () => {
+  const terms = extractQueryBoostTerms('가상설정');
 
-  assert.ok(terms.includes('\uC2E0\uD638'));
-  assert.equal(terms.includes('signal'), false);
+  assert.ok(terms.includes('가상설정'));
+  assert.equal(terms.includes('sample_lore'), false);
 });
 
 test('extractQueryBoostTerms never treats known character names as stopwords', () => {
   // Guards against re-introducing character-specific hardcoding into the generic stopword
-  // lists (see the '아리' bug removed from queryKeywordStopWords). Add any new character's
+  // lists (see the '샘플캐릭터' bug removed from queryKeywordStopWords). Add any new character's
   // display name here so a future accidental hardcode is caught automatically.
-  const knownCharacterNames = ['아리', '노엘', 'sample_character', 'sample_profile'];
+  const knownCharacterNames = ['샘플캐릭터', '가상인물', 'sample_character', 'sample_user'];
 
   for (const name of knownCharacterNames) {
     const terms = extractQueryBoostTerms(name);
@@ -50,7 +65,7 @@ test('extractQueryBoostTerms never treats known character names as stopwords', (
 });
 
 test('extractRetrievalBoostTerms never treats known character names as stopwords', () => {
-  const knownCharacterNames = ['아리', '노엘', 'sample_character', 'sample_profile'];
+  const knownCharacterNames = ['샘플캐릭터', '가상인물', 'sample_character', 'sample_user'];
 
   for (const name of knownCharacterNames) {
     const terms = extractRetrievalBoostTerms(name, undefined, ['다른참가자']);
@@ -60,36 +75,36 @@ test('extractRetrievalBoostTerms never treats known character names as stopwords
 
 test('retrieval boost terms preserve event terms and exclude participant names', () => {
   const terms = extractRetrievalBoostTerms(
-    '외부 신호가 전부 차단되고 긴급 채널만 내게 닿았던 때를 너는 어떻게 기억해?',
-    'external signal',
-    ['노엘', '아리'],
-    [{ koreanTerm: '외부 신호', englishTerm: 'external signal' }],
+    '외부 지원이 전부 거부되고 네 신호만 내게 닿았던 때를 너는 어떻게 기억해?',
+    'external support',
+    ['가상인물', '샘플캐릭터'],
+    [{ koreanTerm: '외부 지원', englishTerm: 'external support' }],
   );
 
-  assert.equal(terms.includes('노엘'), false);
-  assert.equal(terms.includes('아리'), false);
+  assert.equal(terms.includes('가상인물'), false);
+  assert.equal(terms.includes('샘플캐릭터'), false);
   assert.equal(terms.includes('외부'), true);
+  assert.equal(terms.includes('지원'), true);
+  assert.equal(terms.includes('외부 지원'), true);
+  assert.equal(terms.includes('거부'), true);
   assert.equal(terms.includes('신호'), true);
-  assert.equal(terms.includes('외부 신호'), true);
-  assert.equal(terms.includes('차단'), true);
-  assert.equal(terms.includes('긴급'), true);
   assert.equal(terms.includes('external'), true);
-  assert.equal(terms.includes('signal'), true);
+  assert.equal(terms.includes('support'), true);
   assert.equal(terms.includes('내게'), false);
   assert.equal(terms.includes('너는'), false);
   assert.equal(terms.includes('어떻게'), false);
   assert.equal(terms.includes('기억해'), false);
 });
 
-test('raw retrieval terms rank a signal interruption above participant-only noise', () => {
-  const terms = extractRetrievalBoostTerms('노엘이 외부 신호를 차단해서 아리의 긴급 채널만 닿은 사건', undefined, [
-    '노엘',
-    '아리',
+test('raw retrieval terms rank a support rejection above participant-only noise', () => {
+  const terms = extractRetrievalBoostTerms('가상인물가 외부 지원을 거부해서 샘플캐릭터의 신호만 닿은 사건', undefined, [
+    '가상인물',
+    '샘플캐릭터',
   ]);
   const ranked = boostByQueryTerms(
     [
-      { id: 'noise', text: '노엘와 아리가 다른 사건에서 대화했다.' },
-      { id: 'target', text: '외부 신호를 차단했고 아리의 긴급 채널만 닿았다.' },
+      { id: 'noise', text: '가상인물와 샘플캐릭터가 다른 사건에서 대화했다.' },
+      { id: 'target', text: '외부 지원을 거부했고 샘플캐릭터의 신호만 닿았다.' },
     ],
     terms,
     (item) => item.text,
@@ -112,11 +127,11 @@ test('boostByQueryTerms preserves original order for equal hit counts', () => {
   const ranked = boostByQueryTerms(
     [
       { id: 'a', text: 'unrelated' },
-      { id: 'b', text: '강변동 2동' },
-      { id: 'c', text: '강변동 only' },
+      { id: 'b', text: '가상구역 105동' },
+      { id: 'c', text: '가상구역 only' },
       { id: 'd', text: 'also unrelated' },
     ],
-    ['강변동', '2동'],
+    ['가상구역', '105동'],
     (item) => item.text,
   );
 
@@ -145,11 +160,11 @@ test('boostByQueryTerms weights terms rare in the candidate pool above terms com
 });
 
 test('high-confidence query matches exclude lower-overlap event noise', () => {
-  const terms = ['외부', '신호', '외부 신호', '차단', '긴급'];
+  const terms = ['외부', '지원', '외부 지원', '거부', '신호'];
   const selected = selectHighConfidenceQueryMatches(
     [
-      { id: 'target', text: '외부 신호 차단 뒤 아리의 긴급 채널이 닿았다.' },
-      { id: 'noise', text: '다른 날 노엘의 일반 신호를 받았다.' },
+      { id: 'target', text: '외부 지원 거부 뒤 샘플캐릭터의 신호이 닿았다.' },
+      { id: 'noise', text: '다른 날 가상인물의 지원 신호을 받았다.' },
       { id: 'unrelated', text: '두 사람이 대화했다.' },
     ],
     terms,
@@ -165,11 +180,11 @@ test('high-confidence query matches exclude lower-overlap event noise', () => {
 
 test('weak lexical evidence preserves the normal result limit', () => {
   const items = [
-    { id: 'a', text: '긴급' },
-    { id: 'b', text: '신호' },
+    { id: 'a', text: '신호' },
+    { id: 'b', text: '지원' },
     { id: 'c', text: '다른 사건' },
   ];
-  const selected = selectHighConfidenceQueryMatches(items, ['긴급', '신호'], (item) => item.text, 2);
+  const selected = selectHighConfidenceQueryMatches(items, ['신호', '지원'], (item) => item.text, 2);
 
   assert.deepEqual(
     selected.map((item) => item.id),
@@ -185,12 +200,12 @@ test('earliest-event intent recognizes Korean and English first-event queries', 
 });
 
 test('earliest relevant matches prefer the oldest sufficiently matching event', () => {
-  const terms = ['북부 관측소', '통제실', '신호 장막', 'signal veil'];
+  const terms = ['화이트아웃', '지원실', '샘플 마법', 'sample_lore'];
   const selected = selectEarliestRelevantMatches(
     [
-      { id: 'later', sequence: 223, text: '북부 관측소 통제실 신호 장막 signal veil' },
-      { id: 'first', sequence: 0, text: '북부 관측소 통제실 신호 장막' },
-      { id: 'noise', sequence: 1, text: '북부 관측소' },
+      { id: 'later', sequence: 223, text: '화이트아웃 지원실 샘플 마법 sample_lore' },
+      { id: 'first', sequence: 0, text: '화이트아웃 지원실 샘플 마법' },
+      { id: 'noise', sequence: 1, text: '화이트아웃' },
     ],
     terms,
     (item) => item.text,

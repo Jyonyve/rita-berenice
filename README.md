@@ -2,12 +2,12 @@
 
 Rita-Berenice is a pnpm/Turbo TypeScript monorepo for a RAG AI character chatbot.
 
-The app combines a Vite React client, an Express SSR/API server, shared domain contracts, and PostgreSQL/pgvector persistence.
+The app combines a Vite React CSR client, an Express API server that also hosts the static SPA shell, shared domain contracts, PostgreSQL/pgvector persistence, and a generated PostgreSQL schema bootstrap.
 
 ## Packages
 
-- `packages/client`: React 19 + Vite client and SSR entrypoints.
-- `packages/server`: Express API/SSR server, PostgreSQL stores, RAG services, and LLM orchestration.
+- `packages/client`: React 19 + Vite browser client.
+- `packages/server`: Express API and static client host, PostgreSQL stores, RAG services, and LLM orchestration.
 - `packages/shared`: shared API, domain, config, and utility contracts.
 
 ## Setup
@@ -47,21 +47,17 @@ The default local service values from `.env.example` are:
 - `SUPERTOKENS_CONNECTION_URI=http://localhost:3567`
 - `AUTH_IDENTITY_NAMESPACE=supertokens-dev`
 
-For two-PC development against a shared Neon PostgreSQL database, keep SuperTokens on the existing
-cloud development instance and follow `docs/neon-development-database.md`.
-
-Apply database migrations, then start the combined Express SSR/API host with Vite middleware:
+Apply the generated fresh-install schema, then start the Express API and Vite development host:
 
 ```bash
 pnpm db:migrate
 pnpm dev
 ```
 
-Authenticated SuperTokens users must have an explicit row in `auth_identities`; the server never
-links accounts by matching email.
+New SuperTokens signups are linked to Rita users automatically through `auth_identities`; accounts are never linked by matching email.
 
 Open `http://localhost:3000`. In another terminal, run `pnpm smoke:local` to verify local
-health, readiness, SSR, and anonymous auth protection.
+health, readiness, the CSR shell, and anonymous auth protection.
 
 To include authenticated user/session API checks, run the auth smoke with an existing local account:
 
@@ -90,7 +86,7 @@ pnpm format:check
 pnpm check
 ```
 
-`pnpm check` runs formatting, typechecking, and the full Turbo build.
+`pnpm check` runs typechecking, tests, and package builds. Run `pnpm format:check` separately for formatting.
 
 ## Agentic Coding
 
@@ -117,9 +113,11 @@ If a command requires unavailable local services or secrets, report that clearly
 
 ## Deployment
 
-- `.github/workflows/ci.yml` runs typechecks, tests, and package builds.
-- `.github/workflows/fly-deploy-demo.yml` deploys the public demo app to Fly.io from `main`.
-- `.github/workflows/deploy.yml` builds the static client for GitHub Pages from the `mock` branch.
+- `.github/workflows/ci.yml` runs formatting, typecheck, and package builds.
+- `.github/workflows/deploy.yml` manually builds and deploys the static client to GitHub Pages.
+- `.github/workflows/fly-deploy-demo.yml` manually deploys the server demo to Fly.io.
+
+Both deployment workflows use `workflow_dispatch`; run them from the Actions tab when you are ready to update the staging deployment.
 
 ## License
 

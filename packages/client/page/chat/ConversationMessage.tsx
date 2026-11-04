@@ -5,6 +5,8 @@ import { GlassPaper } from '../../layout/component/glass/GlassPaper.js';
 import { chatSurfaceStyles, getChatTextColors } from '../../style/chatStyles.js';
 import { getGlassEffect } from '../../style/glassEffect.js';
 import { ConversationEntry } from './ConversationEntry.js';
+import { ConversationTrackerDisplay } from './ConversationTracker.js';
+import { getResponseDisplayEntries } from './responseDisplay.js';
 
 interface ConversationMessageProps {
   message: ChatMessage;
@@ -93,12 +95,13 @@ export const ConversationMessage: FC<ConversationMessageProps> = ({ message, rol
               };
             }}
           >
-            {message.entries.map((entry, index) => (
+            {(role === 'assistant' ? getResponseDisplayEntries(message) : message.entries).map((entry, index) => (
               <Box key={`${message.messageId}-${index}`} sx={{ mt: index === 0 ? 0 : 0.5 }}>
                 <ConversationEntry entry={entry} role={role} localizeDirections={localizeDirections} />
               </Box>
             ))}
           </GlassPaper>
+          {!isUser && message.tracker ? <ConversationTrackerDisplay tracker={message.tracker} /> : null}
         </Box>
       </Box>
     </Box>

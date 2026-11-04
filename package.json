@@ -13,11 +13,11 @@
     "typecheck:shared": "tsc --project packages/shared/tsconfig.json --noEmit",
     "typecheck:server": "tsc --project packages/server/tsconfig.json --noEmit",
     "typecheck:client": "tsc --project packages/client/tsconfig.json --noEmit",
-    "test": "pnpm test:server && pnpm test:client",
+    "test": "pnpm test:shared && pnpm test:server && pnpm test:client",
+    "test:shared": "pnpm --filter @rita-berenice/shared test",
     "test:server": "pnpm --filter @rita-berenice/server test",
+    "test:document-batch": "pnpm --filter @rita-berenice/server test:document-batch",
     "test:client": "pnpm --filter @rita-berenice/client test",
-    "eval:rag": "pnpm --filter @rita-berenice/server eval:rag",
-    "eval:persona:adult": "pnpm --filter @rita-berenice/server eval:persona:adult",
     "db:generate": "pnpm --filter @rita-berenice/server db:generate",
     "db:migrate": "pnpm --filter @rita-berenice/server db:migrate",
     "db:studio": "pnpm --filter @rita-berenice/server db:studio",
@@ -36,26 +36,23 @@
     "clean:dist": "turbo run clean && rimraf dist",
     "clean:vite": "rimraf .vite_cache",
     "start": "node packages/server/dist/server.js",
-    "update:check": "pnpm outdated -r",
-    "update:all": "pnpm update -r --latest"
+    "update:check": "pnpm outdated -r"
   },
   "devDependencies": {
-    "@types/node": "^24.6.2",
+    "@types/node": "^26.6.2",
     "@vitejs/plugin-react": "^5.0.4",
-    "prettier": "^3.6.2",
-    "rimraf": "^6.0.1",
-    "tsx": "4.20.6",
-    "turbo": "^2.5.8",
-    "typescript": "^5.9.3",
-    "vite": "^7.1.7",
-    "vite-plugin-node-polyfills": "^0.24.0",
-    "vite-plugin-svgr": "^4.5.0",
-    "vite-tsconfig-paths": "^5.1.4"
+    "prettier": "3.6.2",
+    "rimraf": "^6.1.3",
+    "tsx": "4.23.15",
+    "turbo": "^2.11.2",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.0",
+    "vite-plugin-svgr": "^5.2.0"
   },
   "pnpm": {
     "overrides": {
       "rollup": "npm:@rollup/wasm-node",
-      "tsx": "4.20.6"
+      "tsx": "4.23.15"
     }
   }
 }

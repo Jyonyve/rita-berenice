@@ -17,7 +17,7 @@ RUN pnpm config set node-linker hoisted \
     --filter @rita-berenice/client \
     --filter @rita-berenice/server
 
-# Stage 3: Build the application
+# Build stage: build the application
 FROM deps AS builder
 
 # Copy static public assets used by the Vite client build.
@@ -36,11 +36,10 @@ COPY packages/client/page ./packages/client/page
 COPY packages/client/provider ./packages/client/provider
 COPY packages/client/style ./packages/client/style
 COPY packages/client/util ./packages/client/util
-COPY packages/client/App.tsx packages/client/AppProviders.tsx packages/client/entry-client.tsx packages/client/entry-server.tsx packages/client/index.html packages/client/index.ts packages/client/routeConstants.ts packages/client/tsconfig.json packages/client/vite.config.ts ./packages/client/
+COPY packages/client/App.tsx packages/client/AppProviders.tsx packages/client/entry-client.tsx packages/client/index.html packages/client/index.ts packages/client/publicAssetPolicy.ts packages/client/routeConstants.ts packages/client/tsconfig.json packages/client/vite.config.ts ./packages/client/
 
 COPY packages/server/config ./packages/server/config
 COPY packages/server/db ./packages/server/db
-COPY packages/server/eval ./packages/server/eval
 COPY packages/server/route ./packages/server/route
 COPY packages/server/service ./packages/server/service
 COPY packages/server/store ./packages/server/store
@@ -67,7 +66,7 @@ RUN pnpm --filter @rita-berenice/shared build
 RUN pnpm --parallel --filter @rita-berenice/client --filter @rita-berenice/server build
 
 # Runtime character and user images live in private object storage in production.
-# Vite copies public assets into both browser and SSR output, so drop the per-entity
+# Vite copies public assets into the browser output, so drop the per-entity
 # upload directories before copying build artifacts into production. Only the nested
 # directories go: the top-level defaults (new_character.webp, new_user.webp) are static
 # app assets the client renders before anything has been uploaded, and deleting them
@@ -75,8 +74,6 @@ RUN pnpm --parallel --filter @rita-berenice/client --filter @rita-berenice/serve
 RUN find \
     /app/dist/client/assets/character \
     /app/dist/client/assets/user \
-    /app/packages/client/dist/ssr/assets/character \
-    /app/packages/client/dist/ssr/assets/user \
     -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
 
 # Stage 4: Production image (minimal)
@@ -107,10 +104,9 @@ RUN pnpm config set node-linker hoisted \
 # Copy built artifacts from builder stage
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
-COPY --from=builder /app/packages/client/dist ./packages/client/dist
 COPY --from=builder /app/packages/server/dist ./packages/server/dist
 # Deploy-time schema migrations need the committed migration files in the runtime image.
-COPY packages/server/db/migrations ./packages/server/db/migrations
+COPY packages/server/db/bootstrap ./packages/server/db/bootstrap
 RUN mkdir -p node_modules/@rita-berenice \
     && ln -s ../../packages/shared node_modules/@rita-berenice/shared
 

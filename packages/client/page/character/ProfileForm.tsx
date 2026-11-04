@@ -121,11 +121,11 @@ export const ProfileForm: FC<ProfileFormProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [cropModalOpen, setCropModalOpen] = useState(false);
   const [cropStage, setCropStage] = useState<CharacterCropStage>('portrait');
-  const [pendingImageFile, setPendingImageFile] = useState<File | null>(null);
+  const [pendingImageFile, setPendingImageFile] = useState<File>();
   const [pendingPortraitCrop, setPendingPortraitCrop] = useState<{
     file: File;
     previewUrl: string;
-  } | null>(null);
+  }>();
   const [modalImageUrl, setModalImageUrl] = useState('');
   const [localPortraitUrl, setLocalPortraitUrl] = useState(portraitUrl);
   const [localAvatarUrl, setLocalAvatarUrl] = useState(avatarUrl);
@@ -162,8 +162,8 @@ export const ProfileForm: FC<ProfileFormProps> = ({
 
   const resetCropFlow = () => {
     cleanupBlobUrl(pendingPortraitCrop?.previewUrl);
-    setPendingImageFile(null);
-    setPendingPortraitCrop(null);
+    setPendingImageFile(undefined);
+    setPendingPortraitCrop(undefined);
     setModalImageUrl('');
     setCropModalOpen(false);
     setCropStage('portrait');
@@ -219,16 +219,16 @@ export const ProfileForm: FC<ProfileFormProps> = ({
       cleanupBlobUrl(localAvatarUrl);
       setLocalPortraitUrl(pendingPortraitCrop.previewUrl);
       setLocalAvatarUrl(croppedImage.previewUrl);
-      setPendingPortraitCrop(null);
+      setPendingPortraitCrop(undefined);
       addToast('Profile portrait and avatar saved.', 'success');
     } catch (error) {
       cleanupBlobUrl(croppedImage.previewUrl);
       cleanupBlobUrl(pendingPortraitCrop.previewUrl);
-      setPendingPortraitCrop(null);
+      setPendingPortraitCrop(undefined);
       addToast(getClientErrorMessage(error, 'Could not save profile images.'), 'error');
     } finally {
       setIsUploadingImage(false);
-      setPendingImageFile(null);
+      setPendingImageFile(undefined);
       setModalImageUrl('');
       setCropModalOpen(false);
       setCropStage('portrait');
@@ -284,7 +284,7 @@ export const ProfileForm: FC<ProfileFormProps> = ({
               sx={{
                 position: 'relative',
                 display: 'block',
-                width: { xs: 150, sm: 180 },
+                width: { xs: 120, sm: 180 },
                 aspectRatio: '5 / 7',
                 borderRadius: 1.5,
                 overflow: 'visible',
@@ -423,7 +423,7 @@ export const ProfileForm: FC<ProfileFormProps> = ({
               label={getLangText(LANG_KEYS.DESCRIPTION)}
               multiline
               minRows={3}
-              maxRows={10}
+              maxRows={5}
               error={!!errors.description}
               helperText={errors.description?.message || getLangText(LANG_KEYS.PROFILE_DESCRIPTION_HELPER)}
               placeholder={getLangText(LANG_KEYS.DESCRIPTION_PLACEHOLDER)}
@@ -546,7 +546,7 @@ export const ProfileForm: FC<ProfileFormProps> = ({
         sx={profileDialogSx}
       >
         <DialogTitle sx={{ typography: 'subtitle1', px: 2, py: 1 }}>{getLangText(LANG_KEYS.EDIT_PROFILE)}</DialogTitle>
-        <DialogContent dividers sx={{ p: 1 }}>
+        <DialogContent dividers sx={{ p: 1, overflow: 'hidden' }}>
           {formContent}
         </DialogContent>
         <DialogActions sx={{ p: 1 }}>

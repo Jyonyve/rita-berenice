@@ -6,9 +6,8 @@ import createCache, { EmotionCache } from '@emotion/cache';
 const isBrowser = typeof document !== 'undefined';
 
 /**
- * Creates an Emotion cache that is safe for Server-Side Rendering (SSR).
- * On the client, it uses the designated insertion point in the <head>.
- * On the server, it creates a plain cache, as there is no 'document'.
+ * Creates the client-side Emotion cache for the CSR app.
+ * It uses the designated insertion point in the <head> when available.
  * @returns {EmotionCache} A configured Emotion cache instance.
  */
 export function createEmotionCache(): EmotionCache {
@@ -21,7 +20,6 @@ export function createEmotionCache(): EmotionCache {
     insertionPoint = emotionInsertionPoint ?? undefined;
   }
 
-  // On the server, `insertionPoint` will be undefined, which is correct.
-  // On the client, it will be the DOM element, which is also correct.
+  // On the client, `insertionPoint` will be the DOM element, which is also correct.
   return createCache({ key: 'mui', insertionPoint });
 }

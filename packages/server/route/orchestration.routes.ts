@@ -14,6 +14,8 @@ import {
   ApiKeyError,
 } from '@rita-berenice/shared/domain';
 import { continueTempResponse, receiveBotResponse, finalizeChatTurn } from '../service/orchestrationService.js';
+import { createTtftTimer, resolveCorrelationId, type TtftTimer } from '../util/ttftTimingUtils.js';
+import { RITA_CORRELATION_HEADER, getTrackerPreset } from '@rita-berenice/shared/config';
 import {
   ChatTurnCdoSchema,
   ContinueTempResponseBodySchema,
@@ -33,6 +35,11 @@ import { finalizationJobService } from '../service/finalizationJobService.js';
 import { modelCatalogService } from '../service/modelCatalogService.js';
 import { getSessionUserId } from '../util/authUtils.js';
 import { tempStore } from '../store/tempStore.js';
+import { withDatabaseJobLock } from '../db/postgresClient.js';
+import { bindFinalizationToStoredTurn, bindFinalizationToTempCandidate } from '../util/trackerFinalizationUtils.js';
+
+const withTurnGenerationLock = <T>(sessionId: string, sequence: number, operation: () => Promise<T>): Promise<T> =>
+  withDatabaseJobLock(`chat-generation:${sessionId}:${sequence}`, operation);
 
 const router: Router = express.Router();
 
@@ -51,9 +58,19 @@ const parseRequestBody = <T>(schema: z.ZodSchema<T>, body: unknown): T => {
 interface ReceiveBotResponseBody {
   sessionId: string;
   sequence: number;
-  entries: { type: 'dialogue' | 'action'; prompt: string }[];
+  entries?: { type: 'dialogue' | 'action'; prompt: string }[];
   modelName: string;
   intent?: ReceiveBotResponseIntent;
+  actionKind?: 'continue';
+  sourceSetNo?: number;
+  expectedUpdatedAt?: string;
+  editReroll?: {
+    intent: 'reroll';
+    sourceSetNo: number;
+    expectedUpdatedAt: string;
+    request: { actionKind: 'continue' } | { entries: { type: 'dialogue' | 'action'; prompt: string }[] };
+    memo?: string;
+  };
 }
 
 const getOwnedSession = async (sessionId: string, userId: string) => {
@@ -64,20 +81,51 @@ const getOwnedSession = async (sessionId: string, userId: string) => {
   return sessionInfo;
 };
 
+const bindFinalizationTracker = async (input: ChatTurnCdo, userId: string): Promise<ChatTurnCdo> => {
+  const storedTurn = (await chatStore.getChatTurnBySequence(input.sessionId, input.sequence)).chatTurns[0];
+  if (storedTurn) {
+    const boundStored = bindFinalizationToStoredTurn(input, storedTurn);
+    if (boundStored) return boundStored;
+  }
+  const tempTurn = await tempStore.getTempChatTurn(input.sessionId, input.sequence).then(
+    (response) => response.tempChatTurn,
+    (error: unknown) => {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    },
+  );
+  if (!tempTurn) {
+    if (input.tempSetNo !== undefined || input.response.tracker)
+      throw new ApiError(409, 'The selected temporary response is unavailable. Reload before finalizing.');
+    const { tempSetNo: _tempSetNo, ...finalizationInput } = input;
+    return finalizationInput;
+  }
+  if (tempTurn.userId !== userId) throw new ApiError(403, 'Temporary response belongs to another user.');
+  return bindFinalizationToTempCandidate(input, tempTurn.chatTurnSets);
+};
+
 const resolveReceiveBotResponseContext = async (body: ReceiveBotResponseBody, userId: string) => {
-  const { sessionId, sequence, entries, modelName, intent } = body;
+  const { sessionId, sequence, modelName } = body;
+  const entries =
+    body.editReroll?.request && 'entries' in body.editReroll.request
+      ? body.editReroll.request.entries
+      : (body.entries ?? []);
+  const actionKind = body.editReroll
+    ? 'actionKind' in body.editReroll.request
+      ? 'continue'
+      : undefined
+    : body.actionKind;
   validateServiceId(sessionId, RESOURCES.CHAT);
   const sessionInfo = await getOwnedSession(sessionId, userId);
   if (!sessionInfo.profileId) {
     throw new ApiError(409, 'Session profile is not initialized.', 'Select a profile before sending a message.');
   }
 
-  const [characterResponse, profileResponse, chatResponse] = await Promise.all([
-    characterStore.getCharacter(sessionInfo.characterId),
+  const { characterInfo } = await characterStore.getVisibleCharacter(sessionInfo.characterId, userId);
+  const [profileResponse, chatResponse] = await Promise.all([
     profileStore.getProfile(sessionInfo.profileId),
     chatStore.getRecentChatTurns(sessionId),
   ]);
-  const characterInfo = characterResponse.characterInfo;
   const profileInfo = profileResponse.profileInfo;
   if (!characterInfo || !profileInfo) {
     throw new ApiError(404, 'Chat context not found.', 'Character or profile data is missing.');
@@ -98,8 +146,14 @@ const resolveReceiveBotResponseContext = async (body: ReceiveBotResponseBody, us
   return {
     sessionId,
     sequence,
-    intent,
+    intent: body.editReroll?.intent ?? body.intent,
+    actionKind,
+    sourceSetNo: body.editReroll?.sourceSetNo ?? body.sourceSetNo,
+    expectedUpdatedAt: body.editReroll?.expectedUpdatedAt ?? body.expectedUpdatedAt,
+    generationMemo: body.editReroll?.memo,
+    editReroll: Boolean(body.editReroll),
     adultContentEnabled: sessionInfo.contentPolicy === 'adult',
+    trackerDefinition: sessionInfo.trackerPresetId ? getTrackerPreset(sessionInfo.trackerPresetId) : undefined,
     tempChatTurnCdo,
     characterInfo,
     profileInfo,
@@ -111,6 +165,29 @@ const resolveReceiveBotResponseContext = async (body: ReceiveBotResponseBody, us
 const writeStreamEvent = (res: Response, event: ReceiveBotResponseStreamEvent): void => {
   res.write(`${JSON.stringify(event)}\n`);
   (res as Response & { flush?: () => void }).flush?.();
+};
+
+/**
+ * Wraps NDJSON writes so the first server-side bytes and the first delta bytes are
+ * timestamped on the shared TTFT timer without changing event order or content.
+ */
+const createTimedStreamWriter = (
+  res: Response,
+  timing: TtftTimer,
+): ((event: ReceiveBotResponseStreamEvent) => void) => {
+  let markedFirstWrite = false;
+  let markedFirstDelta = false;
+  return (event) => {
+    if (!markedFirstWrite) {
+      markedFirstWrite = true;
+      timing.mark('stream.firstServerWrite');
+    }
+    if (!markedFirstDelta && event.type === 'delta') {
+      markedFirstDelta = true;
+      timing.mark('stream.firstDeltaWrite', { deltaLength: event.text.length });
+    }
+    writeStreamEvent(res, event);
+  };
 };
 
 /**
@@ -127,17 +204,30 @@ router.post(
       res: Response,
     ): Promise<void> => {
       const parsedBody = parseRequestBody(ReceiveBotResponseBodySchema, req.body) as unknown as ReceiveBotResponseBody;
+      // Echoed so non-stream clients can also join client/server observations on one key.
+      res.setHeader(RITA_CORRELATION_HEADER, resolveCorrelationId(req.get(RITA_CORRELATION_HEADER)));
       const userId = getSessionUserId(req);
       const context = await resolveReceiveBotResponseContext(parsedBody, userId);
 
       // Call the main orchestration service function with the unpacked request body
-      const response = await receiveBotResponse(
-        context.tempChatTurnCdo,
-        context.characterInfo,
-        context.profileInfo,
-        context.aiModelInfo,
-        context.recentChatTurns,
-        { adultContentEnabled: context.adultContentEnabled, intent: context.intent },
+      const response = await withTurnGenerationLock(context.sessionId, context.sequence, () =>
+        receiveBotResponse(
+          context.tempChatTurnCdo,
+          context.characterInfo,
+          context.profileInfo,
+          context.aiModelInfo,
+          context.recentChatTurns,
+          {
+            adultContentEnabled: context.adultContentEnabled,
+            intent: context.intent,
+            actionKind: context.actionKind,
+            sourceSetNo: context.sourceSetNo,
+            expectedUpdatedAt: context.expectedUpdatedAt,
+            generationMemo: context.generationMemo,
+            editReroll: context.editReroll,
+            trackerDefinition: context.trackerDefinition,
+          },
+        ),
       );
 
       res.status(200).json(response);
@@ -151,14 +241,20 @@ router.post(
   asyncHandler(
     async (req: SessionRequest & Request<object, void, ReceiveBotResponseBody>, res: Response): Promise<void> => {
       const parsedBody = parseRequestBody(ReceiveBotResponseBodySchema, req.body) as unknown as ReceiveBotResponseBody;
+      const correlationId = resolveCorrelationId(req.get(RITA_CORRELATION_HEADER));
+      const timing = createTtftTimer(correlationId);
+      timing.mark('request.received', { sequence: parsedBody.sequence });
       const userId = getSessionUserId(req);
       const context = await resolveReceiveBotResponseContext(parsedBody, userId);
+      timing.mark('auth.prelookup.complete', { recentTurnCount: context.recentChatTurns.length });
 
       res.status(200);
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('X-Accel-Buffering', 'no');
+      res.setHeader(RITA_CORRELATION_HEADER, correlationId);
       res.flushHeaders();
+      const timedWrite = createTimedStreamWriter(res, timing);
 
       const disconnectController = new AbortController();
       res.on('close', () => {
@@ -168,21 +264,31 @@ router.post(
       });
 
       try {
-        const tempChatTurn = await receiveBotResponse(
-          context.tempChatTurnCdo,
-          context.characterInfo,
-          context.profileInfo,
-          context.aiModelInfo,
-          context.recentChatTurns,
-          {
-            adultContentEnabled: context.adultContentEnabled,
-            intent: context.intent,
-            signal: disconnectController.signal,
-            onStatus: (stage) => writeStreamEvent(res, { type: 'status', stage }),
-            onDelta: (text) => writeStreamEvent(res, { type: 'delta', text }),
-          },
+        const tempChatTurn = await withTurnGenerationLock(parsedBody.sessionId, parsedBody.sequence, () =>
+          receiveBotResponse(
+            context.tempChatTurnCdo,
+            context.characterInfo,
+            context.profileInfo,
+            context.aiModelInfo,
+            context.recentChatTurns,
+            {
+              adultContentEnabled: context.adultContentEnabled,
+              intent: context.intent,
+              actionKind: context.actionKind,
+              sourceSetNo: context.sourceSetNo,
+              expectedUpdatedAt: context.expectedUpdatedAt,
+              generationMemo: context.generationMemo,
+              editReroll: context.editReroll,
+              trackerDefinition: context.trackerDefinition,
+              signal: disconnectController.signal,
+              onStatus: (stage) => timedWrite({ type: 'status', stage }),
+              onDelta: (text) => timedWrite({ type: 'delta', text }),
+              correlationId,
+              timing,
+            },
+          ),
         );
-        writeStreamEvent(res, { type: 'complete', data: tempChatTurn });
+        timedWrite({ type: 'complete', data: tempChatTurn });
       } catch (error: unknown) {
         if (!disconnectController.signal.aborted) {
           const apiError =
@@ -193,7 +299,7 @@ router.post(
                   error instanceof Error ? error.message : 'Unknown streaming error',
                   'The character response could not be generated.',
                 );
-          writeStreamEvent(res, {
+          timedWrite({
             type: 'error',
             message: apiError.message,
             clientMessage: apiError.clientMessage,
@@ -203,6 +309,8 @@ router.post(
           });
         }
       } finally {
+        timing.mark('stream.complete');
+        timing.logSummary('orchestration.routes', 'receiveBotResponseStream');
         res.end();
       }
     },
@@ -216,12 +324,16 @@ router.post(
     async (req: SessionRequest & Request<object, void, ContinueTempResponseRequest>, res: Response): Promise<void> => {
       const body = parseRequestBody(ContinueTempResponseBodySchema, req.body);
       validateServiceId(body.sessionId, RESOURCES.CHAT);
+      const correlationId = resolveCorrelationId(req.get(RITA_CORRELATION_HEADER));
+      const timing = createTtftTimer(correlationId);
+      timing.mark('request.received', { sequence: body.sequence, setNo: body.setNo });
       const userId = getSessionUserId(req);
       const sessionInfo = await getOwnedSession(body.sessionId, userId);
       if (!sessionInfo.profileId) {
         throw new ApiError(409, 'Session profile is not initialized.', 'Select a profile before continuing.');
       }
 
+      const { characterInfo } = await characterStore.getVisibleCharacter(sessionInfo.characterId, userId);
       const tempTurn = (await tempStore.getTempChatTurn(body.sessionId, body.sequence)).tempChatTurn;
       if (!tempTurn || tempTurn.userId !== userId) {
         throw new ApiError(404, 'Temporary chat turn not found.');
@@ -234,25 +346,28 @@ router.post(
       if (!selectedSet.response.model) {
         throw new ApiError(409, 'The original response model is unavailable.');
       }
+      const trackerRef = selectedSet.response.tracker?.preset;
+      const continuationTracker = trackerRef ? getTrackerPreset(trackerRef.id, trackerRef.version) : undefined;
 
-      const [characterResponse, profileResponse, chatResponse, aiModelInfo] = await Promise.all([
-        characterStore.getCharacter(sessionInfo.characterId),
+      const [profileResponse, chatResponse, aiModelInfo] = await Promise.all([
         profileStore.getProfile(sessionInfo.profileId),
         chatStore.getRecentChatTurns(body.sessionId),
         modelCatalogService.resolveAiModelInfo(selectedSet.response.model),
       ]);
-      const characterInfo = characterResponse.characterInfo;
       const profileInfo = profileResponse.profileInfo;
       if (!characterInfo || !profileInfo) throw new ApiError(404, 'Chat context not found.');
       if (profileInfo.userId !== userId || profileInfo.sessionId !== body.sessionId) {
         throw new ApiError(403, 'Profile access denied.');
       }
+      timing.mark('auth.prelookup.complete', { recentTurnCount: chatResponse.chatTurns.length });
 
       res.status(200);
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('X-Accel-Buffering', 'no');
+      res.setHeader(RITA_CORRELATION_HEADER, correlationId);
       res.flushHeaders();
+      const timedWrite = createTimedStreamWriter(res, timing);
 
       const disconnectController = new AbortController();
       res.on('close', () => {
@@ -260,7 +375,7 @@ router.post(
       });
 
       try {
-        writeStreamEvent(res, { type: 'status', stage: 'preparing' });
+        timedWrite({ type: 'status', stage: 'preparing' });
         const continuedTurn = await continueTempResponse(
           tempTurn,
           body.setNo,
@@ -271,11 +386,15 @@ router.post(
           {
             adultContentEnabled: sessionInfo.contentPolicy === 'adult',
             signal: disconnectController.signal,
-            onStatus: (stage) => writeStreamEvent(res, { type: 'status', stage }),
-            onDelta: (text) => writeStreamEvent(res, { type: 'delta', text }),
+            onStatus: (stage) => timedWrite({ type: 'status', stage }),
+            onDelta: (text) => timedWrite({ type: 'delta', text }),
+            correlationId,
+            timing,
+            trackerDefinition: continuationTracker,
+            trackerUnavailable: Boolean(trackerRef && !continuationTracker),
           },
         );
-        writeStreamEvent(res, { type: 'complete', data: continuedTurn });
+        timedWrite({ type: 'complete', data: continuedTurn });
       } catch (error: unknown) {
         if (!disconnectController.signal.aborted) {
           const apiError =
@@ -286,7 +405,7 @@ router.post(
                   error instanceof Error ? error.message : 'Unknown continuation error',
                   'The character response could not be continued.',
                 );
-          writeStreamEvent(res, {
+          timedWrite({
             type: 'error',
             message: apiError.message,
             clientMessage: apiError.clientMessage,
@@ -294,6 +413,8 @@ router.post(
           });
         }
       } finally {
+        timing.mark('stream.complete');
+        timing.logSummary('orchestration.routes', 'continueTempResponseStream');
         res.end();
       }
     },
@@ -304,10 +425,11 @@ router.post(
   genRoutePattern('enqueueFinalization'),
   verifySession(),
   asyncHandler(async (req: SessionRequest & Request<object, void, ChatTurnCdo>, res: Response): Promise<void> => {
-    const chatTurnCdo = parseRequestBody(ChatTurnCdoSchema, req.body) as ChatTurnCdo;
-    validateServiceId(chatTurnCdo.sessionId, RESOURCES.CHAT);
+    const parsedCdo = parseRequestBody(ChatTurnCdoSchema, req.body) as ChatTurnCdo;
+    validateServiceId(parsedCdo.sessionId, RESOURCES.CHAT);
     const userId = getSessionUserId(req);
-    await getOwnedSession(chatTurnCdo.sessionId, userId);
+    await getOwnedSession(parsedCdo.sessionId, userId);
+    const chatTurnCdo = await bindFinalizationTracker(parsedCdo, userId);
     chatTurnCdo.userId = userId;
 
     const response = await finalizationJobService.enqueue(chatTurnCdo);
@@ -345,10 +467,11 @@ router.post(
   genRoutePattern('finalizeChatTurn'),
   verifySession(),
   asyncHandler(async (req: SessionRequest & Request<object, ChatTurn, ChatTurnCdo>, res: Response): Promise<void> => {
-    const chatTurnCdo = parseRequestBody(ChatTurnCdoSchema, req.body) as ChatTurnCdo;
-    validateServiceId(chatTurnCdo.sessionId, RESOURCES.CHAT);
+    const parsedCdo = parseRequestBody(ChatTurnCdoSchema, req.body) as ChatTurnCdo;
+    validateServiceId(parsedCdo.sessionId, RESOURCES.CHAT);
     const userId = getSessionUserId(req);
-    await getOwnedSession(chatTurnCdo.sessionId, userId);
+    await getOwnedSession(parsedCdo.sessionId, userId);
+    const chatTurnCdo = await bindFinalizationTracker(parsedCdo, userId);
     chatTurnCdo.userId = userId;
 
     // Call the finalization service function

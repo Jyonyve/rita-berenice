@@ -1,12 +1,18 @@
 // src/server/credential/credentialService.ts
 
 import { CredentialMetadataResponse, CredentialValidationResponse } from '@rita-berenice/shared/api';
-import { API_KEY_TYPES, type ApiKeyType, type ValidationResult, type UserApiKeys } from '@rita-berenice/shared/domain';
+import {
+  ApiError,
+  API_KEY_TYPES,
+  type ApiKeyType,
+  type ValidationResult,
+  type UserApiKeys,
+} from '@rita-berenice/shared/domain';
 import { encryptValue, decryptValue } from '@rita-berenice/shared/util';
 import { getCredentialEnv } from '../config/env.js';
 import { getDatabase } from '../db/postgresClient.js';
 import { credentials } from '../db/schema.js';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { flowLogger, serializeError } from '../util/jsonlLogger.js';
 
 // ✅ API Response Types
@@ -63,34 +69,14 @@ export const credentialStore = {
 
   _validateAnthropic: async (apiKey: string): Promise<ValidationResult> => {
     try {
-      const response = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-API-Key': apiKey,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify({
-          model: 'claude-3-haiku-20240307',
-          max_tokens: 1,
-          messages: [{ role: 'user', content: 'Hi' }],
-        }),
+      // Credential validation must not generate a billable message or depend on a retired model.
+      const response = await fetch('https://api.anthropic.com/v1/models?limit=1', {
+        headers: { 'X-API-Key': apiKey, 'anthropic-version': '2023-06-01' },
+        signal: AbortSignal.timeout(10_000),
       });
-
-      if (response.status === 401) {
-        return { valid: false, platform: 'direct', provider: 'anthropic', errorMessage: '' };
-      }
-
-      if (response.status === 429) {
-        return {
-          valid: false,
-          platform: 'direct',
-          provider: 'anthropic',
-          errorMessage: 'Rate limited or no credits',
-        };
-      }
-
-      return { valid: true, platform: 'direct', provider: 'anthropic', creditInfo: '' };
+      return response.ok
+        ? { valid: true, platform: 'direct', provider: 'anthropic', creditInfo: '' }
+        : { valid: false, platform: 'direct', provider: 'anthropic', errorMessage: `API error: ${response.status}` };
     } catch (error) {
       return {
         valid: false,
@@ -184,12 +170,10 @@ export const credentialStore = {
       const now = new Date().toISOString();
       const { SECRET_ENCRYPTION_KEY } = getCredentialEnv();
 
-      const encryptedKeys: Record<string, string> = {};
+      const encryptedKeys: Record<string, string | null> = {};
       await Promise.all(
         Object.entries(apiKeys).map(async ([key, value]) => {
-          if (value) {
-            encryptedKeys[key] = await encryptValue(value, SECRET_ENCRYPTION_KEY);
-          }
+          encryptedKeys[key] = value ? await encryptValue(value, SECRET_ENCRYPTION_KEY) : null;
         }),
       );
 
@@ -197,13 +181,18 @@ export const credentialStore = {
         .insert(credentials)
         .values({
           userId,
-          encryptedData: JSON.stringify(encryptedKeys),
+          encryptedData: JSON.stringify(
+            Object.fromEntries(Object.entries(encryptedKeys).filter(([, value]) => value !== null)),
+          ),
           createdAt: now,
           updatedAt: now,
         })
         .onConflictDoUpdate({
           target: credentials.userId,
-          set: { encryptedData: JSON.stringify(encryptedKeys), updatedAt: now },
+          set: {
+            encryptedData: sql`jsonb_strip_nulls(${credentials.encryptedData}::jsonb || ${JSON.stringify(encryptedKeys)}::jsonb)::text`,
+            updatedAt: now,
+          },
         });
 
       flowLogger.info('credentialStore', 'apiKeys.store.complete', { userId });
@@ -237,7 +226,7 @@ export const credentialStore = {
         userId,
         ...serializeError(error),
       });
-      return { configuredKeyTypes: [] };
+      throw new ApiError(500, 'Unable to read stored credential metadata.');
     }
   },
 
@@ -268,6 +257,7 @@ export const credentialStore = {
                 keyType: key,
                 ...serializeError(decryptError),
               });
+              throw new ApiError(500, 'Unable to decrypt stored credentials.');
             }
           }
         }),
@@ -278,7 +268,7 @@ export const credentialStore = {
         userId,
         ...serializeError(error),
       });
-      return {};
+      throw new ApiError(500, 'Unable to read stored credentials.');
     }
   },
 
@@ -287,9 +277,7 @@ export const credentialStore = {
    */
   updateUserApiKey: async (userId: string, keyType: ApiKeyType, keyValue: string): Promise<void> => {
     try {
-      const existingKeys = await credentialStore.getDecryptedUserApiKeys(userId);
-      const updatedKeys = { ...existingKeys, [keyType]: keyValue };
-      await credentialStore.storeUserApiKeys(userId, updatedKeys);
+      await credentialStore.storeUserApiKeys(userId, { [keyType]: keyValue });
     } catch (error) {
       flowLogger.error('credentialStore', 'apiKey.update.failed', {
         userId,

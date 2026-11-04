@@ -1,11 +1,19 @@
-import { useState, useCallback, useEffect } from 'react';
-import { clearSessionCache, loadAllCachedMessagesForSession, saveMessagesToCache } from '../../util/idbUtils.js';
-import { useChatApi, useTempChatApi } from '../api/index.js';
+import { useState, useCallback, useEffect, useRef } from 'react';
+import {
+  clearSessionCache,
+  loadAllCachedMessagesForSession,
+  saveMessagesToCache,
+  replaceSessionCache,
+} from '../../util/idbUtils.js';
+import { useAuth } from '../../provider/AuthProvider.js';
+import { useChatApi } from '../api/index.js';
 import { DisplayTurn, TempChatTurn } from '@rita-berenice/shared/domain';
 import { RECENT_CHAT_TURN } from '@rita-berenice/shared/config';
 import { getClientErrorMessage } from '../../util/clientApiHelpers.js';
 
 export const useChatState = (sessionId: string) => {
+  const { userId = '' } = useAuth();
+  const snapshotVersion = useRef(0);
   // --- STATE MANAGEMENT ---
   const [chatTurns, setChatTurns] = useState<DisplayTurn[]>([]);
   const [isCacheLoading, setIsCacheLoading] = useState(true);
@@ -57,47 +65,45 @@ export const useChatState = (sessionId: string) => {
 
   // --- DATA FLOW & LIFECYCLE ---
 
-  // EFFECT 1: Handles the initial, fast load from the local cache when the session changes.
   useEffect(() => {
-    const loadFromCache = async () => {
-      if (!sessionId) {
-        clearChatState();
-        return;
-      }
-      // Immediately clear old state and prepare for new session
-      clearChatState();
-      try {
-        const cachedTurns = await loadAllCachedMessagesForSession(sessionId);
-        if (cachedTurns.length > 0) {
-          setChatTurns(_sortTurns(cachedTurns));
-        }
-      } catch (err: any) {
-        console.error(`Failed to load session ${sessionId} from cache:`, err);
-        setClientError('Failed to load chat from local cache.');
-      } finally {
-        setIsCacheLoading(false);
-      }
+    let cancelled = false;
+    const version = snapshotVersion.current;
+    clearChatState();
+    if (!sessionId || !userId) {
+      setIsCacheLoading(false);
+      return;
+    }
+    void loadAllCachedMessagesForSession(userId, sessionId)
+      .then((cachedTurns) => {
+        if (!cancelled && snapshotVersion.current === version) setChatTurns(_sortTurns(cachedTurns));
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setIsCacheLoading(false);
+      });
+    return () => {
+      cancelled = true;
     };
+  }, [sessionId, userId, _sortTurns, clearChatState]);
 
-    loadFromCache();
-
-    // Cleanup function to clear state if component unmounts
-    return () => clearChatState();
-  }, [sessionId, _sortTurns, clearChatState]);
-
-  // EFFECT 2: Reacts to the API data to "revalidate" the UI and update the cache.
   useEffect(() => {
     if (isApiError) {
+      snapshotVersion.current += 1;
+      setChatTurns([]);
+      void clearSessionCache(userId, sessionId).catch(() => {});
       setClientError(getClientErrorMessage(apiError, 'Unable to sync chat history. Please try again.'));
       return;
     }
-
     if (apiResponse?.displayTurns) {
-      const sortedApiTurns = _sortTurns(apiResponse.displayTurns);
+      snapshotVersion.current += 1;
+      const sortedApiTurns = _sortTurns(
+        apiResponse.displayTurns.filter((turn) => turn.sessionId === sessionId && turn.userId === userId),
+      );
       setChatTurns((currentTurns) => _mergeTurns(currentTurns, sortedApiTurns));
-      saveMessagesToCache(sortedApiTurns);
+      setClientError(undefined);
+      void replaceSessionCache(userId, sessionId, sortedApiTurns).catch(() => {});
     }
-  }, [apiResponse, isApiError, apiError, _sortTurns, _mergeTurns]);
+  }, [apiResponse, isApiError, apiError, sessionId, userId, _sortTurns, _mergeTurns]);
 
   // --- STATE UPDATERS & GETTERS ---
 
@@ -106,9 +112,9 @@ export const useChatState = (sessionId: string) => {
       setChatTurns((previousTurns) =>
         _sortTurns([...previousTurns.filter((existingTurn) => existingTurn.sequence !== turn.sequence), turn]),
       );
-      await saveMessagesToCache([turn]);
+      await saveMessagesToCache(userId, [turn]);
     },
-    [_sortTurns],
+    [_sortTurns, userId],
   );
 
   const addChatTurns = useCallback(
@@ -119,9 +125,9 @@ export const useChatState = (sessionId: string) => {
         const uniqueNewTurns = newTurns.filter((nt) => !existingSequences.has(nt.sequence));
         return _sortTurns([...prevTurns, ...uniqueNewTurns]);
       });
-      await saveMessagesToCache(newTurns);
+      await saveMessagesToCache(userId, newTurns);
     },
-    [_sortTurns],
+    [_sortTurns, userId],
   );
 
   const changeTempChatTurn = useCallback((temp?: TempChatTurn) => {
@@ -135,9 +141,9 @@ export const useChatState = (sessionId: string) => {
   const removeChatTurnsFromSequence = useCallback(
     async (fromSequence: number) => {
       setChatTurns((previousTurns) => previousTurns.filter((turn) => turn.sequence < fromSequence));
-      await clearSessionCache(sessionId);
+      await clearSessionCache(userId, sessionId);
     },
-    [sessionId],
+    [sessionId, userId],
   );
 
   const getCurrentSequence = useCallback((): number => {

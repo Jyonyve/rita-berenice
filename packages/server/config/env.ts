@@ -34,6 +34,10 @@ const serverEnvSchema = z.object({
   LOCAL_IMAGE_STORAGE_DIR: z.string().min(1).default('public/assets'),
   DASHBOARD_ADMIN_EMAILS: commaSeparatedListSchema,
   RITA_RAG_TRACE: booleanStringSchema.default(false),
+  // When true (default) and TYPESAFE_API_KEY is present, the Jev-only recall router may skip
+  // long-term retrieval for clearly local turns. Set RAG_RECALL_ROUTER=false to force the
+  // existing hybrid recall path for rollback.
+  RAG_RECALL_ROUTER: booleanStringSchema.default(true),
   // When true, a SuperTokens signup (and any sign-in without a mapping yet) also creates
   // the linked Rita user and identity mapping automatically. On by default: session
   // creation resolves the `ritaUserId` claim and hard-fails with a 403 when no mapping
@@ -42,12 +46,25 @@ const serverEnvSchema = z.object({
   AUTO_PROVISION_USERS: booleanStringSchema.default(true),
 });
 
-const embeddingEnvSchema = z.object({
-  OPENAI_API_KEY: z.string().min(1, 'OPENAI_API_KEY is required for embeddings'),
-  OPENAI_EMBEDDING_MODEL: z
-    .enum(['text-embedding-3-small', 'text-embedding-3-large'])
-    .default('text-embedding-3-small'),
-});
+const embeddingEnvSchema = z
+  .object({
+    OPENAI_EMBEDDING_KEY: optionalNonEmptyStringSchema,
+    // Compatibility only for older deployments; dedicated key wins when both exist.
+    OPENAI_API_KEY: optionalNonEmptyStringSchema,
+  })
+  .superRefine((value, context) => {
+    if (!value.OPENAI_EMBEDDING_KEY && !value.OPENAI_API_KEY) {
+      context.addIssue({
+        code: 'custom',
+        path: ['OPENAI_EMBEDDING_KEY'],
+        message: 'OPENAI_EMBEDDING_KEY is required for embeddings (OPENAI_API_KEY is a legacy fallback)',
+      });
+    }
+  })
+  .transform((value) => ({
+    OPENAI_API_KEY: value.OPENAI_EMBEDDING_KEY ?? value.OPENAI_API_KEY!,
+    embeddingApiKeySource: value.OPENAI_EMBEDDING_KEY ? ('OPENAI_EMBEDDING_KEY' as const) : ('OPENAI_API_KEY' as const),
+  }));
 
 const databaseEnvSchema = z.object({
   DATABASE_URL: z.string().url('DATABASE_URL must be a PostgreSQL URL'),

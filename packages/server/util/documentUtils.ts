@@ -28,6 +28,10 @@ export const chatTurnToDocument = (chatTurn: ChatTurn): string => {
   const userText = parseEntriesToConversation(chatTurn.request.entries);
   const charText = parseEntriesToConversation(chatTurn.response.entries);
 
+  if (chatTurn.request.actionKind === 'continue') {
+    return `Character (${chatTurn.response.showName}): "${charText}"`;
+  }
+
   return `User (${chatTurn.request.showName}): "${userText}"\nCharacter (${chatTurn.response.showName}): "${charText}"`;
 };
 

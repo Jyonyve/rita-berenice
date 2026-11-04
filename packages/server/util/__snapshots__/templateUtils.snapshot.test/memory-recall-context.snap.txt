@@ -4,8 +4,8 @@
 <session_memory_data>
 [
   {
-    "title": "User-stated address correction",
-    "content": "Use building 108, unit 902 even if an older summary says otherwise."
+    "title": "User preference",
+    "content": "Use the latest user-provided preference when it conflicts with older notes."
   }
 ]
 </session_memory_data>
@@ -14,7 +14,7 @@
 <recap_reference_data>
 {
   "kind": "factual",
-  "content": "Noel recognized Ari despite Signal Veil interference and later named a private address."
+  "content": "The user recalled a prior fictional setting detail."
 }
 </recap_reference_data>
 
@@ -22,19 +22,19 @@
 <recap_reference_data>
 {
   "kind": "relationship",
-  "content": "Ari remains controlled, but his protective concern is becoming harder to hide."
+  "content": "The character responds consistently with the previously established relationship."
 }
 </recap_reference_data>
 
 **Official Lore (Absolute Truth):**
-- "Signal Veil" [Magic]: Signal Veil blocks ordinary signal reception.
+- "Sample Lore" [Magic]: A fictional setting detail used for tests.
 
 **Past Events (Absolute Truth):**
-- "North Observatory First Meeting": Ari first noticed Noel during a North Observatory observation room interview.
+- "A Prior Conversation": The character and user met during an ordinary conversation.
 
 
 **Past Conversations:**
-Evidence 1 - Turn 7 [user: Noel -> character: Ari Vale]
-Summary: Noel named the Riverside apartment address and Ari hid his shock. (TimeStamp:2026-01-08T00:00:00.000Z)
-User evidence (Noel): "You live in Riverside, building 2, unit 301."
-Character evidence (Ari Vale): "Who told you that address?"
+Evidence 1 - Turn 7 [user: Sample User -> character: Sample Character]
+Summary: The user shared a setting detail and the character acknowledged it. (TimeStamp:2026-01-08T00:00:00.000Z)
+User evidence (Sample User): "You live in a coastal town."
+Character evidence (Sample Character): "How did you remember that detail?"

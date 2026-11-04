@@ -12,7 +12,7 @@ type SiteHeaderProps = {
   isLoggedIn: boolean;
   isSessionLoading: boolean;
   isMenuOpen: boolean;
-  menuAnchor: HTMLElement | null;
+  menuAnchor?: HTMLElement;
   userAvatarUrl?: string;
   onHome: () => void;
   onCharacters: () => void;

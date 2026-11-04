@@ -1,9 +1,11 @@
 import { EnqueueFinalizationResponse, FinalizationJobSnapshot, FinalizationJobStatus } from '@rita-berenice/shared/api';
-import { ApiKeyError, ApiKeyType, ChatTurn, ChatTurnCdo, DisplayTurn } from '@rita-berenice/shared/domain';
+import { isDeepStrictEqual } from 'node:util';
+import { ApiError, ApiKeyError, ApiKeyType, ChatTurn, ChatTurnCdo, DisplayTurn } from '@rita-berenice/shared/domain';
 import { buildChatTurnId, createBasicChatTurn } from '@rita-berenice/shared/util';
 import { and, asc, eq, gte, inArray, lt, or, sql } from 'drizzle-orm';
-import { getDatabase } from '../db/postgresClient.js';
-import { finalizationJobs } from '../db/schema.js';
+import { getDatabase, withDatabaseJobLock } from '../db/postgresClient.js';
+import { finalizationJobs, chatTurns, recapEditIntents } from '../db/schema.js';
+import { getRecapEditIntent } from '../store/recapEditIntentStore.js';
 import { chatStore, StoreChatTurnOptions } from '../store/chatStore.js';
 import { BackgroundJobErrorMeta, BackgroundJobQueue, BackgroundJobSnapshot } from '../util/backgroundJobQueue.js';
 import { flowLogger, serializeError } from '../util/jsonlLogger.js';
@@ -11,6 +13,7 @@ import { enrichChatTurn } from './orchestrationService.js';
 import { enqueueRecapGenerationAfterFinalization } from './recapGenerationJobService.js';
 
 const FINALIZATION_MAX_ATTEMPTS = 3;
+type FinalizationSourceInput = ChatTurnCdo & { sourceVersion?: string };
 const PENDING_FINALIZATION_STATUSES: FinalizationJobStatus[] = ['queued', 'running', 'retrying'];
 
 /**
@@ -82,6 +85,7 @@ export interface ResumableFinalizationJob {
  * lose a user's message.
  */
 export interface FinalizationJobDeps {
+  assertInputVersion?: (input: FinalizationSourceInput) => Promise<void>;
   storeChatTurn: (turn: ChatTurn, options?: StoreChatTurnOptions) => Promise<unknown>;
   getStoredTurn: (chatTurnId: string) => Promise<ChatTurn | undefined>;
   enrichChatTurn: (basicTurn: ChatTurn) => Promise<ChatTurn>;
@@ -90,32 +94,36 @@ export interface FinalizationJobDeps {
   readPersistedJob: (jobId: string) => Promise<{ job: FinalizationJobSnapshot; input?: ChatTurnCdo } | undefined>;
   listResumableJobs: (limit: number) => Promise<ResumableFinalizationJob[]>;
   markResumed: (jobIds: string[]) => Promise<void>;
+  runExclusive?: <T>(jobId: string, operation: () => Promise<T>) => Promise<T>;
 }
 
 const persistFinalizationJob = async (job: FinalizationJobSnapshot, input: ChatTurnCdo): Promise<void> => {
   const now = new Date().toISOString();
   const lockedAt = job.status === 'running' || job.status === 'retrying' ? now : null;
-  await getDatabase()
-    .insert(finalizationJobs)
-    .values({
-      jobId: job.jobId,
-      sessionId: input.sessionId,
-      sequence: input.sequence,
-      status: job.status,
-      attempts: job.attempts,
-      maxAttempts: job.maxAttempts,
-      input,
-      result: job.result ?? null,
-      error: job.error ?? null,
-      errorCode: job.errorCode ?? null,
-      keyType: job.keyType ?? null,
-      lockedAt,
-      createdAt: job.createdAt,
-      updatedAt: job.updatedAt,
-    })
-    .onConflictDoUpdate({
-      target: finalizationJobs.jobId,
-      set: {
+  await getDatabase().transaction(async (tx) => {
+    const [source] = await tx
+      .select({ data: chatTurns.data })
+      .from(chatTurns)
+      .where(eq(chatTurns.chatTurnId, job.jobId))
+      .for('share');
+    if (!source || !matchesInput(source.data, input)) return;
+    const [intent] = await tx
+      .select()
+      .from(recapEditIntents)
+      .where(
+        and(
+          eq(recapEditIntents.sessionId, input.sessionId),
+          eq(recapEditIntents.windowStart, Math.floor(input.sequence / 4) * 4),
+        ),
+      );
+    const editVersion = intent?.editedSources[job.jobId];
+    if (editVersion && editVersion !== (input as FinalizationSourceInput).sourceVersion) return;
+    await tx
+      .insert(finalizationJobs)
+      .values({
+        jobId: job.jobId,
+        sessionId: input.sessionId,
+        sequence: input.sequence,
         status: job.status,
         attempts: job.attempts,
         maxAttempts: job.maxAttempts,
@@ -125,9 +133,29 @@ const persistFinalizationJob = async (job: FinalizationJobSnapshot, input: ChatT
         errorCode: job.errorCode ?? null,
         keyType: job.keyType ?? null,
         lockedAt,
+        createdAt: job.createdAt,
         updatedAt: job.updatedAt,
-      },
-    });
+      })
+      .onConflictDoUpdate({
+        target: finalizationJobs.jobId,
+        setWhere: and(
+          sql`${finalizationJobs.updatedAt} <= ${job.updatedAt}::timestamptz`,
+          sql`(${finalizationJobs.status} <> 'completed' or ${job.status} = 'completed')`,
+        ),
+        set: {
+          status: job.status,
+          attempts: job.attempts,
+          maxAttempts: job.maxAttempts,
+          input,
+          result: job.result ?? null,
+          error: job.error ?? null,
+          errorCode: job.errorCode ?? null,
+          keyType: job.keyType ?? null,
+          lockedAt,
+          updatedAt: job.updatedAt,
+        },
+      });
+  });
 };
 
 const rowToSnapshot = (row: typeof finalizationJobs.$inferSelect): FinalizationJobSnapshot => ({
@@ -143,7 +171,44 @@ const rowToSnapshot = (row: typeof finalizationJobs.$inferSelect): FinalizationJ
   keyType: (row.keyType as ApiKeyType | null) ?? undefined,
 });
 
+/** The server assigns message IDs and write timestamps, so those fields are not request identity. */
+const matchesInputMessage = (
+  stored: ChatTurn['request'],
+  input: ChatTurnCdo['request'],
+  ignoreTracker = false,
+): boolean => {
+  const storedBody: Partial<ChatTurn['request']> = { ...stored };
+  const inputBody: Partial<ChatTurnCdo['request']> = { ...input };
+  delete storedBody.messageId;
+  delete storedBody.createdAt;
+  delete storedBody.updatedAt;
+  delete inputBody.messageId;
+  delete inputBody.createdAt;
+  delete inputBody.updatedAt;
+  if (ignoreTracker) {
+    delete storedBody.tracker;
+    delete inputBody.tracker;
+  }
+  // JSONB normalizes object-key order when PostgreSQL stores the turn. Request identity is
+  // structural, not serialization identity; arrays remain order-sensitive under this comparison.
+  return isDeepStrictEqual(storedBody, inputBody);
+};
+
+const matchesInput = (turn: ChatTurn, input: ChatTurnCdo): boolean =>
+  turn.userId === input.userId &&
+  turn.sessionId === input.sessionId &&
+  matchesInputMessage(turn.request, input.request) &&
+  // Tracker corrections are auxiliary output state and intentionally do not bump
+  // the narrative source version used to decide whether enrichment remains valid.
+  matchesInputMessage(turn.response, input.response, true);
+
 export const databaseFinalizationJobDeps: FinalizationJobDeps = {
+  assertInputVersion: async (input) => {
+    const intent = await getRecapEditIntent(input.sessionId, Math.floor(input.sequence / 4) * 4);
+    const version = intent?.editedSources[buildChatTurnId(input.sessionId, input.sequence)];
+    if (version && version !== input.sourceVersion) throw new ApiError(409, 'Finalization source revision changed.');
+  },
+  runExclusive: (jobId, operation) => withDatabaseJobLock(`finalization:${jobId}`, operation),
   storeChatTurn: (turn, options) => chatStore.storeChatTurn(turn, options),
 
   getStoredTurn: async (chatTurnId) => {
@@ -199,37 +264,37 @@ export const databaseFinalizationJobDeps: FinalizationJobDeps = {
 };
 
 export const createFinalizationJobService = (deps: FinalizationJobDeps = databaseFinalizationJobDeps) => {
-  const enrichedTurnCache = new Map<string, ChatTurn>();
+  const enrichedTurnCache = new Map<string, { turn: ChatTurn; sourceUpdatedAt: string }>();
+  const runExclusive: NonNullable<FinalizationJobDeps['runExclusive']> =
+    deps.runExclusive ?? ((_id, operation) => operation());
 
-  const queue = new BackgroundJobQueue<ChatTurnCdo, ChatTurn>({
-    worker: async (chatTurnCdo) => {
-      const basicTurn = createBasicChatTurn(chatTurnCdo);
-      const chatTurnId = basicTurn.chatTurnId;
-
-      let enrichedTurn = enrichedTurnCache.get(chatTurnId);
-      if (!enrichedTurn) {
-        // Store the plain turn before enrichment is attempted. Enrichment used to run first,
-        // so a failure there - a missing API key, most recently - threw before the message was
-        // ever written and the user's own words were lost while the reply had already been
-        // shown to them. The write is an idempotent upsert, so repeating it is free, and the
-        // Persist the recoverable raw turn without embedding it. The enriched re-store below
-        // is the single point that enqueues the final authoritative turn for embedding.
-        await deps.storeChatTurn(basicTurn, { enqueueEmbedding: false });
-
-        // Rethrows on failure, which keeps the existing three attempts and the failed status.
-        enrichedTurn = await deps.enrichChatTurn(basicTurn);
-        if (enrichedTurnCache.size >= 500) {
-          const oldestKey = enrichedTurnCache.keys().next().value;
-          if (oldestKey) enrichedTurnCache.delete(oldestKey);
+  const queue = new BackgroundJobQueue<FinalizationSourceInput, ChatTurn>({
+    worker: async (input) =>
+      runExclusive(buildChatTurnId(input.sessionId, input.sequence), async () => {
+        await deps.assertInputVersion?.(input);
+        const chatTurnId = buildChatTurnId(input.sessionId, input.sequence);
+        const source = await deps.getStoredTurn(chatTurnId);
+        if (!source || !matchesInput(source, input)) {
+          enrichedTurnCache.delete(chatTurnId);
+          throw new ApiError(409, 'Finalization source was edited or deleted.');
         }
-        enrichedTurnCache.set(chatTurnId, enrichedTurn);
-      }
-
-      await deps.storeChatTurn(enrichedTurn);
-      await deps.enqueueRecapForTurn(enrichedTurn);
-      enrichedTurnCache.delete(chatTurnId);
-      return enrichedTurn;
-    },
+        if (isEnrichedChatTurn(source)) {
+          // A previous attempt may have committed the turn but failed to persist its embedding job.
+          await deps.storeChatTurn(source, { expectedUpdatedAt: source.updatedAt });
+          await deps.enqueueRecapForTurn(source);
+          return source;
+        }
+        const cached = enrichedTurnCache.get(chatTurnId);
+        const enrichedTurn =
+          cached?.sourceUpdatedAt === source.updatedAt ? cached.turn : await deps.enrichChatTurn(source);
+        if (enrichedTurnCache.size >= 500) enrichedTurnCache.delete(enrichedTurnCache.keys().next().value!);
+        enrichedTurnCache.set(chatTurnId, { turn: enrichedTurn, sourceUpdatedAt: source.updatedAt });
+        enrichedTurn.updatedAt = new Date(Math.max(Date.now(), Date.parse(source.updatedAt) + 1)).toISOString();
+        await deps.storeChatTurn(enrichedTurn, { expectedUpdatedAt: source.updatedAt, preserveTracker: true });
+        await deps.enqueueRecapForTurn(enrichedTurn);
+        enrichedTurnCache.delete(chatTurnId);
+        return enrichedTurn;
+      }),
     maxAttempts: FINALIZATION_MAX_ATTEMPTS,
     retryDelayMs: 500,
     maxRetainedJobs: 500,
@@ -254,8 +319,25 @@ export const createFinalizationJobService = (deps: FinalizationJobDeps = databas
   };
 
   return {
+    invalidate(sessionId: string, sequence: number): void {
+      const jobId = buildChatTurnId(sessionId, sequence);
+      queue.forget(jobId);
+      enrichedTurnCache.delete(jobId);
+    },
+
     async enqueue(chatTurnCdo: ChatTurnCdo): Promise<EnqueueFinalizationResponse> {
       const basicTurn = createBasicChatTurn(chatTurnCdo);
+      let stored = await deps.getStoredTurn(basicTurn.chatTurnId);
+      if (!stored) {
+        queue.forget(basicTurn.chatTurnId);
+        enrichedTurnCache.delete(basicTurn.chatTurnId);
+        // The acknowledgement guarantees raw message durability and prompt continuity.
+        await deps.storeChatTurn(basicTurn, { enqueueEmbedding: false, insertOnly: true });
+        stored = await deps.getStoredTurn(basicTurn.chatTurnId);
+      }
+      if (!stored || !matchesInput(stored, chatTurnCdo)) {
+        throw new ApiError(409, 'A different turn already occupies this sequence.');
+      }
       const existingJob = queue.get(basicTurn.chatTurnId);
       if (existingJob && existingJob.status !== 'failed') {
         const job = toFinalizationSnapshot(existingJob);
@@ -281,7 +363,7 @@ export const createFinalizationJobService = (deps: FinalizationJobDeps = databas
       const job = toFinalizationSnapshot(
         finalizedTurn
           ? queue.recordCompleted(basicTurn.chatTurnId, chatTurnCdo, finalizedTurn)
-          : queue.enqueue(basicTurn.chatTurnId, chatTurnCdo),
+          : queue.enqueue(basicTurn.chatTurnId, { ...chatTurnCdo, sourceVersion: stored.updatedAt }),
       );
       await deps.persistJob(job, chatTurnCdo);
 
@@ -290,11 +372,25 @@ export const createFinalizationJobService = (deps: FinalizationJobDeps = databas
 
     async get(sessionId: string, sequence: number): Promise<FinalizationJobSnapshot | undefined> {
       const jobId = buildChatTurnId(sessionId, sequence);
+      const stored = await deps.getStoredTurn(jobId);
+      if (!stored) {
+        queue.forget(jobId);
+        enrichedTurnCache.delete(jobId);
+        return undefined;
+      }
       const existingJob = queue.get(jobId);
-      if (existingJob) return toFinalizationSnapshot(existingJob);
+      if (existingJob) {
+        const snapshot = toFinalizationSnapshot(existingJob);
+        if (snapshot.result && !matchesInput(stored, snapshot.result)) {
+          queue.forget(jobId);
+          return undefined;
+        }
+        return snapshot;
+      }
 
       const persisted = await deps.readPersistedJob(jobId);
       if (persisted) {
+        if (persisted.input && !matchesInput(stored, persisted.input)) return undefined;
         if (PENDING_FINALIZATION_STATUSES.includes(persisted.job.status) && persisted.input) {
           return toFinalizationSnapshot(queue.enqueue(jobId, persisted.input));
         }

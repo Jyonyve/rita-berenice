@@ -1,3 +1,5 @@
+import { LANG_KEYS, type LangKey } from '@rita-berenice/shared/config';
+import { getLangText } from '../../util/translateUtils.js';
 import { Box, CircularProgress, Container, IconButton, Typography } from '@mui/material';
 import KeyboardArrowDownIcon from '@mui/icons-material/KeyboardArrowDown';
 import React, { FC, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -11,6 +13,11 @@ import { ChatGenerationStage } from '@rita-berenice/shared/api';
 import type { ChatDisplayMode } from './chatDisplayMode.js';
 import { CHAT_FONT_WEIGHT_VALUES, type ChatFontSize, type ChatFontWeight } from './chatFontSize.js';
 import type { PortraitUrlMap } from '@rita-berenice/shared/config';
+import type { ChatMessage } from '@rita-berenice/shared/domain';
+import type { RerollDisplayPhase } from './rerollDisplay.js';
+import type { TempTurnEditState } from './rerollDisplay.js';
+import type { StreamingChatEntrySegment } from '@rita-berenice/shared/util';
+import { StreamingChatText } from './StreamingChatText.js';
 
 // Rough average height of one rendered turn, per display mode. Only an initial estimate for rows
 // Virtuoso has not measured yet, so it does not need to be exact - it only needs to be closer to
@@ -18,11 +25,11 @@ import type { PortraitUrlMap } from '@rita-berenice/shared/config';
 // each turn draws two avatar bubbles.
 const DEFAULT_TURN_HEIGHT: Record<ChatDisplayMode, number> = { conversation: 280, book: 200 };
 
-const streamStatusText: Record<ChatGenerationStage, string> = {
-  preparing: 'Preparing response...',
-  retrieving: 'Recalling memories...',
-  generating: 'Writing...',
-  saving: 'Saving response...',
+const streamStatusText: Record<ChatGenerationStage, LangKey> = {
+  preparing: LANG_KEYS.RESPONSE_PREPARING,
+  retrieving: LANG_KEYS.MEMORIES_RECALLING,
+  generating: LANG_KEYS.RESPONSE_WRITING,
+  saving: LANG_KEYS.RESPONSE_SAVING,
 };
 
 interface ChatLogProps {
@@ -31,18 +38,26 @@ interface ChatLogProps {
   changeTempSetNo: (index: number) => void;
   isLoadingChat: boolean;
   isProcessing: boolean;
+  rerollPhase: RerollDisplayPhase;
+  onTempTurnEditStateChange: (state: TempTurnEditState) => void;
   clientError?: string;
-  userEditInput: string;
-  botEditInput: string;
-  onEditTempTurnText: (value: string, req: boolean) => void;
-  onSaveTempTurnText: () => void;
-  onRegenerateResponse: () => void;
+  onSaveTempTurnText: (
+    request: ChatMessage,
+    responseText: string,
+    trackerValues?: Record<string, string>,
+  ) => Promise<boolean>;
+  onRegenerateResponse: (request?: ChatMessage, note?: string) => Promise<boolean>;
   onContinueResponse: () => void;
   onDeleteTempTurn: () => Promise<void>;
-  onUpdateFixedTurn: (sequence: number, userText: string, botText: string) => Promise<void>;
+  onUpdateFixedTurn: (
+    sequence: number,
+    userText: string,
+    botText: string,
+    trackerValues?: Record<string, string>,
+  ) => Promise<void>;
   onDeleteTurnsFromSequence: (sequence: number) => Promise<void>;
   shouldUseMobileLayout: boolean;
-  streamingText: string;
+  streamingEntries: StreamingChatEntrySegment[];
   streamingStage?: ChatGenerationStage;
   // The focused index deliberately does NOT live here. It changes on every scroll tick, and
   // anything passed in here reaches every row, which would re-render and re-measure the whole
@@ -54,6 +69,7 @@ interface ChatLogProps {
   characterPortraitUrls?: PortraitUrlMap;
   characterAvatarUrls?: PortraitUrlMap;
   profileAvatarUrl?: string;
+  userShowName: string;
   localizeDirections?: boolean;
 }
 
@@ -62,8 +78,10 @@ export const ChatLog: FC<ChatLogProps> = memo(
     allTurns,
     isLoadingChat,
     isProcessing,
+    rerollPhase,
+    onTempTurnEditStateChange,
     clientError,
-    streamingText,
+    streamingEntries,
     streamingStage,
     shouldUseMobileLayout,
     onFocusTurn,
@@ -72,9 +90,6 @@ export const ChatLog: FC<ChatLogProps> = memo(
     chatFontWeight,
     currentTempSetNo,
     changeTempSetNo,
-    userEditInput,
-    botEditInput,
-    onEditTempTurnText,
     onSaveTempTurnText,
     onRegenerateResponse,
     onContinueResponse,
@@ -84,6 +99,7 @@ export const ChatLog: FC<ChatLogProps> = memo(
     characterPortraitUrls,
     characterAvatarUrls,
     profileAvatarUrl,
+    userShowName,
     localizeDirections,
   }) => {
     // --- HOOKS ---
@@ -91,7 +107,7 @@ export const ChatLog: FC<ChatLogProps> = memo(
 
     // --- REFS ---
     const virtuosoRef = useRef<VirtuosoHandle>(null);
-    const rangeTimeoutRef = useRef<NodeJS.Timeout | null>(null); // ✅ This is what you need
+    const rangeTimeoutRef = useRef<NodeJS.Timeout>(undefined);
 
     // --- Jump-to-bottom button state ---
     const [isAtBottom, setIsAtBottom] = useState(true);
@@ -151,12 +167,11 @@ export const ChatLog: FC<ChatLogProps> = memo(
           turn,
           isTemp,
           isProcessing: isTemp && isProcessing,
+          rerollPhase: isTemp ? rerollPhase : 'idle',
+          onEditStateChange: onTempTurnEditStateChange,
           displayMode,
           currentTempSetNo,
           changeTempSetNo,
-          userEditInput,
-          botEditInput,
-          onEditTempTurnText,
           onSaveTempTurnText,
           onRegenerateResponse,
           onContinueResponse,
@@ -166,6 +181,7 @@ export const ChatLog: FC<ChatLogProps> = memo(
           characterPortraitUrls,
           characterAvatarUrls,
           profileAvatarUrl,
+          userShowName,
           localizeDirections,
         };
         return displayMode === 'conversation' ? (
@@ -180,12 +196,11 @@ export const ChatLog: FC<ChatLogProps> = memo(
       },
       [
         isProcessing,
+        rerollPhase,
+        onTempTurnEditStateChange,
         displayMode,
         currentTempSetNo,
         changeTempSetNo,
-        userEditInput,
-        botEditInput,
-        onEditTempTurnText,
         onSaveTempTurnText,
         onRegenerateResponse,
         onContinueResponse,
@@ -194,6 +209,7 @@ export const ChatLog: FC<ChatLogProps> = memo(
         characterPortraitUrls,
         characterAvatarUrls,
         profileAvatarUrl,
+        userShowName,
         localizeDirections,
       ],
     );
@@ -210,24 +226,16 @@ export const ChatLog: FC<ChatLogProps> = memo(
     const StreamFooter = useCallback(
       () => (
         <>
-          {isProcessing && (streamingText || streamingStage) ? (
+          {isProcessing && (streamingEntries.length > 0 || streamingStage) ? (
             <Box role="status" aria-live="polite" aria-busy sx={{ px: 2, py: 1.5 }}>
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 0.75 }}>
                 <CircularProgress size={14} color="inherit" />
                 <Typography variant="caption" color="text.secondary">
-                  {streamingStage ? streamStatusText[streamingStage] : 'Writing...'}
+                  {getLangText(streamingStage ? streamStatusText[streamingStage] : LANG_KEYS.RESPONSE_WRITING)}
                 </Typography>
               </Box>
-              {streamingText ? (
-                <Typography
-                  sx={{
-                    fontSize: 'var(--chat-font-size)',
-                    whiteSpace: 'pre-wrap',
-                    overflowWrap: 'anywhere',
-                  }}
-                >
-                  {streamingText}
-                </Typography>
+              {streamingEntries.length ? (
+                <StreamingChatText segments={streamingEntries} localizeDirections={localizeDirections} />
               ) : null}
             </Box>
           ) : null}
@@ -238,7 +246,7 @@ export const ChatLog: FC<ChatLogProps> = memo(
           ) : null}
         </>
       ),
-      [isProcessing, streamingText, streamingStage, clientError],
+      [isProcessing, streamingEntries, streamingStage, clientError, localizeDirections],
     );
 
     // A fresh `components` object remounts the footer on every render, which the streaming
@@ -305,7 +313,7 @@ export const ChatLog: FC<ChatLogProps> = memo(
         {!isAtBottom && (
           <IconButton
             onClick={handleJumpToBottom}
-            aria-label="Jump to latest message"
+            aria-label={getLangText(LANG_KEYS.JUMP_TO_LATEST_MESSAGE)}
             size="small"
             sx={{
               position: 'absolute',

@@ -1,11 +1,16 @@
-import { and, eq, inArray, isNull, or, SQL, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, or, SQL, sql } from 'drizzle-orm';
 import { LoreResponse, Metadata } from '@rita-berenice/shared/api';
 import { ApiError, LoreCategory, LoreInfo, MiscLoreInfo, WorldLoreInfo } from '@rita-berenice/shared/domain';
 import { METADATA_TYPES } from '@rita-berenice/shared/config';
 import { isLoreRetrievalEnabled, loreToMetadata } from '@rita-berenice/shared/util';
 import { getDatabase } from '../db/postgresClient.js';
 import { loreCharacterLinks, lores } from '../db/schema.js';
-import { deleteMemoryEmbeddings, QueryEmbeddingCache, searchMemoryEmbeddings } from '../service/embeddingService.js';
+import {
+  deleteMemoryEmbeddings,
+  QueryEmbeddingCache,
+  searchMemoryEmbeddings,
+  searchMemoryEmbeddingsByKeywords,
+} from '../service/embeddingService.js';
 import { embeddingJobService } from '../service/embeddingJobService.js';
 import { loreToDocument } from '../util/documentUtils.js';
 import { RagTraceContext } from '../util/ragTraceUtils.js';
@@ -14,6 +19,7 @@ import { FilterCriteria } from '../util/schemaUtils.js';
 type LoreRow = typeof lores.$inferSelect;
 
 export const loreCandidateIdProjection = { loreId: lores.loreId } as const;
+export const buildLoreKeywordSearchScope = (sourceIds: string[]) => ({ sourceType: 'lore' as const, sourceIds });
 
 const emptyResponse = (): LoreResponse => ({
   loreInfo: {} as LoreInfo,
@@ -60,7 +66,7 @@ export const hydrateLoreRow = (row: LoreRow, characterIds: string[]): LoreInfo =
 
 const loadLoreInfos = async (where: SQL<unknown>): Promise<LoreInfo[]> => {
   const database = getDatabase();
-  const rows = await database.select().from(lores).where(where);
+  const rows = await database.select().from(lores).where(where).orderBy(desc(lores.updatedAt), desc(lores.loreId));
   if (!rows.length) return [];
 
   const links = await database
@@ -152,10 +158,11 @@ const buildCharacterLoreWhere = (characterId: string, userId: string, retrievalO
 
 export const shouldEnqueueLoreEmbedding = (loreInfo: LoreInfo): boolean => isLoreRetrievalEnabled(loreInfo);
 
-const enqueueLoreEmbedding = (loreInfo: LoreInfo): void => {
-  embeddingJobService.enqueue({
+const enqueueLoreEmbedding = async (loreInfo: LoreInfo): Promise<void> => {
+  await embeddingJobService.enqueue({
     sourceType: 'lore',
     sourceId: loreInfo.loreId,
+    expectedSourceUpdatedAt: loreInfo.updatedAt,
     userId: loreInfo.userId,
     content: loreToDocument(loreInfo),
     metadata: loreToMetadata(loreInfo) as unknown as Metadata,
@@ -182,6 +189,12 @@ const toLoreValues = (loreInfo: LoreInfo) => ({
 
 export const loreStore = {
   storeLore: async (loreInfo: LoreInfo): Promise<{ loreId: string }> => {
+    if (
+      (loreInfo.type === METADATA_TYPES.WORLD) !== (loreInfo.category === 'World') ||
+      ![METADATA_TYPES.WORLD, METADATA_TYPES.LORE].includes(loreInfo.type)
+    ) {
+      throw new ApiError(400, 'World lore requires both the world type and World category.');
+    }
     const database = getDatabase();
     const now = new Date().toISOString();
     const values = {
@@ -229,7 +242,7 @@ export const loreStore = {
       }
     });
 
-    if (shouldEnqueueLoreEmbedding(loreInfo)) enqueueLoreEmbedding(loreInfo);
+    if (shouldEnqueueLoreEmbedding(loreInfo)) await enqueueLoreEmbedding({ ...loreInfo, updatedAt: values.updatedAt });
     return { loreId: loreInfo.loreId };
   },
 
@@ -266,7 +279,7 @@ export const loreStore = {
 
     const [updated] = await loadLoreInfos(and(eq(lores.loreId, loreId), eq(lores.userId, userId))!);
     if (!updated) throw new ApiError(409, 'The lore retrieval setting changed concurrently.');
-    if (enabled) enqueueLoreEmbedding(updated);
+    if (enabled) await enqueueLoreEmbedding(updated);
     return updated;
   },
 
@@ -312,6 +325,31 @@ export const loreStore = {
     );
     const byId = new Map(selected.map((item) => [item.loreId, item]));
     return toResponse(results.map((result) => byId.get(result.sourceId)).filter(Boolean) as LoreInfo[]);
+  },
+
+  queryLoresByKeywords: async (
+    characterIds: string | string[],
+    userId: string,
+    sessionId: string,
+    keywords: string[],
+    excludeIds: string[] = [],
+    limit = 100,
+    creatorUserId: string = userId,
+  ): Promise<LoreResponse> => {
+    const candidateWhere = buildLoreCandidateWhere(userId, characterIds, sessionId, undefined, creatorUserId);
+    const candidateIds = await loadLoreIds(candidateWhere);
+    if (!candidateIds.length) return emptyResponse();
+
+    const results = await searchMemoryEmbeddingsByKeywords(keywords, buildLoreKeywordSearchScope(candidateIds), {
+      excludeSourceIds: excludeIds,
+      limit,
+    });
+    const sourceIds = results.map((result) => result.sourceId);
+    if (!sourceIds.length) return emptyResponse();
+
+    const selected = await loadLoreInfos(and(inArray(lores.loreId, sourceIds), candidateWhere)!);
+    const byId = new Map(selected.map((item) => [item.loreId, item]));
+    return toResponse(sourceIds.map((sourceId) => byId.get(sourceId)).filter(Boolean) as LoreInfo[]);
   },
 
   clearCollectionCache: (): void => {},

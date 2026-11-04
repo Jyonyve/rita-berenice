@@ -17,6 +17,7 @@ import { profileStore } from '../store/profileStore.js';
 import { memoryEngine } from './memoryEngine.js';
 import { llmService } from './llmService.js';
 import { modelCatalogService } from './modelCatalogService.js';
+import { documentBatchService } from './documentBatchService.js';
 
 export const generatedDocumentSchema = z.object({
   title: z.string().trim().min(1).max(300),
@@ -29,6 +30,17 @@ export const generatedDocumentSchema = z.object({
   timelineOrder: z.number().int().nonnegative().nullable(),
   inWorldTime: z.string().trim().max(200).nullable(),
   includesInventedDetails: z.boolean(),
+});
+
+export const DEFAULT_DOCUMENT_ISSUER = '시스템';
+export const DEFAULT_DOCUMENT_VIEWPOINT = '시스템';
+export const DEFAULT_DOCUMENT_ATTRIBUTION_INSTRUCTION =
+  'When issuer or viewpoint is omitted, emit the literal "시스템" for both fields. This means an omniscient external system author and viewpoint, never an in-world character, institution, or narrator. Explicit user-provided issuer or viewpoint is authoritative.';
+
+export const resolveGeneratedDocumentAttribution = (document: z.infer<typeof generatedDocumentSchema>) => ({
+  ...document,
+  issuer: document.issuer ?? DEFAULT_DOCUMENT_ISSUER,
+  viewpoint: document.viewpoint ?? DEFAULT_DOCUMENT_VIEWPOINT,
 });
 
 const unique = (values: string[]): string[] => [...new Set(values)];
@@ -121,7 +133,7 @@ export const documentGenerationService = {
         role: 'system',
         content: `Create one free-form in-world document for a fictional roleplay session.
 Write the body as the requested artifact itself, not an explanation of how it was made.
-Infer a fitting document kind, issuer, viewpoint, and claimMode when the request omits them.
+Infer a fitting document kind and claimMode when the request omits them. ${DEFAULT_DOCUMENT_ATTRIBUTION_INSTRUCTION}
 Use claimMode=record for an attributed record, statement for what a named speaker said, report for an account, rumor for unverified circulating claims, opinion for sentiment, propaganda for intentional persuasion, and unknown when none is safe.
 Identify one underlying occurrence with a concise eventKey. Keep repeated similar occurrences separate. Set timelineOrder only from explicit in-world ordering or source turn sequence, and set inWorldTime only when evidence or the request supplies it; otherwise return null.
 An official document is authoritative evidence of the issuer's position, not automatically objective truth. Rumor and opinion establish circulation or sentiment, not the underlying event.
@@ -139,28 +151,20 @@ Use the user's language unless the requested artifact clearly requires another l
         content: `Request:\n${input.requestText}\n\nWorld introduction:\n${character.worldIntroduction ?? ''}\n\nCharacter introduction:\n${character.description ?? ''}\n\nCharacter instruction:\n${character.instruction ?? ''}\n\nServer-selected evidence:\n${buildEvidence(memories)}`,
       },
     ];
-    const generated = await llmService.invokeStructuredLlm(messages, aiModelInfo, userId, generatedDocumentSchema);
     const sourceRefs = buildDocumentSourceRefs(memories);
-    return documentStore.createDraft({
+    return documentBatchService.create({
+      operation: 'generate',
       userId,
-      sessionId: session.sessionId,
-      characterId: session.characterId,
-      origin: 'generated',
-      retrievalEnabled: input.retrievalEnabled,
-      title: generated.title,
-      body: generated.body,
-      documentKind: generated.documentKind ?? undefined,
-      issuer: generated.issuer ?? undefined,
-      viewpoint: generated.viewpoint ?? undefined,
-      claimMode: generated.claimMode,
-      eventKey: generated.eventKey ?? undefined,
-      timelineOrder: generated.timelineOrder ?? undefined,
-      inWorldTime: generated.inWorldTime ?? undefined,
-      groundingMode: resolveDocumentGroundingMode(sourceRefs, generated.includesInventedDetails),
-      requestText: input.requestText,
+      session,
+      clientRequestId: input.clientRequestId,
+      aiModelInfo,
+      promptMessages: messages.map((message) => ({
+        role: message.role as 'system' | 'user',
+        content: String(message.content),
+      })),
+      inputSnapshot: { requestText: input.requestText },
       sourceRefs,
-      modelName: aiModelInfo.model,
-      promptVersion: 'in-world-document-v2',
+      retrievalEnabled: input.retrievalEnabled,
     });
   },
 
@@ -174,6 +178,12 @@ Use the user's language unless the requested artifact clearly requires another l
     ]);
     if (current.sessionId !== session.sessionId || current.characterId !== session.characterId) {
       throw new ApiError(403, 'Document scope does not match the active session.');
+    }
+    if (current.revision !== input.expectedRevision || current.status !== 'draft') {
+      throw new ApiError(
+        409,
+        'The document changed after it was opened. Reload the current draft before requesting a rewrite.',
+      );
     }
     const recentTurns = recentChatResponse.chatTurns;
     const queryText = `${input.editInstruction}\n\n${current.title}\n${current.body.slice(0, 4_000)}`;
@@ -214,23 +224,21 @@ If a nullable metadata field should be unchanged, return its current value; only
         content: `Edit instruction:\n${input.editInstruction}\n\nCurrent draft:\n${buildCurrentDraft(current)}\n\nWorld introduction:\n${character.worldIntroduction ?? ''}\n\nCharacter introduction:\n${character.description ?? ''}\n\nCharacter instruction:\n${character.instruction ?? ''}\n\nServer-selected evidence:\n${buildEvidence(memories)}`,
       },
     ];
-    const generated = await llmService.invokeStructuredLlm(messages, aiModelInfo, userId, generatedDocumentSchema);
     const sourceRefs = buildDocumentSourceRefs(memories);
-    return documentStore.rewriteDraft(documentId, userId, input, {
-      title: generated.title,
-      body: generated.body,
-      documentKind: generated.documentKind ?? undefined,
-      issuer: generated.issuer ?? undefined,
-      viewpoint: generated.viewpoint ?? undefined,
-      claimMode: generated.claimMode,
-      eventKey: generated.eventKey ?? undefined,
-      timelineOrder: generated.timelineOrder ?? undefined,
-      inWorldTime: generated.inWorldTime ?? undefined,
-      groundingMode: resolveDocumentGroundingMode(sourceRefs, generated.includesInventedDetails),
-      requestText: input.editInstruction,
+    return documentBatchService.create({
+      operation: 'rewrite',
+      userId,
+      session,
+      clientRequestId: input.clientRequestId,
+      aiModelInfo,
+      promptMessages: messages.map((message) => ({
+        role: message.role as 'system' | 'user',
+        content: String(message.content),
+      })),
+      inputSnapshot: { editInstruction: input.editInstruction, expectedRevision: input.expectedRevision },
       sourceRefs,
-      modelName: aiModelInfo.model,
-      promptVersion: 'in-world-document-rewrite-v2',
+      retrievalEnabled: current.retrievalEnabled,
+      originalDocument: current,
     });
   },
 };

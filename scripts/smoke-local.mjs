@@ -111,7 +111,7 @@ const checkAuthenticatedAppFlow = async () => {
 };
 
 const main = async () => {
-  const checks = ['healthz', 'readyz', 'ssr-html'];
+  const checks = ['healthz', 'readyz', 'csr-shell'];
 
   const health = parseJson('/healthz', await fetchText('/healthz'));
   assert(health.status === 'ok', `/healthz status was ${JSON.stringify(health)}`);
@@ -119,10 +119,14 @@ const main = async () => {
   const ready = parseJson('/readyz', await fetchText('/readyz'));
   assert(ready.status === 'ready', `/readyz status was ${JSON.stringify(ready)}`);
 
+  // CSR shell: the server answers an empty React root plus the client bundle.
+  // Rendering happens in the browser; the server must not inject HTML or
+  // language data.
   const html = await fetchText('/');
-  assert(html.includes('<title>Rita-Berenice</title>'), 'SSR HTML did not include the app title');
-  assert(html.includes('id="root"'), 'SSR HTML did not include the React root');
-  assert(html.includes('window.__INITIAL_LANG__'), 'SSR HTML did not include server language data');
+  assert(html.includes('<title>Rita-Berenice</title>'), 'CSR shell did not include the app title');
+  assert(html.includes('id="root"'), 'CSR shell did not include the React root');
+  assert(html.includes('<script type="module"'), 'CSR shell did not boot the client bundle');
+  assert(!html.includes('window.__INITIAL_LANG__'), 'CSR shell must not embed server language data');
 
   await checkAnonymousAuthProtection();
   checks.push('auth-protection');

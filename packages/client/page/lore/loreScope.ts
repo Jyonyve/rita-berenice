@@ -1,13 +1,15 @@
 import { LoreInfo, RecapInfo } from '@rita-berenice/shared/domain';
 
+export const formatSummaryTurnScope = (
+  summary: Pick<RecapInfo, 'type' | 'turnStart' | 'turnEnd'>,
+  labels: { stateAt: string; evaluation: string; turns: string },
+): string =>
+  summary.type === 'relationship'
+    ? `${labels.stateAt} ${summary.turnEnd} · ${labels.evaluation} ${summary.turnStart}–${summary.turnEnd}`
+    : `${labels.turns} ${summary.turnStart}–${summary.turnEnd}`;
+
 export const filterLoreByScope = (lores: LoreInfo[], sessionId?: string): LoreInfo[] =>
   lores.filter((lore) => (sessionId ? lore.sessionId === sessionId : !lore.sessionId));
-
-export const sortSessionSummaries = (summaries: RecapInfo[]): RecapInfo[] =>
-  [...summaries].sort(
-    (left, right) =>
-      left.turnStart - right.turnStart || left.turnEnd - right.turnEnd || left.recapId.localeCompare(right.recapId),
-  );
 
 export const syncEditingLoreRetrievalPreference = (
   editingLore: LoreInfo | undefined,

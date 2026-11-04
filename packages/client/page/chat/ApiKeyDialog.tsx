@@ -137,9 +137,7 @@ export function ApiKeyDialog({ open, userId, onClose, initialKeyType }: ApiKeyDi
           }}
         />
         <Typography variant="caption" color="text.secondary">
-          {configured
-            ? 'A key is configured. Saving replaces it; the existing value cannot be viewed.'
-            : 'No key is configured for this provider.'}
+          {configured ? getLangText(LANG_KEYS.API_KEY_CONFIGURED) : getLangText(LANG_KEYS.API_KEY_NOT_CONFIGURED)}
         </Typography>
       </DialogContent>
       <DialogActions>

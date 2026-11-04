@@ -58,8 +58,21 @@ test('recap candidates are ID-only and SQL-scoped by owner, session, and recap t
   assert.match(query.sql, /"recaps"\."session_id" = \$1/);
   assert.match(query.sql, /"recaps"\."user_id" = \$2/);
   assert.match(query.sql, /"recaps"\."recap_type" = \$3/);
-  assert.match(query.sql, /"recaps"\."recap_id" in \(\$4\)/);
-  assert.deepEqual(query.params, ['session-a', 'user-a', 'recap', 'recap-a']);
+  assert.match(query.sql, /"recaps"\."data"->'flagList'/);
+  assert.match(query.sql, /"recaps"\."recap_id" in \(\$5\)/);
+  assert.deepEqual(query.params, ['session-a', 'user-a', 'recap', 'source_turns_invalidated', 'recap-a']);
+
+  const relationshipQuery = dialect.sqlToQuery(
+    buildRecapScopeWhere('session-a', 'user-a', METADATA_TYPES.RELATIONSHIP, ['relationship-a']),
+  );
+  assert.match(relationshipQuery.sql, /"recaps"\."data"->'flagList'/);
+  assert.deepEqual(relationshipQuery.params, [
+    'session-a',
+    'user-a',
+    'relationship',
+    'relationship_source_invalidated',
+    'relationship-a',
+  ]);
 });
 
 test('relationship recap current state is ordered by latest turn range with deterministic ties', () => {

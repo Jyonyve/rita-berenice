@@ -1,11 +1,14 @@
 // server/route/session.routes.ts
 
+import { z } from 'zod';
 import express, { type Request, type Response, type Router } from 'express';
 import { verifySession } from 'supertokens-node/recipe/session/framework/express';
 import { asyncHandler, genRoutePattern, validateRequestData } from '../util/routeHelpers.js';
 import { assertOwnedProfile, assertOwnedSession, assertSessionUser } from '../util/authUtils.js';
 import { sessionStore } from '../store/sessionStore.js';
+import { characterStore } from '../store/characterStore.js';
 import { ApiError, SessionContentPolicy, SessionInfo } from '@rita-berenice/shared/domain';
+import { getTrackerPreset } from '@rita-berenice/shared/config';
 
 const router: Router = express.Router();
 router.use(verifySession());
@@ -32,6 +35,7 @@ router.post(
       throw new ApiError(400, 'Invalid session content policy.');
     }
 
+    await characterStore.getVisibleCharacter(characterId, userId);
     const response = await sessionStore.createSession(userId, characterId, firstCharMessage, title, contentPolicy);
 
     res.status(201).json(response); // 201 for resource creation
@@ -50,19 +54,21 @@ router.post(
 router.put(
   genRoutePattern('updateSession'),
   asyncHandler(async (req: Request, res: Response): Promise<void> => {
-    const requiredFields = Object.keys({} as SessionInfo);
-    validateRequestData(req.body, 'body', requiredFields);
-
-    // Now you can safely destructure knowing all fields are present
-    const sessionInfo: SessionInfo = req.body;
-    const storedSession = await assertOwnedSession(req, sessionInfo.sessionId);
-    sessionInfo.userId = assertSessionUser(req, sessionInfo.userId);
-    sessionInfo.characterId = storedSession.characterId;
-    sessionInfo.profileId = storedSession.profileId;
-    sessionInfo.contentPolicy = sessionInfo.contentPolicy ?? storedSession.contentPolicy ?? 'general';
-    if (sessionInfo.contentPolicy !== 'general' && sessionInfo.contentPolicy !== 'adult') {
-      throw new ApiError(400, 'Invalid session content policy.');
-    }
+    const parsed = z
+      .object({
+        sessionId: z.string().trim().min(1),
+        userId: z.string().min(1).optional(),
+        title: z.string().optional(),
+        userNote: z.string().optional(),
+        lastCharMessage: z.string().optional(),
+        status: z.enum(['active', 'archived']).optional(),
+        contentPolicy: z.enum(['general', 'adult']).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) throw new ApiError(400, 'Invalid session update.', undefined, parsed.error.flatten());
+    const storedSession = await assertOwnedSession(req, parsed.data.sessionId);
+    assertSessionUser(req, parsed.data.userId);
+    const sessionInfo: SessionInfo = { ...storedSession, ...parsed.data, userId: storedSession.userId };
 
     await sessionStore.updateSession(sessionInfo);
 
@@ -203,7 +209,8 @@ router.put(
 router.put(
   genRoutePattern('updateSessionUserNote'),
   asyncHandler(async (req: Request, res: Response): Promise<void> => {
-    validateRequestData(req.body, 'body', ['sessionId', 'userNote']);
+    validateRequestData(req.body, 'body', ['sessionId']);
+    if (typeof req.body.userNote !== 'string') throw new ApiError(400, 'The user note must be a string.');
     const { sessionId, userNote } = req.body;
     await assertOwnedSession(req, sessionId);
 
@@ -224,6 +231,26 @@ router.put(
     }
 
     await sessionStore.updateSessionContentPolicy(sessionId, contentPolicy);
+    res.status(204).send();
+  }),
+);
+
+/** Stores an optional shared tracker preset id for future responses in an owned session. */
+router.put(
+  genRoutePattern('updateSessionTrackerPreset'),
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    validateRequestData(req.body, 'body', ['sessionId']);
+    const { sessionId, trackerPresetId } = req.body as { sessionId?: unknown; trackerPresetId?: unknown };
+    if (typeof sessionId !== 'string' || !sessionId) throw new ApiError(400, 'A session id is required.');
+    await assertOwnedSession(req, sessionId);
+    if (trackerPresetId && (typeof trackerPresetId !== 'string' || !getTrackerPreset(trackerPresetId))) {
+      throw new ApiError(400, 'Invalid tracker preset.');
+    }
+
+    await sessionStore.updateSessionTrackerPreset(
+      sessionId,
+      typeof trackerPresetId === 'string' && trackerPresetId ? trackerPresetId : undefined,
+    );
     res.status(204).send();
   }),
 );

@@ -41,8 +41,12 @@ const scanCharacterGlossary: CharacterGlossaryWorker = async (input) => {
   // the keys this user has registered. Pinned to OpenAI, this call failed outright for anyone
   // who chats on Google or OpenRouter.
   const utilityModelInfo = await llmService.resolveUserUtilityModelInfo(input.userId);
-  const extractedTerms = await llmService.extractGlossaryTerms(input.sourceText, input.userId, utilityModelInfo);
-  const resolvedTerms = await termStore.storeMissingCharacterTermMappings(input.characterId, extractedTerms);
+  const extractedTerms = await llmService.extractCharacterTerms(input.sourceText, input.userId, utilityModelInfo);
+  const resolvedTerms = await termStore.storeMissingCharacterTermMappings(
+    input.characterId,
+    extractedTerms,
+    input.sourceText,
+  );
   return {
     characterId: input.characterId,
     extractedTermCount: extractedTerms.length,

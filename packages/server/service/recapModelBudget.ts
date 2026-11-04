@@ -9,10 +9,14 @@ export interface RecapModelBudget {
   inputVersion: string;
 }
 
-const context = new AsyncLocalStorage<RecapModelBudget>();
+const context = new AsyncLocalStorage<RecapModelBudget | null>();
 export const withRecapModelBudget = <T>(budget: RecapModelBudget, task: () => Promise<T>): Promise<T> =>
   context.run(budget, task);
 export const hasRecapModelBudget = (): boolean => context.getStore() !== undefined;
+
+/** Generation-only review must not reserve a production budget row. */
+export const withoutRecapModelBudget = <T>(task: () => Promise<T>): Promise<T> => context.run(null, task);
+export const isRecapModelBudgetSuppressed = (): boolean => context.getStore() === null;
 
 /** Reservations are never refunded: a crash cannot prove the provider did not receive a request. */
 export const reserveRecapModelRequest = async (budget = context.getStore()): Promise<void> => {

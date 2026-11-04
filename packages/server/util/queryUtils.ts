@@ -1,6 +1,4 @@
 import { VectorSearchResponse, Metadata } from '@rita-berenice/shared/api';
-import { get_encoding } from 'tiktoken';
-import { flowLogger, serializeError } from './jsonlLogger.js';
 
 type Where = { $and?: Where[]; [key: string]: unknown };
 
@@ -13,24 +11,6 @@ export const MEMORY_CONFIG = {
   MAX_PREFILTER_TURNS: 100, // Limit pre-filtered results
   RECENT_BIAS_WEIGHT: 0.3, // Weight for recency in scoring
   SEMANTIC_WEIGHT: 0.7, // Weight for semantic similarity
-};
-
-// Token counting utility with proper error handling
-export const getTokenCount = (text: string): number => {
-  let encoding;
-  try {
-    encoding = get_encoding('cl100k_base');
-    const tokens = encoding.encode(text);
-    const tokenCount = tokens.length;
-    encoding.free();
-    return tokenCount;
-  } catch (error) {
-    if (encoding) {
-      encoding.free();
-    }
-    flowLogger.warn('queryUtils', 'tokenCount.failed', serializeError(error));
-    return Math.ceil(text.length / 4); // Fallback estimation
-  }
 };
 
 // Helper function to prioritize recent turns

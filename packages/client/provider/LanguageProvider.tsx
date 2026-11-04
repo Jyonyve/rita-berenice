@@ -1,8 +1,8 @@
-// Enhanced LanguageProvider with Korean-first detection
+// CSR-only LanguageProvider with Korean-first detection
 import React, { createContext, useState, useContext, FC, ReactNode, useMemo, useEffect } from 'react';
 import { LangCode, DEFAULT_LANG } from '@rita-berenice/shared/config';
 import { fetchWithTimeout } from '../util/fetchUtils.js';
-import { setCurrentLang } from '../util/translateUtils.js';
+import { LANGUAGE_STORAGE_KEY, resolveInitialLanguageSync, setCurrentLang } from '../util/translateUtils.js';
 
 interface LanguageContextType {
   lang: LangCode;
@@ -11,7 +11,6 @@ interface LanguageContextType {
 }
 interface LanguageProviderProps {
   children: ReactNode;
-  initialLang?: LangCode;
 }
 const LanguageContext = createContext<LanguageContextType | undefined>(undefined);
 
@@ -39,7 +38,7 @@ const detectLanguageWithKoreanPriority = async (): Promise<LangCode> => {
   return DEFAULT_LANG; // 'eng' or whatever your default is
 };
 // Correct implementation with AbortController
-const getUserCountry = async (): Promise<string | null> => {
+const getUserCountry = async (): Promise<string | undefined> => {
   try {
     const response = await fetchWithTimeout('https://ipapi.co/country_code/', {}, 3000);
 
@@ -65,42 +64,47 @@ const getUserCountry = async (): Promise<string | null> => {
       }
     }
     console.warn('Unknown error:', error);
-    return null;
+    return undefined;
   }
 };
 
-export const LanguageProvider: FC<LanguageProviderProps> = ({ children, initialLang }) => {
-  // 🎯 USE SERVER-DETECTED LANGUAGE AS INITIAL STATE
-  const getInitialLang = (): LangCode => {
-    // Priority 1: Server-detected language (from SSR)
-    if (initialLang) {
-      return initialLang;
-    }
-
-    // Priority 2: Stored user preference
-    if (typeof window !== 'undefined') {
-      const stored = localStorage.getItem('user-preferred-language') as LangCode;
-      if (stored === 'kor' || stored === 'eng') {
-        return stored;
-      }
-    }
-
-    return DEFAULT_LANG;
-  };
+export const LanguageProvider: FC<LanguageProviderProps> = ({ children }) => {
+  // CSR bootstrap is synchronous: stored preference > browser language > default.
+  const getInitialLang = (): LangCode => resolveInitialLanguageSync();
 
   const [lang, setLang] = useState<LangCode>(getInitialLang);
 
-  // Background enhancement only if no server detection
+  // Background enhancement only when the user has no stored preference: an
+  // English browser in Korea still gets Korean. Stored choices always win.
   useEffect(() => {
-    if (!initialLang) {
-      detectLanguageWithKoreanPriority().then((detectedLang) => {
-        const hasUserPreference = localStorage.getItem('user-preferred-language');
-        if (!hasUserPreference) {
-          setLang(detectedLang);
-        }
-      });
+    let cancelled = false;
+    let storedPreference: string | undefined;
+    try {
+      storedPreference = localStorage.getItem(LANGUAGE_STORAGE_KEY) ?? undefined;
+    } catch {
+      storedPreference = undefined;
     }
-  }, [initialLang]);
+    if (storedPreference === 'kor' || storedPreference === 'eng') {
+      return;
+    }
+    detectLanguageWithKoreanPriority().then((detectedLang) => {
+      if (cancelled) {
+        return;
+      }
+      let currentPreference: string | undefined;
+      try {
+        currentPreference = localStorage.getItem(LANGUAGE_STORAGE_KEY) ?? undefined;
+      } catch {
+        currentPreference = undefined;
+      }
+      if (!currentPreference) {
+        setLang(detectedLang);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     setCurrentLang(lang); // Update global state
@@ -113,7 +117,7 @@ export const LanguageProvider: FC<LanguageProviderProps> = ({ children, initialL
 
     // Save user's manual choice
     if (typeof window !== 'undefined') {
-      localStorage.setItem('user-preferred-language', language);
+      localStorage.setItem(LANGUAGE_STORAGE_KEY, language);
     }
   };
 

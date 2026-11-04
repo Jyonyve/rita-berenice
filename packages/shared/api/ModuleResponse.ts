@@ -1,5 +1,6 @@
 import { EmotionValue, PortraitUrlMap } from '../config/emotionConstants.js';
 import { LangCode } from '../config/langConstants.js';
+import type { TrackerValues } from '../domain/session/session.type.js';
 import {
   CharacterInfo,
   CharacterTermInfo,
@@ -17,6 +18,8 @@ import {
   ChatEntry,
   ApiKeyType,
   DocumentInfo,
+  DocumentBatchStatusInfo,
+  DocumentBatchFailureHistoryResponse,
 } from '../domain/index.js';
 
 export interface ApiErrorResponse {
@@ -111,6 +114,8 @@ export type PersonaResponse = {
   response: string;
   emotion: EmotionValue;
   generationStatus?: 'complete' | 'length_limited';
+  trackerValues?: TrackerValues;
+  trackerUnavailable?: boolean;
 };
 
 export type UserResponse = { userInfo: UserInfo; userInfos: UserInfo[] };
@@ -125,7 +130,7 @@ export type ModelCatalogEntry = {
   id: string;
   name: string;
   platform: 'openrouter' | 'direct';
-  provider: 'openai' | 'anthropic' | 'google';
+  provider: 'openai' | 'anthropic' | 'google' | 'x-ai';
   contextWindow: number;
   maxOutputTokens: number;
   recommendedOutputTokens: number;
@@ -140,3 +145,8 @@ export type ModelCatalogResponse = {
 };
 
 export type DocumentResponse = { documentInfo: DocumentInfo; documentInfos: DocumentInfo[] };
+export type DocumentBatchResponse = {
+  documentBatchInfo: DocumentBatchStatusInfo;
+  documentBatchInfos: DocumentBatchStatusInfo[];
+};
+export type DocumentBatchFailureHistoryApiResponse = DocumentBatchFailureHistoryResponse;

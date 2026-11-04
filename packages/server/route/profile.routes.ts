@@ -7,7 +7,7 @@ import { RESOURCES } from '../db/resource.type.js';
 import { asyncHandler, genRoutePattern, validateRequestData, validateServiceId } from '../util/routeHelpers.js';
 import { ProfileInfo, ProfileMetadata } from '@rita-berenice/shared/domain';
 import { buildProfileId } from '@rita-berenice/shared/util';
-import { assertOwnedProfile, assertOwnedSession, assertSessionUser } from '../util/authUtils.js';
+import { assertOwnedProfile, assertOwnedSession, assertSessionUser, getSessionUserId } from '../util/authUtils.js';
 import { processProfileImagePair, profileUpload } from '../util/imageProcessingUtils.js';
 
 const router: Router = express.Router();
@@ -85,7 +85,7 @@ router.get(
     const { showName } = req.params;
     validateRequestData(req.params, 'params', ['showName']);
 
-    const response = await profileStore.getProfilesByShowName(showName);
+    const response = await profileStore.getProfilesByShowName(showName, getSessionUserId(req));
     res.status(200).json(response);
   }),
 );

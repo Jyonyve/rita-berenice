@@ -14,7 +14,7 @@ const toResponse = (sessionInfos: SessionInfo[]): SessionResponse => ({
 });
 
 const persistSession = async (sessionInfo: SessionInfo): Promise<void> => {
-  await getDatabase()
+  const stored = await getDatabase()
     .insert(sessions)
     .values({
       sessionId: sessionInfo.sessionId,
@@ -28,13 +28,16 @@ const persistSession = async (sessionInfo: SessionInfo): Promise<void> => {
     })
     .onConflictDoUpdate({
       target: sessions.sessionId,
+      setWhere: and(eq(sessions.userId, sessionInfo.userId), eq(sessions.characterId, sessionInfo.characterId)),
       set: {
         profileId: sessionInfo.profileId,
         status: sessionInfo.status,
         data: sessionInfo,
         updatedAt: sessionInfo.updatedAt,
       },
-    });
+    })
+    .returning({ id: sessions.sessionId });
+  if (!stored.length) throw new ApiError(403, 'Session identity cannot be changed.');
 };
 
 const requireSession = async (sessionId: string): Promise<SessionInfo> => {
@@ -170,6 +173,20 @@ export const sessionStore = {
       await persistSession({ ...current, contentPolicy, updatedAt: new Date().toISOString() });
     } catch (error) {
       handleServiceError(error, `Failed to update session content policy '${sessionId}'`);
+    }
+  },
+
+  async updateSessionTrackerPreset(sessionId: string, trackerPresetId?: string): Promise<void> {
+    try {
+      const current = await requireSession(sessionId);
+      const { trackerPresetId: _previous, ...withoutTracker } = current;
+      await persistSession({
+        ...withoutTracker,
+        ...(trackerPresetId ? { trackerPresetId } : {}),
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      handleServiceError(error, `Failed to update session tracker preset '${sessionId}'`);
     }
   },
 

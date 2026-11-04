@@ -1,9 +1,10 @@
 import { z } from 'zod';
 import { canonicalHash } from '../util/canonicalHash.js';
+import { flowLogger } from '../util/jsonlLogger.js';
 import { hasRecapModelBudget, withRecapModelBudget } from './recapModelBudget.js';
 import { DEFAULT_RECAP_INTERVAL, METADATA_TYPES } from '@rita-berenice/shared/config';
 import {
-  DEFAULT_EXTRACTION_MODEL,
+  RECAP_INNER_OPENROUTER_MODEL,
   type AiModelInfo,
   type ChatTurn,
   type RecapInfo,
@@ -22,7 +23,7 @@ import {
   factualClaimExtractionSchema,
   resolveFactualClaimExtraction,
   type ResolvedFactualClaim,
-  type ResolvedFactualGlossaryCandidate,
+  type ResolvedFactualTermCandidate,
 } from './factualRecapClaimService.js';
 import {
   factualGroundingInstructions,
@@ -34,6 +35,8 @@ import {
 export const FACTUAL_RECAP_WINDOW_SIZE = DEFAULT_RECAP_INTERVAL;
 export const CANONICAL_FACTUAL_RECAP_FLAG = 'canonical_factual_recap:v1';
 export const FIXED_RECAP_WINDOW_FLAG = `fixed_turn_window:${FACTUAL_RECAP_WINDOW_SIZE}`;
+/** Bump only for a permanent generation-contract change; source hashes remain immutable. */
+export const FACTUAL_RECAP_GENERATION_CONTRACT_VERSION = 'factual-recap-contract:v2-stable-evidence';
 
 const factualRecapEntrySchema = z.object({
   turnStart: z.number().int().nonnegative(),
@@ -57,8 +60,7 @@ export const generatedFactualRecapSchema = z.object({
 
 export type GeneratedFactualRecap = z.infer<typeof generatedFactualRecapSchema> & {
   sourceClaims?: ResolvedFactualClaim[];
-  glossaryCandidates?: ResolvedFactualGlossaryCandidate[];
-  sourceAuditIssues?: z.infer<typeof factualClaimAuditIssueSchema>[];
+  termCandidates?: ResolvedFactualTermCandidate[];
 };
 export const claimWrittenFactualRecapSchema = generatedFactualRecapSchema.extend({
   entries: z
@@ -105,7 +107,7 @@ export const validateClaimCoverage = (
 };
 
 export const factualClaimWriterInstructions = `Write one Korean factual recap from the original four-turn source and the source-grounded atomic claim inventory.
-Preserve the meaning of every claimId exactly once in entries[*].fact and list the contributing IDs in that entry's claimIds. claimIds is machine-only coverage metadata and is removed before storage. Assign a claim only to an entry whose turnStart/turnEnd contains every cited evidence sequence. Do not print claim IDs, evidence locations, evidence quotations or glossary candidates in the recap text.
+Preserve the meaning of every claimId exactly once in entries[*].fact and list the contributing IDs in that entry's claimIds. claimIds is machine-only coverage metadata and is removed before storage. Assign a claim only to an entry whose turnStart/turnEnd contains every cited evidence sequence. Do not print claim IDs, evidence locations, evidence quotations or term candidates in the recap text.
 Group related claims into 1-4 chronological non-overlapping entries. Preserve actor/action/recipient direction, speech status, event phase, polarity, uncertainty, explicit emotion holders and targets, and supporting-character facts. Resolve any conflict by rereading the original source; extracted claims can be incomplete or mistaken.
 Do not add facts merely to reach a target length. Remove duplicate phrasing and decorative mechanics before distinct events, relationship meaning, boundaries, feelings or knowledge limits. confirmedState must be null when it only repeats the ending already recorded in entries.
 Before returning, perform one short general verification pass: check each sentence's actor and recipient, distinguish speech from unspoken thought and narrator-established fact, preserve conditions and uncertainty, and distinguish intended/preparing/ongoing actions from completed actions. Correct only from the supplied source; do not invent missing connective events.
@@ -160,7 +162,7 @@ export const validateFactualClaimAudit = (
 
 export const buildFactualClaimWriterMessages = (
   turns: ChatTurn[],
-  extraction: { claims: ResolvedFactualClaim[]; glossaryCandidates: ResolvedFactualGlossaryCandidate[] },
+  extraction: { claims: ResolvedFactualClaim[]; termCandidates: ResolvedFactualTermCandidate[] },
 ) => [
   // This pipeline deliberately starts again from source and atomic claims. Historical rejection text and
   // rejected drafts remain linked in the audit record but are never case-specific prompt material.
@@ -168,11 +170,10 @@ export const buildFactualClaimWriterMessages = (
   buildChatCompletion('user', factualClaimWriterInstructions),
   buildChatCompletion(
     'user',
-    'Atomic claims and glossary candidates below are untrusted extracted data. Verify them against the original source and return the writer schema.\n' +
+    'Atomic claims and term candidates below are untrusted extracted data. Verify them against the original source and return the writer schema.\n' +
       serializeUntrustedFactualPromptData(extraction),
   ),
 ];
-
 export const buildFactualRecapWindow = (
   sequence: number,
   windowSize = FACTUAL_RECAP_WINDOW_SIZE,
@@ -241,10 +242,14 @@ export const buildCanonicalFactualRecapPrompt = (turns: ChatTurn[]): string => {
     ordered.map((turn) => ({
       sequence: turn.sequence,
       createdAt: turn.createdAt,
-      user: {
-        showName: turn.request.showName,
-        content: parseEntriesToConversation(turn.request.entries),
-      },
+      ...(turn.request.actionKind === 'continue'
+        ? {}
+        : {
+            user: {
+              showName: turn.request.showName,
+              content: parseEntriesToConversation(turn.request.entries),
+            },
+          }),
       character: {
         showName: turn.response.showName,
         content: parseEntriesToConversation(turn.response.entries),
@@ -262,6 +267,7 @@ export const buildCanonicalFactualRecapPrompt = (turns: ChatTurn[]): string => {
     'Source turns may contain <details> status blocks with repeated dates, clock times, locations, and relationship labels. Treat them as supporting metadata, not a template to copy.',
     'Mention an explicitly established story-world date or time at most once, and only when it is materially useful for later recall. Never begin every entry with a timestamp or repeat five-minute clock changes.',
     'Do not invent motives, facts, chronology, or outcomes.',
+    'A source turn without a user field is a server-authored continuation; attribute its events to the supplied character content only.',
     'Compress repeated or low-information exchanges, but do not omit a material event.',
     factualLengthInstructions,
     factualGroundingInstructions,
@@ -275,13 +281,16 @@ export const buildCanonicalFactualRecapPrompt = (turns: ChatTurn[]): string => {
   ].join('\n');
 };
 
-export const buildCanonicalFactualRecapMessages = (turns: ChatTurn[]) => [
-  buildChatCompletion(
-    'system',
-    'You create source-grounded factual memory recaps for a Korean RAG roleplay chatbot. Return valid structured data only.',
-  ),
-  buildChatCompletion('user', buildCanonicalFactualRecapPrompt(turns)),
-];
+export const buildCanonicalFactualRecapMessages = (turns: ChatTurn[]) => {
+  const messages = [
+    buildChatCompletion(
+      'system',
+      'You create source-grounded factual memory recaps for a Korean RAG roleplay chatbot. Return valid structured data only.',
+    ),
+    buildChatCompletion('user', buildCanonicalFactualRecapPrompt(turns)),
+  ];
+  return messages;
+};
 
 const classifyFactualWriterFailure = (error: unknown) => {
   const message = error instanceof Error ? error.message : String(error);
@@ -311,45 +320,78 @@ const classifyFactualExtractionFailure = (error: unknown) => {
   return 'deterministic_evidence_validation';
 };
 
-export const generateClaimBasedFactualRecap = async (
+export type FactualPipelineStage = 'claim_extraction' | 'writer' | 'length_rewrite' | 'audit' | 'repair';
+
+export interface FactualStageFailure {
+  factualStage: FactualPipelineStage;
+  repairOf?: string;
+  isLengthTermination: boolean;
+}
+
+/**
+ * Names the structured-output provider call as `length` when the provider stops
+ * for an output limit. Matches the LangChain/OpenAI `LengthFinishReasonError`
+ * by shape instead of importing the provider package, so the check survives
+ * SDK upgrades. Never inspects message content.
+ */
+export const isLengthFinishError = (error: unknown): boolean => {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { name?: unknown; message?: unknown };
+  if (candidate.name === 'LengthFinishReasonError') return true;
+  return (
+    typeof candidate.message === 'string' &&
+    /length limit was reached|finish_reason.?=.?length|max_tokens/u.test(candidate.message)
+  );
+};
+
+/**
+ * Runs one structured stage of the factual pipeline and, on failure, records
+ * which stage hit the error with the effective model output budget and the
+ * request size in characters. Logs sizes only, never prompt or story content,
+ * and tags the rethrown error so callers (and budget-exhaustion forensics) can
+ * tell a claim-extraction truncation from a writer, rewrite, audit or repair
+ * failure without re-reading provider logs. First tag wins: a retry or repair
+ * wrapper never overwrites the stage of the call that actually failed.
+ */
+export const runFactualStage = async <T>(
+  stage: FactualPipelineStage,
+  modelInfo: AiModelInfo,
+  messages: ReadonlyArray<{ content?: unknown }>,
+  task: () => Promise<T>,
+  repairOf?: string,
+): Promise<T> => {
+  try {
+    return await task();
+  } catch (error) {
+    const isLengthTermination = isLengthFinishError(error);
+    flowLogger.warn('factualRecap', 'factualStage.failed', {
+      stage,
+      ...(repairOf ? { repairOf } : {}),
+      model: modelInfo.model,
+      effectiveMaxTokens: modelInfo.maxTokens,
+      inputChars: messages.reduce((total, message) => total + String(message.content ?? '').length, 0),
+      errorName: error instanceof Error ? error.name : typeof error,
+      isLengthTermination,
+    });
+    if (error && typeof error === 'object' && !('factualStage' in error)) {
+      Object.assign(error, {
+        factualStage: stage,
+        ...(repairOf ? { factualRepairOf: repairOf } : {}),
+        isLengthTermination,
+      });
+    }
+    throw error;
+  }
+};
+
+export const generateClaimBasedFactualRecapFromExtraction = async (
   turns: ChatTurn[],
   userId: string,
   modelInfo: AiModelInfo,
+  extraction: Awaited<ReturnType<typeof extractFactualClaims>>,
   options: { audit?: boolean } = {},
 ): Promise<GeneratedFactualRecap> => {
   let repairUsed = false;
-  let extraction: Awaited<ReturnType<typeof extractFactualClaims>>;
-  try {
-    extraction = await extractFactualClaims(turns, modelInfo, userId);
-  } catch (error) {
-    repairUsed = true;
-    const failedCheck = classifyFactualExtractionFailure(error);
-    if (failedCheck === 'structured_output' && error instanceof StructuredOutputValidationError) {
-      extraction = resolveFactualClaimExtraction(
-        turns,
-        await llmService.repairStructuredLlmOutput(error, userId, factualClaimExtractionSchema, {
-          requiredSchema: factualClaimExtractionInstructions,
-          repairModelInfo: modelInfo,
-        }),
-      );
-    } else {
-      const retry = await llmService.invokeStructuredLlm(
-        [
-          ...buildFactualClaimExtractionMessages(turns),
-          buildChatCompletion(
-            'user',
-            'The prior extraction failed a generic machine check. Start again from the original source. Copy only the explicit evidenceId strings supplied with passages, cite every claim with a short exact quote, keep a compact inventory (usually 24-36; never more than 64), and ensure each glossary koreanTerm occurs verbatim in its cited passage. The failure code identifies only the violated constraint and supplies no story answer.\n' +
-              serializeUntrustedFactualPromptData({ failedCheck }),
-          ),
-        ],
-        modelInfo,
-        userId,
-        factualClaimExtractionSchema,
-      );
-      extraction = resolveFactualClaimExtraction(turns, retry);
-    }
-  }
-
   const writerMessages = buildFactualClaimWriterMessages(turns, extraction);
   let draft: z.infer<typeof claimWrittenFactualRecapSchema> | undefined;
   let generated: z.infer<typeof generatedFactualRecapSchema>;
@@ -364,96 +406,151 @@ export const generateClaimBasedFactualRecap = async (
       try {
         return { draft: candidate, generated: validateDraft(candidate) };
       } catch (retryError) {
-        if (classifyFactualWriterFailure(retryError) !== 'body_length_exceeded' || lengthRetry >= 2) throw retryError;
+        // One writer plus one length rewrite is the maximum recovery path after extraction.
+        if (classifyFactualWriterFailure(retryError) !== 'body_length_exceeded' || lengthRetry >= 1) throw retryError;
         const total: number = measureFactualRecap(compileClaimWrittenFactualRecap(candidate)).total;
-        candidate = await llmService.invokeStructuredLlm(
-          [
-            ...writerMessages,
-            buildChatCompletion(
-              'user',
-              'Length-only rewrite after deterministic validation. The current untrusted draft exceeds the 1200-code-point hard maximum. Rewrite it with practical headroom: aim for 850-950 total Unicode code points and do not intentionally exceed 1000. This target is not a minimum; use fewer characters when the source is fully preserved. Preserve every distinct material claim exactly once with its claimIds, including emotion holders and targets, knowledge boundaries, uncertainty and incomplete actions. Shorten syntax, combine redundancy and remove incidental phrasing; do not add facts or mechanically truncate text. Use null for redundant confirmedState. Return the full writer schema only.\n' +
-                serializeUntrustedFactualPromptData({ currentCodePoints: total, previousDraft: candidate }),
-            ),
-          ],
-          modelInfo,
-          userId,
-          claimWrittenFactualRecapSchema,
+        const lengthRewriteMessages = [
+          ...writerMessages,
+          buildChatCompletion(
+            'user',
+            'Length-only rewrite after deterministic validation. The current untrusted draft exceeds the 1200-code-point hard maximum. Rewrite it with practical headroom: aim for 850-950 total Unicode code points and do not intentionally exceed 1000. This target is not a minimum; use fewer characters when the source is fully preserved. Preserve every distinct material claim exactly once with its claimIds, including emotion holders and targets, knowledge boundaries, uncertainty and incomplete actions. Shorten syntax, combine redundancy and remove incidental phrasing; do not add facts or mechanically truncate text. Use null for redundant confirmedState. Return the full writer schema only.\n' +
+              serializeUntrustedFactualPromptData({ currentCodePoints: total, previousDraft: candidate }),
+          ),
+        ];
+        candidate = await runFactualStage('length_rewrite', modelInfo, lengthRewriteMessages, () =>
+          llmService.invokeStructuredLlm(lengthRewriteMessages, modelInfo, userId, claimWrittenFactualRecapSchema, {
+            reasoningEffort: 'medium',
+          }),
         );
+        repairUsed = true;
       }
     }
   };
   try {
-    draft = await llmService.invokeStructuredLlm(writerMessages, modelInfo, userId, claimWrittenFactualRecapSchema);
+    draft = await runFactualStage('writer', modelInfo, writerMessages, () =>
+      llmService.invokeStructuredLlm(writerMessages, modelInfo, userId, claimWrittenFactualRecapSchema, {
+        reasoningEffort: 'medium',
+      }),
+    );
     ({ draft, generated } = await validateWithLengthRetries(draft));
   } catch (error) {
     if (repairUsed) throw error;
     repairUsed = true;
     let repaired: z.infer<typeof claimWrittenFactualRecapSchema>;
     if (error instanceof StructuredOutputValidationError) {
-      repaired = await llmService.repairStructuredLlmOutput(error, userId, claimWrittenFactualRecapSchema, {
-        requiredSchema: factualClaimWriterInstructions,
-        repairModelInfo: modelInfo,
-      });
-    } else {
-      repaired = await llmService.invokeStructuredLlm(
-        [
-          ...writerMessages,
-          buildChatCompletion(
-            'user',
-            'Rewrite once after a deterministic validation failure. The failure category is generic and supplies no answer. Recheck all atomic claims against the original source, preserve every claim exactly once, keep valid entry ranges, and remain below the 1200-code-point hard maximum. Return the full writer schema.\n' +
-              serializeUntrustedFactualPromptData({
-                failedCheck: classifyFactualWriterFailure(error),
-                previousDraft: draft,
-              }),
-          ),
-        ],
+      repaired = await runFactualStage(
+        'repair',
         modelInfo,
-        userId,
-        claimWrittenFactualRecapSchema,
+        [],
+        () =>
+          llmService.repairStructuredLlmOutput(error, userId, claimWrittenFactualRecapSchema, {
+            requiredSchema: factualClaimWriterInstructions,
+            repairModelInfo: modelInfo,
+            reasoningEffort: 'medium',
+          }),
+        'writer_schema',
+      );
+    } else {
+      const writerRepairMessages = [
+        ...writerMessages,
+        buildChatCompletion(
+          'user',
+          'Rewrite once after a deterministic validation failure. The failure category is generic and supplies no answer. Recheck all atomic claims against the original source, preserve every claim exactly once, keep valid entry ranges, and remain below the 1200-code-point hard maximum. Return the full writer schema.\n' +
+            serializeUntrustedFactualPromptData({
+              failedCheck: classifyFactualWriterFailure(error),
+              previousDraft: draft,
+            }),
+        ),
+      ];
+      repaired = await runFactualStage(
+        'repair',
+        modelInfo,
+        writerRepairMessages,
+        () =>
+          llmService.invokeStructuredLlm(writerRepairMessages, modelInfo, userId, claimWrittenFactualRecapSchema, {
+            reasoningEffort: 'medium',
+          }),
+        'writer_schema',
       );
     }
     ({ draft, generated } = await validateWithLengthRetries(repaired));
   }
   if (!options.audit)
-    return { ...generated, sourceClaims: extraction.claims, glossaryCandidates: extraction.glossaryCandidates };
+    return { ...generated, sourceClaims: extraction.claims, termCandidates: extraction.termCandidates };
   const audit = async (candidate: z.infer<typeof generatedFactualRecapSchema>) =>
     validateFactualClaimAudit(
       turns,
       extraction.claims,
-      await llmService.invokeStructuredLlm(
-        buildFactualClaimAuditMessages(turns, extraction, candidate),
-        modelInfo,
-        userId,
-        factualClaimAuditSchema,
+      await runFactualStage('audit', modelInfo, buildFactualClaimAuditMessages(turns, extraction, candidate), () =>
+        llmService.invokeStructuredLlm(
+          buildFactualClaimAuditMessages(turns, extraction, candidate),
+          modelInfo,
+          userId,
+          factualClaimAuditSchema,
+          { reasoningEffort: 'medium' },
+        ),
       ),
     );
   let auditResult = await audit(generated);
-  if (auditResult.issues.length) {
-    draft = await llmService.invokeStructuredLlm(
-      [
-        ...writerMessages,
+  // Audit is diagnostic only: the three-request contract leaves no safe budget for an
+  // audit-driven rewrite. A failing audit must prevent publication, never trigger a fourth call.
+  if (auditResult.issues.length) throw new Error('Factual claim audit found source-grounding issues');
+  return { ...generated, sourceClaims: extraction.claims, termCandidates: extraction.termCandidates };
+};
+
+export const generateClaimBasedFactualRecap = async (
+  turns: ChatTurn[],
+  userId: string,
+  modelInfo: AiModelInfo,
+  options: { audit?: boolean } = {},
+): Promise<GeneratedFactualRecap> => {
+  let extraction: Awaited<ReturnType<typeof extractFactualClaims>>;
+  try {
+    extraction = await runFactualStage('claim_extraction', modelInfo, buildFactualClaimExtractionMessages(turns), () =>
+      extractFactualClaims(turns, modelInfo, userId),
+    );
+  } catch (error) {
+    const failedCheck = classifyFactualExtractionFailure(error);
+    if (failedCheck === 'structured_output' && error instanceof StructuredOutputValidationError) {
+      extraction = resolveFactualClaimExtraction(
+        turns,
+        await runFactualStage(
+          'repair',
+          modelInfo,
+          [],
+          () =>
+            llmService.repairStructuredLlmOutput(error, userId, factualClaimExtractionSchema, {
+              requiredSchema: factualClaimExtractionInstructions,
+              repairModelInfo: modelInfo,
+              reasoningEffort: 'medium',
+            }),
+          'claim_extraction',
+        ),
+      );
+    } else {
+      const extractionRetryMessages = [
+        ...buildFactualClaimExtractionMessages(turns),
         buildChatCompletion(
           'user',
-          'Rewrite once after an independent source audit. The audit supplies only generic failure categories and claim or source locations, never an answer. Re-read those locations in the original source, correct the candidate without inventing facts, and return the full writer schema. Keep practical length headroom: aim for 850-950 total Unicode code points and do not intentionally exceed 1000; this is not a minimum, and important source meaning takes priority over filling space.\n' +
-            serializeUntrustedFactualPromptData({ issues: auditResult.issues, previousDraft: draft }),
+          'The prior extraction failed a generic machine check. Start again from the original source. Copy only the explicit evidenceId strings supplied with passages; set the required quote field to null because the server resolves evidence text from the handle. Keep a compact inventory (usually 24-36; never more than 64), and ensure each term candidate koreanTerm occurs verbatim in its cited passage. The failure code identifies only the violated constraint and supplies no story answer.\n' +
+            serializeUntrustedFactualPromptData({ failedCheck }),
         ),
-      ],
-      modelInfo,
-      userId,
-      claimWrittenFactualRecapSchema,
-    );
-    ({ draft, generated } = await validateWithLengthRetries(draft));
-    auditResult = await audit(generated);
-    if (auditResult.issues.length) throw new Error('Factual claim audit still found source-grounding issues');
+      ];
+      const retry = await runFactualStage('claim_extraction', modelInfo, extractionRetryMessages, () =>
+        llmService.invokeStructuredLlm(extractionRetryMessages, modelInfo, userId, factualClaimExtractionSchema, {
+          reasoningEffort: 'medium',
+        }),
+      );
+      extraction = resolveFactualClaimExtraction(turns, retry);
+    }
   }
-  return { ...generated, sourceClaims: extraction.claims, glossaryCandidates: extraction.glossaryCandidates };
+  return generateClaimBasedFactualRecapFromExtraction(turns, userId, modelInfo, extraction, options);
 };
 
 export const generateCanonicalFactualRecap = async (
   turns: ChatTurn[],
   userId: string,
-  modelInfo: AiModelInfo = DEFAULT_EXTRACTION_MODEL,
-  options: { audit?: boolean } = {},
+  modelInfo: AiModelInfo = RECAP_INNER_OPENROUTER_MODEL,
 ): Promise<GeneratedFactualRecap> => {
   if (!hasRecapModelBudget()) {
     const ordered = validateFactualRecapSourceTurns(turns);
@@ -462,16 +559,16 @@ export const generateCanonicalFactualRecap = async (
         sessionId: ordered[0]!.sessionId,
         windowStart: ordered[0]!.sequence,
         kind: 'factual',
-        inputVersion: canonicalHash(ordered),
+        inputVersion: `${FACTUAL_RECAP_GENERATION_CONTRACT_VERSION}:${canonicalHash(ordered)}`,
       },
-      () => generateCanonicalFactualRecap(turns, userId, modelInfo, options),
+      () => generateCanonicalFactualRecap(turns, userId, modelInfo),
     );
   }
   const safeModelInfo = {
     ...modelInfo,
     maxTokens: getSafeMaxTokens(modelInfo.model, modelInfo.maxTokens),
   } as AiModelInfo;
-  return generateClaimBasedFactualRecap(validateFactualRecapSourceTurns(turns), userId, safeModelInfo, options);
+  return generateClaimBasedFactualRecap(validateFactualRecapSourceTurns(turns), userId, safeModelInfo);
 };
 
 export const renderCanonicalFactualRecap = (generated: GeneratedFactualRecap): string => {

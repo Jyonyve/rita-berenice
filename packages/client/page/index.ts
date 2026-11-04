@@ -6,3 +6,4 @@ export * from './history/index.js';
 export * from './lore/index.js';
 export * from './user/index.js';
 export * from './document/index.js';
+export * from './term/index.js';

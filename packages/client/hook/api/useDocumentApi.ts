@@ -1,18 +1,36 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { DocumentResponse } from '@rita-berenice/shared/api';
+import type { DocumentBatchResponse, DocumentResponse } from '@rita-berenice/shared/api';
 import type {
   DocumentDraftRewrite,
   DocumentDraftUpdate,
   GeneratedDocumentDraftCreate,
   ManualDocumentDraftCreate,
 } from '@rita-berenice/shared/domain';
-import { MODULE_NAMES } from '@rita-berenice/shared/config';
-import { apiClient, genApiUrl } from '../../util/clientApiHelpers.js';
+import { ApiError } from '@rita-berenice/shared/domain';
+import { LANG_KEYS, MODULE_NAMES } from '@rita-berenice/shared/config';
+import { apiClient, genApiUrl, type ApiRequestConfig } from '../../util/clientApiHelpers.js';
+import { useToast } from '../../provider/ToastProvider.jsx';
+import { useLanguage } from '../../provider/LanguageProvider.jsx';
+import { getLangText } from '../../util/translateUtils.js';
 
 const documentListKey = (sessionId: string) => ['documents', 'list', sessionId] as const;
 
 export const useDocumentApi = () => {
   const queryClient = useQueryClient();
+  const { addToast } = useToast();
+  const { lang } = useLanguage();
+  const notifyGenerationError = (error: Error) => {
+    if (error instanceof ApiError && error.status === 422) {
+      addToast(getLangText(LANG_KEYS.DOCUMENT_BATCH_UNSUPPORTED_PROVIDER, lang), 'warning', 6000);
+      return;
+    }
+    addToast(
+      error instanceof ApiError && error.clientMessage
+        ? error.clientMessage
+        : getLangText(LANG_KEYS.ERROR_OCCURRED, lang),
+      'error',
+    );
+  };
   const invalidateSession = (sessionId: string) =>
     queryClient.invalidateQueries({ queryKey: documentListKey(sessionId) });
 
@@ -34,12 +52,14 @@ export const useDocumentApi = () => {
     onSuccess: (_, input) => invalidateSession(input.sessionId),
   });
 
-  const generateDraft = useMutation<DocumentResponse, Error, GeneratedDocumentDraftCreate>({
+  const generateDraft = useMutation<DocumentBatchResponse, Error, GeneratedDocumentDraftCreate>({
     mutationFn: async (input) => {
       const url = genApiUrl(MODULE_NAMES.DOCUMENT, 'generateDraft');
-      return (await apiClient.post<DocumentResponse>(url, input)).data;
+      const config: ApiRequestConfig = { _suppressToast: true };
+      return (await apiClient.post<DocumentBatchResponse>(url, input, config)).data;
     },
     onSuccess: (_, input) => invalidateSession(input.sessionId),
+    onError: notifyGenerationError,
   });
 
   const updateDraft = useMutation<
@@ -55,15 +75,17 @@ export const useDocumentApi = () => {
   });
 
   const rewriteDraft = useMutation<
-    DocumentResponse,
+    DocumentBatchResponse,
     Error,
     { documentId: string; sessionId: string; input: DocumentDraftRewrite }
   >({
     mutationFn: async ({ documentId, input }) => {
       const url = genApiUrl(MODULE_NAMES.DOCUMENT, 'rewriteDraft', [documentId]);
-      return (await apiClient.post<DocumentResponse>(url, input)).data;
+      const config: ApiRequestConfig = { _suppressToast: true };
+      return (await apiClient.post<DocumentBatchResponse>(url, input, config)).data;
     },
     onSuccess: (_, variables) => invalidateSession(variables.sessionId),
+    onError: notifyGenerationError,
   });
 
   const approve = useMutation<DocumentResponse, Error, { documentId: string; sessionId: string }>({
@@ -102,6 +124,34 @@ export const useDocumentApi = () => {
     onSuccess: (_, variables) => invalidateSession(variables.sessionId),
   });
 
+  const retryGenerationBatch = useMutation<DocumentBatchResponse, Error, { batchId: string; sessionId: string }>({
+    mutationFn: async ({ batchId }) => {
+      const url = genApiUrl(MODULE_NAMES.DOCUMENT, 'retryDocumentGenerationBatch', [batchId]);
+      const config: ApiRequestConfig = { _suppressToast: true };
+      return (await apiClient.post<DocumentBatchResponse>(url, {}, config)).data;
+    },
+    onSuccess: (_, variables) => {
+      invalidateSession(variables.sessionId);
+      void queryClient.invalidateQueries({ queryKey: ['document-batches'] });
+      addToast(getLangText(LANG_KEYS.DOCUMENT_BATCH_ACCEPTED, lang), 'info', 5000);
+    },
+    onError: notifyGenerationError,
+  });
+
+  const reconcileGenerationBatch = useMutation<DocumentBatchResponse, Error, { batchId: string; sessionId: string }>({
+    mutationFn: async ({ batchId }) => {
+      const url = genApiUrl(MODULE_NAMES.DOCUMENT, 'reconcileDocumentGenerationBatch', [batchId]);
+      const config: ApiRequestConfig = { _suppressToast: true };
+      return (await apiClient.post<DocumentBatchResponse>(url, {}, config)).data;
+    },
+    onSuccess: (_, variables) => {
+      void queryClient.invalidateQueries({ queryKey: ['document-batches'] });
+      addToast(getLangText(LANG_KEYS.DOCUMENT_BATCH_SUBMISSION_UNKNOWN, lang), 'warning', 6000);
+      invalidateSession(variables.sessionId);
+    },
+    onError: notifyGenerationError,
+  });
+
   return {
     getDocumentsBySession,
     createManualDraft: createManualDraft.mutateAsync,
@@ -112,6 +162,8 @@ export const useDocumentApi = () => {
     archive: archive.mutateAsync,
     setRetrievalPreference: setRetrievalPreference.mutateAsync,
     deleteDraft: deleteDraft.mutateAsync,
+    retryGenerationBatch: retryGenerationBatch.mutateAsync,
+    reconcileGenerationBatch: reconcileGenerationBatch.mutateAsync,
     isGenerating: generateDraft.isPending || rewriteDraft.isPending,
     isMutating:
       createManualDraft.isPending ||
@@ -121,6 +173,8 @@ export const useDocumentApi = () => {
       approve.isPending ||
       archive.isPending ||
       setRetrievalPreference.isPending ||
-      deleteDraft.isPending,
+      deleteDraft.isPending ||
+      retryGenerationBatch.isPending ||
+      reconcileGenerationBatch.isPending,
   };
 };

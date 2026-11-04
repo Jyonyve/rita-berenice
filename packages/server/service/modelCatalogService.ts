@@ -27,15 +27,24 @@ const openRouterResponseSchema = z.object({ data: z.array(openRouterModelSchema)
 type OpenRouterModel = z.infer<typeof openRouterModelSchema>;
 
 type CatalogLane =
+  | 'anthropic-fable'
   | 'anthropic-opus'
   | 'anthropic-sonnet'
   | 'anthropic-haiku'
   | 'google-pro'
   | 'google-flash'
   | 'openai-sol'
-  | 'openai-terra';
+  | 'openai-terra'
+  | 'xai-grok';
+
+// The xAI lane is driven by the shared selectable registry rather than a model-name pattern, so any
+// supported OpenRouter x-ai model is exposed without inventing a direct xAI provider.
+const selectableXaiModels = new Set<string>(SELECTABLE_MODEL_INFO.openrouter?.['x-ai'] ?? []);
 
 const classifyModel = (modelId: string): { provider: ModelCatalogEntry['provider']; lane: CatalogLane } | null => {
+  if (/^anthropic\/claude-fable-\d+(?:\.\d+)?$/.test(modelId)) {
+    return { provider: 'anthropic', lane: 'anthropic-fable' };
+  }
   if (/^anthropic\/claude-opus-\d+(?:\.\d+)?$/.test(modelId)) {
     return { provider: 'anthropic', lane: 'anthropic-opus' };
   }
@@ -45,7 +54,7 @@ const classifyModel = (modelId: string): { provider: ModelCatalogEntry['provider
   if (/^anthropic\/claude-haiku-\d+(?:\.\d+)?$/.test(modelId)) {
     return { provider: 'anthropic', lane: 'anthropic-haiku' };
   }
-  if (/^google\/gemini-\d+(?:\.\d+)?-pro(?:-preview)?$/.test(modelId)) {
+  if (/^google\/gemini-4-argon$/.test(modelId) || /^google\/gemini-\d+(?:\.\d+)?-pro(?:-preview)?$/.test(modelId)) {
     return { provider: 'google', lane: 'google-pro' };
   }
   if (/^google\/gemini-\d+(?:\.\d+)?-flash(?:-preview)?$/.test(modelId)) {
@@ -57,10 +66,14 @@ const classifyModel = (modelId: string): { provider: ModelCatalogEntry['provider
   if (/^openai\/gpt-\d+(?:\.\d+)?-terra$/.test(modelId)) {
     return { provider: 'openai', lane: 'openai-terra' };
   }
+  if (selectableXaiModels.has(modelId)) {
+    return { provider: 'x-ai', lane: 'xai-grok' };
+  }
   return null;
 };
 
 const laneLimits: Record<CatalogLane, number> = {
+  'anthropic-fable': 1,
   'anthropic-opus': 1,
   'anthropic-sonnet': 2,
   'anthropic-haiku': 1,
@@ -68,6 +81,7 @@ const laneLimits: Record<CatalogLane, number> = {
   'google-flash': 1,
   'openai-sol': 1,
   'openai-terra': 1,
+  'xai-grok': 1,
 };
 
 export const buildOpenRouterCatalogEntries = (input: unknown): ModelCatalogEntry[] => {
@@ -93,7 +107,12 @@ export const buildOpenRouterCatalogEntries = (input: unknown): ModelCatalogEntry
     if (count >= laneLimits[classification.lane]) return [];
     laneCounts.set(classification.lane, count + 1);
 
-    const maxOutputTokens = model.top_provider?.max_completion_tokens ?? RECOMMENDED_OUTPUT_TOKENS;
+    const upstreamMaxOutputTokens = model.top_provider?.max_completion_tokens ?? RECOMMENDED_OUTPUT_TOKENS;
+    const configuredMaxOutputTokens = MODEL_LIMITS_INFO[model.id]?.maxOutputTokens;
+    const maxOutputTokens =
+      configuredMaxOutputTokens === undefined
+        ? upstreamMaxOutputTokens
+        : Math.min(upstreamMaxOutputTokens, configuredMaxOutputTokens);
     return [
       {
         id: model.id,
@@ -103,7 +122,9 @@ export const buildOpenRouterCatalogEntries = (input: unknown): ModelCatalogEntry
         contextWindow: model.context_length,
         maxOutputTokens,
         recommendedOutputTokens: Math.min(RECOMMENDED_OUTPUT_TOKENS, maxOutputTokens),
-        supportsTemperature: model.supported_parameters.includes('temperature'),
+        supportsTemperature:
+          MODEL_LIMITS_INFO[model.id]?.supportsTemperature !== false &&
+          model.supported_parameters.includes('temperature'),
         source: 'live' as const,
       },
     ];

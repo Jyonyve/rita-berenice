@@ -59,7 +59,7 @@ router.get(
     const { showName } = req.params;
     validateRequestData(req.params, 'params', ['showName']);
 
-    const response = await userStore.getUserByShowName(showName);
+    const response = await userStore.getUserByShowName(showName, getSessionUserId(req));
     res.status(200).json(response);
   }),
 );

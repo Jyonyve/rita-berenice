@@ -14,3 +14,4 @@ export * from './useCredentialApi.js';
 export * from './useHistoryApi.js';
 export * from './useLlmApi.js';
 export * from './useDocumentApi.js';
+export * from './useDocumentBatchApi.js';

@@ -48,8 +48,7 @@ export function CredentialSection({ userId, configuredKeyTypes }: CredentialSect
   return (
     <GlassCard variant="elevation">
       <Alert severity="info" sx={{ mb: 2, fontSize: '0.875rem' }}>
-        {getLangText(LANG_KEYS.API_KEYS_DESCRIPTION)} Saved values are never shown; enter a value only to add or replace
-        a key.
+        {getLangText(LANG_KEYS.API_KEYS_DESCRIPTION)} {getLangText(LANG_KEYS.API_KEY_REPLACE_GUIDANCE)}
       </Alert>
       <Grid container spacing={2}>
         {API_KEY_CONFIG.map((config) => {
@@ -69,7 +68,9 @@ export function CredentialSection({ userId, configuredKeyTypes }: CredentialSect
                     placeholder={config.placeholder}
                     type={showKeys[config.key] ? 'text' : 'password'}
                     disabled={isSubmitting}
-                    helperText={configured ? 'Configured. Enter a new value to replace it.' : 'Not configured.'}
+                    helperText={getLangText(
+                      configured ? LANG_KEYS.API_KEY_CONFIGURED : LANG_KEYS.API_KEY_NOT_CONFIGURED,
+                    )}
                     slotProps={{
                       input: {
                         endAdornment: (
@@ -80,7 +81,7 @@ export function CredentialSection({ userId, configuredKeyTypes }: CredentialSect
                               }
                               disabled={isSubmitting}
                               edge="end"
-                              aria-label={`Show ${config.label} API key`}
+                              aria-label={`${config.label}: ${getLangText(LANG_KEYS.SHOW_API_KEY)}`}
                             >
                               {showKeys[config.key] ? <VisibilityOff /> : <Visibility />}
                             </IconButton>

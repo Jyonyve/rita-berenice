@@ -80,13 +80,22 @@ export const assertCharacterVisibleToUser = (response: CharacterResponse, viewer
 };
 
 export const characterStore = {
-  getAllCharacters: async (): Promise<CharacterResponse> => {
+  getAllCharacters: async (viewerUserId?: string): Promise<CharacterResponse> => {
     try {
       const rows = await getDatabase()
         .select({ data: characters.data })
         .from(characters)
         .orderBy(desc(characters.updatedAt));
-      return await toResponse(rows.map((row) => row.data));
+      return await toResponse(
+        rows
+          .map((row) => row.data)
+          .filter(
+            (character) =>
+              !viewerUserId ||
+              character.userId === viewerUserId ||
+              (character.visibility ?? DEFAULT_CHARACTER_VISIBILITY) === CHARACTER_VISIBILITY.PUBLIC,
+          ),
+      );
     } catch (error) {
       handleServiceError(error, 'Failed to get all characters.');
     }
@@ -106,14 +115,27 @@ export const characterStore = {
     }
   },
 
-  getCharactersByShowName: async (showName: string): Promise<CharacterResponse> => {
+  /** Resolve a character for a viewer before loading session context or starting generation. */
+  getVisibleCharacter: async (characterId: string, viewerUserId: string): Promise<CharacterResponse> =>
+    assertCharacterVisibleToUser(await characterStore.getCharacter(characterId), viewerUserId),
+
+  getCharactersByShowName: async (showName: string, viewerUserId?: string): Promise<CharacterResponse> => {
     try {
       const rows = await getDatabase()
         .select({ data: characters.data })
         .from(characters)
         .where(ilike(characters.showName, `%${showName}%`))
         .orderBy(desc(characters.updatedAt));
-      return await toResponse(rows.map((row) => row.data));
+      return await toResponse(
+        rows
+          .map((row) => row.data)
+          .filter(
+            (character) =>
+              !viewerUserId ||
+              character.userId === viewerUserId ||
+              (character.visibility ?? DEFAULT_CHARACTER_VISIBILITY) === CHARACTER_VISIBILITY.PUBLIC,
+          ),
+      );
     } catch (error) {
       handleServiceError(error, `Failed to get characters by showName '${showName}'`);
     }

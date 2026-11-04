@@ -11,21 +11,45 @@ import {
   GENDER_OPTIONS,
 } from '@rita-berenice/shared/config';
 
-// 🎯 Global current language state
-let currentLang: LangCode = (() => {
-  if (typeof window !== 'undefined' && (window as any).__INITIAL_LANG__) {
-    return (window as any).__INITIAL_LANG__;
+// 🎯 Global current language state. CSR-only: the browser resolves the initial
+// language synchronously at startup (stored preference > browser language >
+// DEFAULT_LANG), so there is no server-injected `window.__INITIAL_LANG__`.
+let currentLang: LangCode = DEFAULT_LANG;
+
+export const LANGUAGE_STORAGE_KEY = 'user-preferred-language';
+
+// Synchronous CSR bootstrap: stored user preference first, then the browser
+// language (Korean when it starts with `ko`), then DEFAULT_LANG. Never touches
+// the network; the Korean IP-location check stays an async background
+// enhancement in LanguageProvider and only runs without a stored preference.
+export const resolveInitialLanguageSync = (): LangCode => {
+  if (typeof window !== 'undefined') {
+    try {
+      const stored = window.localStorage.getItem(LANGUAGE_STORAGE_KEY);
+      if (stored === 'kor' || stored === 'eng') {
+        return stored;
+      }
+    } catch {
+      // Private-mode or unavailable storage: fall through to browser language.
+    }
+    const browserLang = typeof navigator !== 'undefined' ? navigator.language || '' : '';
+    if (browserLang.toLowerCase().startsWith('ko')) {
+      return 'kor';
+    }
   }
   return DEFAULT_LANG;
-})();
+};
 
 // 🎯 Function for LanguageProvider to update global state
 export const setCurrentLang = (lang: LangCode): void => {
   currentLang = lang;
 };
 
-export const initializeTranslationLanguage = (lang: unknown): LangCode => {
-  const resolvedLang = lang === 'kor' || lang === 'eng' ? lang : DEFAULT_LANG;
+export const initializeTranslationLanguage = (lang?: unknown): LangCode => {
+  // An explicit valid language always wins (tests, storybook-style mounts).
+  // Anything else — including `undefined` at CSR startup — resolves through
+  // the synchronous stored-preference > browser-language > default chain.
+  const resolvedLang = lang === 'kor' || lang === 'eng' ? lang : resolveInitialLanguageSync();
   setCurrentLang(resolvedLang);
   return resolvedLang;
 };
@@ -53,6 +77,32 @@ export const getLangText = (key: LangKey, lang?: LangCode): string => {
   }
 
   return record[useLang] || record[DEFAULT_LANG];
+};
+
+/**
+ * `getLangText` plus `{token}` interpolation, for sentences that report values only the caller knows.
+ *
+ * Several screens must say something like "4 derived index rows deactivated" where the number comes from
+ * a server plan. Putting that number in the catalog means a key per count, which is unusable; leaving the
+ * whole sentence in the component means the wording cannot be translated or reused. A `{token}` in the
+ * catalog entry and this function is the smallest thing that keeps both the wording and the counts in one
+ * place.
+ *
+ * Two deliberate rules, both about not lying through a fallback:
+ *
+ * - **A missing token is left as written.** Replacing `{count}` with an empty string would render
+ *   "rows deactivated now" as a complete, confident sentence with a number silently missing. The visible
+ *   `{count}` is a defect a reviewer can see; a fluent lie is not.
+ * - **A leftover `{token}` is not a crash.** This is presentation, so an unexpected shape degrades to
+ *   visibly-unfilled text rather than throwing inside a render.
+ */
+export const formatLang = (key: LangKey, params?: Record<string, string | number>, lang?: LangCode): string => {
+  const text = getLangText(key, lang);
+  if (!params) return text;
+  return text.replace(/\{(\w+)\}/g, (token, name: string) => {
+    const value = params[name];
+    return value === undefined ? token : String(value);
+  });
 };
 
 /**

@@ -25,6 +25,8 @@ import { useEmotionContext } from './ChatPageLoader.jsx';
 import { getLangAlertText, getLangText, parseTextToEntries } from '../../util/index.js';
 import { getCharacterImageArray } from '../../util/portraitUtils.js';
 import { getClientErrorMessage } from '../../util/clientApiHelpers.js';
+import { createClientStreamTiming } from '../../util/streamTimingUtils.js';
+import { canDispatchReroll, type RerollDisplayPhase, type TempTurnEditState } from './rerollDisplay.js';
 import { useResponsive } from '../../hook/useResponsive.js';
 import { preloadImage, usePreloadImages } from '../../hook/useImagePreload.js';
 import { DEFAULT_CHAT_MODEL, DEFAULT_EMOTION, LANG_KEYS } from '@rita-berenice/shared/config';
@@ -34,6 +36,7 @@ import {
   SessionInfo,
   ChatTurnCdo,
   TempChatTurn,
+  ChatMessage,
   SessionContentPolicy,
   API_KEY_ERROR_CODES,
   API_KEY_TYPE_LABELS,
@@ -41,8 +44,19 @@ import {
   type ApiKeyType,
 } from '@rita-berenice/shared/domain';
 import type { PortraitUrlMap } from '@rita-berenice/shared/config';
-import { createBasicChatTurn } from '@rita-berenice/shared/util';
+import {
+  createBasicChatTurn,
+  StreamingChatEntryParser,
+  type StreamingChatEntrySegment,
+} from '@rita-berenice/shared/util';
 import { ChatGenerationStage } from '@rita-berenice/shared/api';
+import {
+  buildCandidateFinalizationCdo,
+  buildEditRerollInput,
+  getGeneratedCandidateIndex,
+  getRerollRequestContext,
+  getSavedCandidateRequest,
+} from './actionTurnDisplay.js';
 import {
   DEFAULT_CHAT_DISPLAY_MODE,
   getChatDisplayModeStorageKey,
@@ -103,7 +117,8 @@ export const ChatPage: FC<{
     useOrchestrationApi();
   const { saveTempChatTurn, getTempChatTurn, deleteTempChatTurn } = useTempChatApi();
   const { updateChatTurn, deleteChatTurnsFromSequence } = useChatApi();
-  const { updateSessionOnNewMessage, updateSessionUserNote, updateSessionContentPolicy } = useSessionApi();
+  const { updateSessionOnNewMessage, updateSessionUserNote, updateSessionContentPolicy, updateSessionTrackerPreset } =
+    useSessionApi();
   const { getModelCatalog } = useLlmApi();
   const { data: modelCatalog } = getModelCatalog();
   const sessionId = sessionInfo.sessionId;
@@ -188,23 +203,37 @@ export const ChatPage: FC<{
   const [userInput, setUserInput] = useState('');
   const [userNote, setUserNote] = useState(sessionInfo.userNote);
   const [isProcessing, setIsProcessing] = useState(false);
-  const [streamingText, setStreamingText] = useState('');
+  const [streamingEntries, setStreamingEntries] = useState<StreamingChatEntrySegment[]>([]);
   const [streamingStage, setStreamingStage] = useState<ChatGenerationStage>();
-  const streamAbortControllerRef = useRef<AbortController | undefined>(undefined);
+  const [rerollPhase, setRerollPhase] = useState<RerollDisplayPhase>('idle');
+  const streamEntryParserRef = useRef(new StreamingChatEntryParser());
+  const tempTurnEditStateRef = useRef<TempTurnEditState>({ isEditing: false, isSaving: false });
+  const streamAbortControllerRef = useRef<AbortController>(undefined);
   const finalizationControllersRef = useRef(new Set<AbortController>());
   const [pageError, setPageError] = useState<string>();
   // Set when a send fails because the user's API key is missing or was refused, so the
   // input area can open the key dialog on the right provider instead of just showing text.
   const [apiKeyPrompt, setApiKeyPrompt] = useState<ApiKeyType>();
-  const [userEditInput, setUserEditInput] = useState('');
-  const [botEditInput, setBotEditInput] = useState('');
   const [modelName, setModelName] = useState(DEFAULT_CHAT_MODEL);
   const [displayMode, setDisplayMode] = useState<ChatDisplayMode>(DEFAULT_CHAT_DISPLAY_MODE);
   const [chatFontSize, setChatFontSize] = useState<ChatFontSize>(DEFAULT_CHAT_FONT_SIZE);
   const [chatFontWeight, setChatFontWeight] = useState<ChatFontWeight>(DEFAULT_CHAT_FONT_WEIGHT);
   const [contentPolicy, setContentPolicy] = useState<SessionContentPolicy>(sessionInfo.contentPolicy ?? 'general');
   const [isContentPolicyUpdating, setIsContentPolicyUpdating] = useState(false);
+  const [trackerPresetId, setTrackerPresetId] = useState(sessionInfo.trackerPresetId ?? '');
+  const [isTrackerPresetUpdating, setIsTrackerPresetUpdating] = useState(false);
   const [focusedTurnIndex, setFocusedTurnIndex] = useState(-1);
+
+  const resetStreamingEntries = useCallback(() => {
+    streamEntryParserRef.current.reset();
+    setStreamingEntries([]);
+  }, []);
+  const appendStreamingDelta = useCallback((text: string) => {
+    setStreamingEntries(streamEntryParserRef.current.append(text));
+  }, []);
+  const handleTempTurnEditStateChange = useCallback((state: TempTurnEditState) => {
+    tempTurnEditStateRef.current = state;
+  }, []);
 
   // Modal state
   const [isUserNoteModalOpen, setIsUserNoteModalOpen] = useState(false);
@@ -285,6 +314,23 @@ export const ChatPage: FC<{
       }
     },
     [contentPolicy, sessionId, updateSessionContentPolicy],
+  );
+
+  const handleTrackerPreset = useCallback(
+    async (nextId?: string) => {
+      const previousId = trackerPresetId;
+      setTrackerPresetId(nextId ?? '');
+      setIsTrackerPresetUpdating(true);
+      try {
+        await updateSessionTrackerPreset({ sessionId, ...(nextId ? { trackerPresetId: nextId } : {}) });
+      } catch (error) {
+        setTrackerPresetId(previousId);
+        setPageError(getClientErrorMessage(error, 'Failed to update the conversation tracker.'));
+      } finally {
+        setIsTrackerPresetUpdating(false);
+      }
+    },
+    [sessionId, trackerPresetId, updateSessionTrackerPreset],
   );
 
   // Simplified: just update emotion in Loader context
@@ -369,45 +415,39 @@ export const ChatPage: FC<{
   );
 
   const finalizeTurnInBackground = useCallback(
-    (chatTurnCdo: ChatTurnCdo) => {
-      void addChatTurn(createBasicChatTurn(chatTurnCdo));
-
-      void (async () => {
-        const controller = new AbortController();
-        finalizationControllersRef.current.add(controller);
-        try {
-          const { job, displayTurn } = await enqueueFinalization.mutateAsync({
-            cdo: chatTurnCdo,
-            signal: controller.signal,
-          });
-          await addChatTurn(displayTurn);
-          if (job.status === 'completed') return;
-
-          const finalizedTurn = await waitForFinalizationJob(
-            chatTurnCdo.sessionId,
-            chatTurnCdo.sequence,
-            controller.signal,
-          );
-          await addChatTurn(finalizedTurn);
-        } catch (error) {
-          if (controller.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
-            return;
-          }
-          console.error('Background chat finalization failed:', error);
-          // A finalization can fail for a reason the user can fix - most often a provider key
-          // the enrichment pass needs. Saying "memory indexing failed" for that sent the last
-          // incident's diagnosis to the embedding pipeline instead of to the missing key.
-          const apiKeyFailure = readApiKeyFailure(error);
-          if (apiKeyFailure) {
-            setPageError(apiKeyFailure.message);
-            setApiKeyPrompt(apiKeyFailure.keyType);
-          } else {
-            setPageError(getLangAlertText(LANG_KEYS.TURN_ENRICHMENT_FAILED));
-          }
-        } finally {
+    async (chatTurnCdo: ChatTurnCdo): Promise<void> => {
+      const controller = new AbortController();
+      finalizationControllersRef.current.add(controller);
+      // Only the durable enqueue acknowledgement blocks the next generation. Enrichment
+      // continues in the background after the server has stored the selected original text.
+      try {
+        const { job, displayTurn } = await enqueueFinalization.mutateAsync({
+          cdo: chatTurnCdo,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        await addChatTurn(displayTurn);
+        if (job.status === 'completed') {
           finalizationControllersRef.current.delete(controller);
+          return;
         }
-      })();
+        void waitForFinalizationJob(chatTurnCdo.sessionId, chatTurnCdo.sequence, controller.signal)
+          .then(async (turn) => {
+            if (!controller.signal.aborted) await addChatTurn(turn);
+          })
+          .catch((error) => {
+            if (controller.signal.aborted) return;
+            const apiKeyFailure = readApiKeyFailure(error);
+            if (apiKeyFailure) {
+              setPageError(apiKeyFailure.message);
+              setApiKeyPrompt(apiKeyFailure.keyType);
+            } else setPageError(getLangAlertText(LANG_KEYS.TURN_ENRICHMENT_FAILED));
+          })
+          .finally(() => finalizationControllersRef.current.delete(controller));
+      } catch (error) {
+        finalizationControllersRef.current.delete(controller);
+        throw error;
+      }
     },
     [addChatTurn, enqueueFinalization, waitForFinalizationJob, setApiKeyPrompt],
   );
@@ -415,13 +455,13 @@ export const ChatPage: FC<{
   const handleSendMessage = useCallback(async () => {
     setPageError(undefined);
     setIsProcessing(true);
-    setStreamingText('');
+    resetStreamingEntries();
     setStreamingStage('preparing');
     streamAbortControllerRef.current?.abort();
     const streamController = new AbortController();
     streamAbortControllerRef.current = streamController;
 
-    let newTempTurnResult = null;
+    let newTempTurnResult: Awaited<ReturnType<typeof receiveBotResponse.mutateAsync>> | undefined;
 
     try {
       if (userInput.trim()) {
@@ -433,13 +473,16 @@ export const ChatPage: FC<{
         if (tempChatTurn && tempChatTurn.chatTurnSets.length > 0) {
           const pickedTurnSet = tempChatTurn.chatTurnSets[currentTempSetNo];
           if (pickedTurnSet) {
-            finalizeTurnInBackground({
-              userId,
-              sessionId: tempChatTurn.sessionId,
-              sequence: tempChatTurn.sequence,
-              request: pickedTurnSet.request,
-              response: pickedTurnSet.response,
-            });
+            await finalizeTurnInBackground(
+              buildCandidateFinalizationCdo(
+                {
+                  userId,
+                  sessionId: tempChatTurn.sessionId,
+                  sequence: tempChatTurn.sequence,
+                },
+                pickedTurnSet,
+              ),
+            );
             heldTurnFixed = true;
           }
         }
@@ -453,6 +496,7 @@ export const ChatPage: FC<{
         // reads the pre-finalization chatTurns closure here, so take the max with the slot
         // the held turn just vacated.
         const newTempSequence = Math.max(getNextSequence(), tempChatTurn ? tempChatTurn.sequence + 1 : 0);
+        const streamTiming = createClientStreamTiming();
         newTempTurnResult = await receiveBotResponse.mutateAsync({
           request: {
             sessionId,
@@ -461,9 +505,13 @@ export const ChatPage: FC<{
             modelName,
             intent: 'new',
           },
-          onDelta: (text) => setStreamingText((current) => current + text),
+          onDelta: (text) => {
+            streamTiming.markFirstStateUpdate();
+            appendStreamingDelta(text);
+          },
           onStatus: setStreamingStage,
           signal: streamController.signal,
+          timing: streamTiming,
         });
 
         // 3. Update UI state with the new temp turn
@@ -495,7 +543,7 @@ export const ChatPage: FC<{
       }
     } finally {
       setIsProcessing(false);
-      setStreamingText('');
+      resetStreamingEntries();
       setStreamingStage(undefined);
       if (streamAbortControllerRef.current === streamController) {
         streamAbortControllerRef.current = undefined;
@@ -519,83 +567,217 @@ export const ChatPage: FC<{
     chatTurns.length, // Keep this dependency
   ]);
 
-  const handleCancelGeneration = useCallback(() => {
-    streamAbortControllerRef.current?.abort();
-  }, []);
-
-  const handleRegenerateResponse = useCallback(async () => {
-    if (!modelName) {
-      setPageError('Cannot regenerate: Missing data or AI model info.');
-      return;
-    }
-    if (!tempChatTurn || !tempChatTurn.chatTurnSets[0].request) {
-      setPageError('Cannot regenerate: No current Temp chat turn.');
-      return;
-    }
-    setIsProcessing(true);
+  const handleContinueStory = useCallback(async () => {
+    if (isProcessing || !modelName) return;
     setPageError(undefined);
-    setStreamingText('');
+    setIsProcessing(true);
+    resetStreamingEntries();
     setStreamingStage('preparing');
     streamAbortControllerRef.current?.abort();
     const streamController = new AbortController();
     streamAbortControllerRef.current = streamController;
-
     try {
-      const sequence = tempChatTurn.sequence;
-      const result: TempChatTurn = await receiveBotResponse.mutateAsync({
-        request: {
-          sessionId,
-          sequence,
-          entries: tempChatTurn.chatTurnSets[currentTempSetNo].request.entries,
-          modelName,
-          // Says outright that this reuses the stored request, so the server can refuse a
-          // reroll that would otherwise become a second, unrelated question on one turn.
-          intent: 'reroll',
+      if (tempChatTurn?.chatTurnSets.length) {
+        const pickedSet = tempChatTurn.chatTurnSets[currentTempSetNo];
+        if (pickedSet) {
+          await finalizeTurnInBackground(
+            buildCandidateFinalizationCdo(
+              {
+                userId,
+                sessionId: tempChatTurn.sessionId,
+                sequence: tempChatTurn.sequence,
+              },
+              pickedSet,
+            ),
+          );
+        }
+      }
+      changeTempChatTurn(undefined);
+      setCurrentTempSetNo(0);
+      const sequence = Math.max(getNextSequence(), tempChatTurn ? tempChatTurn.sequence + 1 : 0);
+      const timing = createClientStreamTiming();
+      const result = await receiveBotResponse.mutateAsync({
+        request: { actionKind: 'continue', sessionId, sequence, modelName },
+        onDelta: (text) => {
+          timing.markFirstStateUpdate();
+          appendStreamingDelta(text);
         },
-        onDelta: (text) => setStreamingText((current) => current + text),
         onStatus: setStreamingStage,
         signal: streamController.signal,
+        timing,
       });
-
-      if (result) {
-        const newSetIndex = result.chatTurnSets.length - 1;
-        changeTempChatTurn(result);
-        handleCharacterImage(result.chatTurnSets[newSetIndex].response.emotion);
-        setCurrentTempSetNo(newSetIndex);
-        setFocusedTurnIndex(chatTurns.length);
-
+      changeTempChatTurn(result);
+      setCurrentTempSetNo(0);
+      handleCharacterImage(result.chatTurnSets[0]?.response.emotion);
+      setFocusedTurnIndex(chatTurns.length);
+      const responseEntries = result.chatTurnSets[0]?.response.entries;
+      if (responseEntries)
         updateSessionOnNewMessage({
           sessionId,
-          latestCharMessage: JSON.stringify({
-            latestCharMessage: result.chatTurnSets[newSetIndex].response.entries,
-          }),
+          latestCharMessage: JSON.stringify({ latestCharMessage: responseEntries }),
         });
-      }
-    } catch (err: any) {
+    } catch (error: unknown) {
       if (!streamController.signal.aborted) {
-        console.error('Regenerate Error:', err);
-        const message = getClientErrorMessage(err, 'Failed to regenerate the response. Please try again.');
-        setPageError(message);
+        const apiKeyFailure = readApiKeyFailure(error);
+        if (apiKeyFailure) {
+          setPageError(apiKeyFailure.message);
+          setApiKeyPrompt(apiKeyFailure.keyType);
+        } else setPageError(getClientErrorMessage(error, getLangText(LANG_KEYS.CONTINUE_GENERATION_FAILED)));
       }
     } finally {
       setIsProcessing(false);
-      setStreamingText('');
+      resetStreamingEntries();
       setStreamingStage(undefined);
-      if (streamAbortControllerRef.current === streamController) {
-        streamAbortControllerRef.current = undefined;
-      }
+      if (streamAbortControllerRef.current === streamController) streamAbortControllerRef.current = undefined;
     }
   }, [
-    tempChatTurn,
+    isProcessing,
     modelName,
+    tempChatTurn,
+    currentTempSetNo,
+    finalizeTurnInBackground,
+    userId,
     sessionId,
+    getNextSequence,
     receiveBotResponse,
     changeTempChatTurn,
     handleCharacterImage,
-    updateSessionOnNewMessage,
-    currentTempSetNo,
     chatTurns.length,
+    updateSessionOnNewMessage,
+    setApiKeyPrompt,
   ]);
+
+  const handleCancelGeneration = useCallback(() => {
+    streamAbortControllerRef.current?.abort();
+  }, []);
+
+  const handleRegenerateResponse = useCallback(
+    async (editedRequest?: ChatMessage, memo = ''): Promise<boolean> => {
+      if (
+        !canDispatchReroll({
+          editState: tempTurnEditStateRef.current,
+          isProcessing,
+          hasEditedRequest: editedRequest !== undefined,
+        })
+      ) {
+        return false;
+      }
+      if (!modelName) {
+        setPageError(getLangText(LANG_KEYS.REROLL_MISSING_CONTEXT));
+        return false;
+      }
+      if (!tempChatTurn || !tempChatTurn.chatTurnSets[currentTempSetNo]?.request) {
+        setPageError(getLangText(LANG_KEYS.REROLL_MISSING_CONTEXT));
+        return false;
+      }
+      setIsProcessing(true);
+      setPageError(undefined);
+      resetStreamingEntries();
+      setStreamingStage('preparing');
+      setRerollPhase('pending');
+      streamAbortControllerRef.current?.abort();
+      const streamController = new AbortController();
+      streamAbortControllerRef.current = streamController;
+
+      try {
+        const sequence = tempChatTurn.sequence;
+        const streamTiming = createClientStreamTiming();
+        const selectedSet = tempChatTurn.chatTurnSets[currentTempSetNo];
+        if (!selectedSet) return false;
+        const selectedRequest = getSavedCandidateRequest(selectedSet);
+        const rerollRequestContext = getRerollRequestContext(editedRequest, selectedRequest, memo);
+        const request = rerollRequestContext
+          ? {
+              sessionId,
+              sequence,
+              modelName,
+              editReroll: {
+                intent: 'reroll' as const,
+                sourceSetNo: selectedSet.setNo,
+                expectedUpdatedAt: tempChatTurn.updatedAt,
+                ...buildEditRerollInput(rerollRequestContext, memo),
+              },
+            }
+          : selectedRequest.actionKind === 'continue'
+            ? {
+                sessionId,
+                sequence,
+                modelName,
+                actionKind: 'continue' as const,
+                intent: 'reroll' as const,
+                sourceSetNo: selectedSet.setNo,
+                expectedUpdatedAt: tempChatTurn.updatedAt,
+              }
+            : {
+                sessionId,
+                sequence,
+                entries: selectedRequest.entries,
+                modelName,
+                intent: 'reroll' as const,
+                sourceSetNo: selectedSet.setNo,
+                expectedUpdatedAt: tempChatTurn.updatedAt,
+              };
+        const result: TempChatTurn = await receiveBotResponse.mutateAsync({
+          request,
+          onDelta: (text) => {
+            streamTiming.markFirstStateUpdate();
+            setRerollPhase('streaming');
+            appendStreamingDelta(text);
+          },
+          onStatus: setStreamingStage,
+          signal: streamController.signal,
+          timing: streamTiming,
+        });
+
+        if (result) {
+          const newSetIndex = getGeneratedCandidateIndex(result.chatTurnSets, streamTiming.correlationId);
+          if (newSetIndex < 0) return false;
+          changeTempChatTurn(result);
+          handleCharacterImage(result.chatTurnSets[newSetIndex].response.emotion);
+          setCurrentTempSetNo(newSetIndex);
+          setFocusedTurnIndex(chatTurns.length);
+
+          updateSessionOnNewMessage({
+            sessionId,
+            latestCharMessage: JSON.stringify({
+              latestCharMessage: result.chatTurnSets[newSetIndex].response.entries,
+            }),
+          });
+          return true;
+        }
+        return false;
+      } catch (err: any) {
+        if (!streamController.signal.aborted) {
+          console.error('Regenerate Error:', err);
+          const message = getClientErrorMessage(err, getLangText(LANG_KEYS.REROLL_FAILED));
+          setPageError(message);
+        }
+        return false;
+      } finally {
+        setIsProcessing(false);
+        setRerollPhase('idle');
+        resetStreamingEntries();
+        setStreamingStage(undefined);
+        if (streamAbortControllerRef.current === streamController) {
+          streamAbortControllerRef.current = undefined;
+        }
+      }
+    },
+    [
+      tempChatTurn,
+      modelName,
+      sessionId,
+      receiveBotResponse,
+      changeTempChatTurn,
+      handleCharacterImage,
+      updateSessionOnNewMessage,
+      currentTempSetNo,
+      chatTurns.length,
+      isProcessing,
+      appendStreamingDelta,
+      resetStreamingEntries,
+    ],
+  );
 
   const handleContinueResponse = useCallback(async () => {
     const selectedSet = tempChatTurn?.chatTurnSets[currentTempSetNo];
@@ -603,22 +785,27 @@ export const ChatPage: FC<{
 
     setIsProcessing(true);
     setPageError(undefined);
-    setStreamingText('');
+    resetStreamingEntries();
     setStreamingStage('preparing');
     streamAbortControllerRef.current?.abort();
     const streamController = new AbortController();
     streamAbortControllerRef.current = streamController;
 
     try {
+      const streamTiming = createClientStreamTiming();
       const result = await continueTempResponse.mutateAsync({
         request: {
           sessionId,
           sequence: tempChatTurn.sequence,
           setNo: selectedSet.setNo,
         },
-        onDelta: (text) => setStreamingText((current) => current + text),
+        onDelta: (text) => {
+          streamTiming.markFirstStateUpdate();
+          appendStreamingDelta(text);
+        },
         onStatus: setStreamingStage,
         signal: streamController.signal,
+        timing: streamTiming,
       });
       changeTempChatTurn(result);
       const continuedSet = result.chatTurnSets.find((candidate) => candidate.setNo === selectedSet.setNo);
@@ -641,7 +828,7 @@ export const ChatPage: FC<{
       }
     } finally {
       setIsProcessing(false);
-      setStreamingText('');
+      resetStreamingEntries();
       setStreamingStage(undefined);
       if (streamAbortControllerRef.current === streamController) {
         streamAbortControllerRef.current = undefined;
@@ -656,42 +843,64 @@ export const ChatPage: FC<{
     handleCharacterImage,
     updateSessionOnNewMessage,
     setApiKeyPrompt,
+    appendStreamingDelta,
+    resetStreamingEntries,
   ]);
 
   // Both handlers below are memoized because they are part of ChatLog's props: a new function
   // identity on every render defeats ChatLog's memo, so the whole list would re-render (and
   // re-measure) whenever this page re-renders - which it does on every emotion change.
-  const handleEditTempTurnText = useCallback((value: string, req: boolean) => {
-    req ? setUserEditInput(value) : setBotEditInput(value);
-  }, []);
+  const handleSaveTempTurnText = useCallback(
+    async (
+      request: import('@rita-berenice/shared/domain').ChatMessage,
+      responseText: string,
+      trackerValues?: Record<string, string>,
+    ): Promise<boolean> => {
+      if (!tempChatTurn) return false;
 
-  const handleSaveTempTurnText = useCallback(async () => {
-    if (!tempChatTurn) return;
+      const currentTurnSet = tempChatTurn.chatTurnSets[currentTempSetNo];
+      if (!currentTurnSet) return false;
+      const updatedSet = {
+        ...currentTurnSet,
+        request,
+        response: {
+          ...currentTurnSet.response,
+          entries: parseTextToEntries(responseText),
+          ...(trackerValues && currentTurnSet.response.tracker
+            ? { tracker: { ...currentTurnSet.response.tracker, values: trackerValues } }
+            : {}),
+        },
+      };
+      const updateTempTurn = {
+        ...tempChatTurn,
+        chatTurnSets: tempChatTurn.chatTurnSets.map((set) => (set.setNo === currentTurnSet.setNo ? updatedSet : set)),
+      };
 
-    const currentTurnSet = tempChatTurn.chatTurnSets[currentTempSetNo];
-    const updatedTurnSet = {
-      ...currentTurnSet,
-      request: { ...currentTurnSet.request, entries: parseTextToEntries(userEditInput) },
-      response: { ...currentTurnSet.response, entries: parseTextToEntries(botEditInput) },
-    };
-
-    const newChatTurnSets = tempChatTurn.chatTurnSets.map((set, index) =>
-      index === currentTempSetNo ? updatedTurnSet : set,
-    );
-    const updateTempTurn = { ...tempChatTurn, chatTurnSets: newChatTurnSets };
-
-    await saveTempChatTurn(updateTempTurn);
-    changeTempChatTurn(updateTempTurn);
-    setUserEditInput('');
-    setBotEditInput('');
-  }, [tempChatTurn, currentTempSetNo, userEditInput, botEditInput, saveTempChatTurn, changeTempChatTurn]);
+      try {
+        updateTempTurn.updatedAt = (await saveTempChatTurn(updateTempTurn)).updatedAt;
+        changeTempChatTurn(updateTempTurn);
+        setPageError(undefined);
+        return true;
+      } catch (error) {
+        setPageError(getClientErrorMessage(error, getLangText(LANG_KEYS.TEMP_TURN_SAVE_FAILED)));
+        return false;
+      }
+    },
+    [tempChatTurn, currentTempSetNo, saveTempChatTurn, changeTempChatTurn],
+  );
 
   const handleUpdateFixedTurn = useCallback(
-    async (sequence: number, userText: string, botText: string) => {
+    async (sequence: number, userText: string, botText: string, trackerValues?: Record<string, string>) => {
       const existingTurn = chatTurns.find((turn) => turn.sequence === sequence);
       if (!existingTurn) return;
       const request = { ...existingTurn.request, entries: parseTextToEntries(userText) };
-      const response = { ...existingTurn.response, entries: parseTextToEntries(botText) };
+      const response = {
+        ...existingTurn.response,
+        entries: parseTextToEntries(botText),
+        ...(trackerValues && existingTurn.response.tracker
+          ? { tracker: { ...existingTurn.response.tracker, values: trackerValues } }
+          : {}),
+      };
       await updateChatTurn({ sessionId, sequence, request, response });
       await addChatTurn({ ...existingTurn, request, response, updatedAt: new Date().toISOString() });
     },
@@ -736,12 +945,11 @@ export const ChatPage: FC<{
     allTurns,
     isLoadingChat: isLoadingHistory,
     isProcessing,
+    rerollPhase,
     clientError: clientError || pageError,
-    userEditInput,
-    botEditInput,
-    onEditTempTurnText: handleEditTempTurnText,
     onSaveTempTurnText: handleSaveTempTurnText,
     onRegenerateResponse: handleRegenerateResponse,
+    onTempTurnEditStateChange: handleTempTurnEditStateChange,
     onContinueResponse: handleContinueResponse,
     onDeleteTempTurn: handleDeleteTempTurn,
     onUpdateFixedTurn: handleUpdateFixedTurn,
@@ -751,7 +959,7 @@ export const ChatPage: FC<{
     onFocusTurn: setFocusedTurnIndex, // Pass down the setter
     currentTempSetNo,
     changeTempSetNo: setCurrentTempSetNo,
-    streamingText,
+    streamingEntries,
     streamingStage,
     displayMode,
     chatFontSize,
@@ -759,16 +967,19 @@ export const ChatPage: FC<{
     characterPortraitUrls,
     characterAvatarUrls,
     profileAvatarUrl,
+    userShowName: profileInfo.showName,
     localizeDirections: characterInfo.localizeDirections,
   };
 
   const userInputProps = {
+    sessionId,
     userId,
     value: userInput,
     isProcessing,
     isDisabled: isInputDisabled,
     onChange: handleUserInput,
     onSend: handleSendMessage,
+    onContinueStory: handleContinueStory,
     onCancel: handleCancelGeneration,
     modelName,
     models: modelCatalog?.models,
@@ -782,6 +993,9 @@ export const ChatPage: FC<{
     contentPolicy,
     isContentPolicyUpdating,
     onContentPolicy: handleContentPolicy,
+    trackerPresetId,
+    isTrackerPresetUpdating,
+    onTrackerPreset: handleTrackerPreset,
     onOpenUserNoteModal: handleOpenUserNoteModal,
     isMobileLayout: shouldUseMobileLayout,
     onFocusChange: onMobileInputFocusChange,

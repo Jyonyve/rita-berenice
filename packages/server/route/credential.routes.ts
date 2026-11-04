@@ -4,7 +4,7 @@ import { verifySession } from 'supertokens-node/recipe/session/framework/express
 import { asyncHandler, genRoutePattern, validateRequestData } from '../util/routeHelpers.js';
 import { assertSessionUser } from '../util/authUtils.js';
 import { credentialStore } from '../store/credentialStore.js';
-import { API_KEY_TYPES, type ApiKeyType, type UserApiKeys } from '@rita-berenice/shared/domain';
+import { ApiError, API_KEY_TYPES, type ApiKeyType, type UserApiKeys } from '@rita-berenice/shared/domain';
 
 const router: Router = express.Router();
 router.use(verifySession());
@@ -69,7 +69,7 @@ router.put(
     const { keyType, keyValue } = req.body;
     const userId = assertSessionUser(req, req.body.userId);
     if (!API_KEY_TYPES.includes(keyType as ApiKeyType) || typeof keyValue !== 'string') {
-      throw new Error('Invalid API key update request.');
+      throw new ApiError(400, 'Invalid API key update request.');
     }
 
     await credentialStore.updateUserApiKey(userId, keyType, keyValue);
@@ -82,11 +82,11 @@ export default router;
 
 function assertApiKeys(value: unknown): asserts value is UserApiKeys {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error('Invalid API keys.');
+    throw new ApiError(400, 'Invalid API keys.');
   }
   for (const [keyType, keyValue] of Object.entries(value)) {
     if (!API_KEY_TYPES.includes(keyType as ApiKeyType) || typeof keyValue !== 'string') {
-      throw new Error('Invalid API keys.');
+      throw new ApiError(400, 'Invalid API keys.');
     }
   }
 }

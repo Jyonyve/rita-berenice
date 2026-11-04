@@ -28,6 +28,14 @@ export interface RetrievalTermAlias {
   englishTerm: string;
 }
 
+export const buildRetrievalQueryTexts = (
+  userInput: string,
+  translatedInput: string,
+  expandedQueries: string[],
+): string[] => [
+  ...new Set([userInput, translatedInput, ...expandedQueries].map((value) => value.trim()).filter(Boolean)),
+];
+
 const retrievalQuestionStopWords = new Set([
   '기억',
   '기억해',

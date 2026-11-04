@@ -9,34 +9,34 @@ import {
 
 test('buildCharacterPortraitUrls filters unrelated files and prefers current WebP portraits', () => {
   assert.deepEqual(
-    buildCharacterPortraitUrls('sample_character', [
-      'sample_character_0.webp',
-      'sample_character_0.avif',
-      'sample_character_1.png',
-      'sample_character_99.avif',
-      'sample_character_notes.txt',
+    buildCharacterPortraitUrls('sample_character_spinoff', [
+      'sample_character_spinoff_0.webp',
+      'sample_character_spinoff_0.avif',
+      'sample_character_spinoff_1.png',
+      'sample_character_spinoff_99.avif',
+      'sample_character_spinoff_notes.txt',
       'other_2.avif',
     ]),
     {
-      0: '/assets/character/sample_character/sample_character_0.webp',
-      1: '/assets/character/sample_character/sample_character_1.png',
+      0: '/assets/character/sample_character_spinoff/sample_character_spinoff_0.webp',
+      1: '/assets/character/sample_character_spinoff/sample_character_spinoff_1.png',
     },
   );
 });
 
 test('portrait and avatar discovery keep paired emotion assets separate', () => {
   const files = [
-    'sample_character_0.avif',
-    'sample_character_0_a.webp',
-    'sample_character_0_a.avif',
-    'sample_character_1_a.png',
+    'sample_character_spinoff_0.avif',
+    'sample_character_spinoff_0_a.webp',
+    'sample_character_spinoff_0_a.avif',
+    'sample_character_spinoff_1_a.png',
   ];
-  assert.deepEqual(buildCharacterPortraitUrls('sample_character', files), {
-    0: '/assets/character/sample_character/sample_character_0.avif',
+  assert.deepEqual(buildCharacterPortraitUrls('sample_character_spinoff', files), {
+    0: '/assets/character/sample_character_spinoff/sample_character_spinoff_0.avif',
   });
-  assert.deepEqual(buildCharacterAvatarUrls('sample_character', files), {
-    0: '/assets/character/sample_character/sample_character_0_a.webp',
-    1: '/assets/character/sample_character/sample_character_1_a.png',
+  assert.deepEqual(buildCharacterAvatarUrls('sample_character_spinoff', files), {
+    0: '/assets/character/sample_character_spinoff/sample_character_spinoff_0_a.webp',
+    1: '/assets/character/sample_character_spinoff/sample_character_spinoff_1_a.png',
   });
 });
 
@@ -48,11 +48,15 @@ test('buildCharacterPortraitUrls URL-encodes runtime path segments', () => {
 
 test('image discovery appends storage versions without changing deterministic object paths', () => {
   assert.deepEqual(
-    buildCharacterPortraitUrls('sample_character', ['sample_character_0.avif', 'sample_character_0.webp'], {
-      'sample_character_0.avif': 'etag-v2',
-      'sample_character_0.webp': 'webp-etag',
-    }),
-    { 0: '/assets/character/sample_character/sample_character_0.webp?v=webp-etag' },
+    buildCharacterPortraitUrls(
+      'sample_character_spinoff',
+      ['sample_character_spinoff_0.avif', 'sample_character_spinoff_0.webp'],
+      {
+        'sample_character_spinoff_0.avif': 'etag-v2',
+        'sample_character_spinoff_0.webp': 'webp-etag',
+      },
+    ),
+    { 0: '/assets/character/sample_character_spinoff/sample_character_spinoff_0.webp?v=webp-etag' },
   );
 });
 

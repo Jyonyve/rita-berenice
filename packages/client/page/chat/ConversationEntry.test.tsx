@@ -3,7 +3,6 @@ import test from 'node:test';
 import { renderToStaticMarkup, renderToString } from 'react-dom/server';
 import { CacheProvider } from '@emotion/react';
 import createCache from '@emotion/cache';
-import createEmotionServer from '@emotion/server/create-instance';
 import { CssBaseline, ThemeProvider } from '@mui/material';
 import { ConversationEntry } from './ConversationEntry.tsx';
 import { ConversationMessage } from './ConversationMessage.tsx';
@@ -130,10 +129,10 @@ test('preserves intentional line breaks without expanding structural list newlin
 
 test('renders messenger cards on opposite sides with the supplied avatars', () => {
   const userMarkup = renderToStaticMarkup(
-    <ConversationMessage message={message('user', 'Noel')} role="user" avatarUrl="/profile.webp" />,
+    <ConversationMessage message={message('user', 'Sample User')} role="user" avatarUrl="/profile.webp" />,
   );
   const npcMarkup = renderToStaticMarkup(
-    <ConversationMessage message={message('assistant', 'Ari')} role="assistant" avatarUrl="/npc.webp" />,
+    <ConversationMessage message={message('assistant', 'Sample Character')} role="assistant" avatarUrl="/npc.webp" />,
   );
 
   assert.match(userMarkup, /data-chat-side="user"/);
@@ -143,6 +142,24 @@ test('renders messenger cards on opposite sides with the supplied avatars', () =
   assert.match(npcMarkup, /data-chat-side="npc"/);
   assert.match(npcMarkup, /flex-direction:row/);
   assert.match(npcMarkup, /src="\/npc.webp"/);
+});
+
+test('conversation cards display-close an open action only for length-limited responses', () => {
+  const truncated = {
+    ...message('assistant', 'Sample Character'),
+    generationStatus: 'length_limited' as const,
+    entries: [{ type: 'dialogue' as const, prompt: 'Before *unfinished narrative' }],
+  };
+  const truncatedMarkup = renderToStaticMarkup(
+    <ConversationMessage message={truncated} role="assistant" avatarUrl="/npc.webp" />,
+  );
+  assert.match(truncatedMarkup, /class="[^"]*assistantAction[^"]*"/);
+  assert.match(truncatedMarkup, />unfinished narrative<\/p>/);
+
+  const ordinary = { ...truncated, generationStatus: 'complete' as const };
+  const ordinaryMarkup = renderToStaticMarkup(<ConversationMessage message={ordinary} role="assistant" />);
+  assert.doesNotMatch(ordinaryMarkup, /class="[^"]*assistantAction[^"]*"/);
+  assert.match(ordinaryMarkup, /\*unfinished narrative/);
 });
 
 test('shared glass effects separate hover and glow controls', () => {
@@ -186,7 +203,7 @@ test('chat text uses readable role colors in light mode and preserves dark color
   assert.equal(getChatTextColors('dark').assistantAction, '#FFC200');
 });
 
-test('chat entries scope role colors on the rendered element for SSR-safe theme changes', () => {
+test('chat entries scope role colors on the rendered element for CSR-safe theme changes', () => {
   const markup = renderToStaticMarkup(
     <ConversationEntry entry={{ type: 'dialogue', prompt: 'Readable text.' }} role="assistant" />,
   );
@@ -237,8 +254,11 @@ test('chat font size and weight settings win the cascade against Typography body
   // Typography root rule after them at equal specificity, and body1 (1rem/400) would
   // therefore override the session font settings. ConversationEntry must re-declare the
   // variables through sx so they land inside the Typography rule itself, after body1.
+  //
+  // CSR note: this previously used `@emotion/server` critical-CSS extraction. The
+  // dependency is gone with SSR; the same cascade intent is verified by reading
+  // the `<style data-emotion>` blocks Emotion renders into the markup instead.
   const cache = createCache({ key: 'mui' });
-  const { extractCriticalToChunks } = createEmotionServer(cache);
   const html = renderToString(
     <CacheProvider value={cache}>
       <ThemeProvider theme={getTheme('dark')}>
@@ -248,9 +268,12 @@ test('chat font size and weight settings win the cascade against Typography body
     </CacheProvider>,
   );
 
-  const css = extractCriticalToChunks(html)
-    .styles.map((chunk) => chunk.css)
-    .join('\n');
+  const styleBlockPattern = /<style data-emotion="[^"]*">([\s\S]*?)<\/style>/g;
+  let styleMatch: RegExpExecArray | null;
+  let css = '';
+  while ((styleMatch = styleBlockPattern.exec(html)) !== null) {
+    css += `${styleMatch[1]}\n`;
+  }
   const typographyRule = css
     .match(/\.mui-[^{]*-MuiTypography-root\{[^}]*\}/g)
     ?.find((rule) => rule.includes('font-size:1rem'));

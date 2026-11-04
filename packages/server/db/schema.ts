@@ -18,6 +18,7 @@ import {
   HistoryInfo,
   ProfileInfo,
   RecapInfo,
+  RelationshipObservation,
   SessionInfo,
   CharacterTermInfo,
   SessionTermInfo,
@@ -250,6 +251,111 @@ export const recaps = pgTable(
   (table) => [index('recaps_session_type_idx').on(table.sessionId, table.recapType)],
 );
 
+export const relationshipRecapPendingWindows = pgTable(
+  'relationship_recap_pending_windows',
+  {
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.sessionId, { onDelete: 'cascade' }),
+    userId: text('user_id').notNull(),
+    windowStart: integer('window_start').notNull(),
+    windowEnd: integer('window_end').notNull(),
+    generation: integer('generation').notNull().default(0),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.sessionId, table.windowStart] }),
+    index('relationship_recap_pending_scope_idx').on(table.sessionId, table.userId, table.windowStart),
+    check('relationship_recap_pending_window_check', sql`${table.windowEnd} = ${table.windowStart} + 3`),
+  ],
+);
+
+export const relationshipRecapStates = pgTable(
+  'relationship_recap_states',
+  {
+    sessionId: text('session_id')
+      .primaryKey()
+      .references(() => sessions.sessionId, { onDelete: 'cascade' }),
+    userId: text('user_id').notNull(),
+    generation: integer('generation').notNull().default(0),
+    pendingFrom: integer('pending_from'),
+    pendingThrough: integer('pending_through'),
+    completedThrough: integer('completed_through').notNull().default(-1),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'string' }).notNull(),
+  },
+  (table) => [index('relationship_recap_states_pending_idx').on(table.pendingFrom)],
+);
+
+export const relationshipRecapAssessments = pgTable(
+  'relationship_recap_assessments',
+  {
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.sessionId, { onDelete: 'cascade' }),
+    userId: text('user_id').notNull(),
+    windowStart: integer('window_start').notNull(),
+    windowEnd: integer('window_end').notNull(),
+    sourceTurnStart: integer('source_turn_start').notNull(),
+    sourceTurnEnd: integer('source_turn_end').notNull(),
+    sourceHash: text('source_hash').notNull(),
+    assessmentVersion: integer('assessment_version').notNull(),
+    // The chronological queue still fences normal conversation work with this generation.
+    generation: integer('generation').notNull().default(0),
+    revision: integer('revision').notNull().default(1),
+    previousRecapId: text('previous_recap_id'),
+    previousRecapUpdatedAt: timestamp('previous_recap_updated_at', { withTimezone: true, mode: 'string' }),
+    previousRecapHash: text('previous_recap_hash'),
+    previousObservationHash: text('previous_observation_hash'),
+    observation: jsonb('observation').$type<RelationshipObservation | null>(),
+    legacyContract: jsonb('legacy_contract'),
+    outcome: text('outcome').notNull(),
+    recapId: text('recap_id'),
+    completedAt: timestamp('completed_at', { withTimezone: true, mode: 'string' }).notNull(),
+    invalidatedAt: timestamp('invalidated_at', { withTimezone: true, mode: 'string' }),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.sessionId, table.windowStart] }),
+    index('relationship_recap_assessment_scope_idx').on(table.sessionId, table.userId, table.windowStart),
+    check(
+      'relationship_recap_assessment_window_check',
+      sql`${table.assessmentVersion} = 0 or (${table.windowStart} >= 0 and ${table.windowStart} % 4 = 0 and ${table.windowEnd} = ${table.windowStart} + 3 and ${table.sourceTurnStart} >= 0 and ${table.sourceTurnStart} <= ${table.windowStart} and ${table.sourceTurnEnd} = ${table.windowEnd} and ${table.revision} > 0)`,
+    ),
+    check(
+      'relationship_recap_assessment_outcome_check',
+      sql`(${table.outcome} = 'changed' and ${table.recapId} is not null)
+        or (${table.outcome} in ('unchanged', 'uncertain', 'no_signal') and ${table.recapId} is null)`,
+    ),
+  ],
+);
+
+/** A local edit intent is committed with the original source write, before enrichment. */
+export const recapEditIntents = pgTable(
+  'recap_edit_intents',
+  {
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.sessionId, { onDelete: 'cascade' }),
+    userId: text('user_id').notNull(),
+    windowStart: integer('window_start').notNull(),
+    windowEnd: integer('window_end').notNull(),
+    revision: integer('revision').notNull().default(1),
+    purpose: text('purpose').notNull().default('local_edit'),
+    editedSources: jsonb('edited_sources').$type<Record<string, string>>().notNull(),
+    status: text('status').notNull().default('awaiting_finalization'),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.sessionId, table.windowStart] }),
+    check(
+      'recap_edit_window_check',
+      sql`${table.windowStart} >= 0 and ${table.windowStart} % 4 = 0 and ${table.windowEnd} = ${table.windowStart} + 3`,
+    ),
+    check('recap_edit_revision_check', sql`${table.revision} > 0`),
+  ],
+);
+
 export const recapModelBudgets = pgTable(
   'recap_model_budgets',
   {
@@ -350,6 +456,84 @@ export const finalizationJobs = pgTable(
   ],
 );
 
+/** Durable ancillary work. Payloads contain source data, never provider credentials. */
+export const backgroundJobs = pgTable(
+  'background_jobs',
+  {
+    jobId: text('job_id').primaryKey(),
+    kind: text('kind').notNull(),
+    input: jsonb('input').notNull(),
+    status: text('status').notNull().default('queued'),
+    attempts: integer('attempts').notNull().default(0),
+    result: jsonb('result'),
+    error: text('error'),
+    leaseToken: text('lease_token'),
+    leaseUntil: timestamp('lease_until', { withTimezone: true, mode: 'string' }),
+    ...timestamps,
+  },
+  (table) => [index('background_jobs_claim_idx').on(table.kind, table.status, table.leaseUntil)],
+);
+
+/** Durable, owner-scoped document generation batch metadata. Request snapshots are private evidence. */
+export const documentBatchJobs = pgTable(
+  'document_batch_jobs',
+  {
+    batchId: text('batch_id').primaryKey(),
+    userId: text('user_id').notNull(),
+    sessionId: text('session_id').notNull(),
+    operation: text('operation').notNull(),
+    platform: text('platform').notNull(),
+    provider: text('provider').notNull(),
+    model: text('model').notNull(),
+    status: text('status').notNull(),
+    clientRequestId: text('client_request_id').notNull(),
+    externalBatchId: text('external_batch_id'),
+    submitIntentAt: timestamp('submit_intent_at', { withTimezone: true, mode: 'string' }),
+    workerSequence: integer('worker_sequence').notNull().default(0),
+    nextPollAt: timestamp('next_poll_at', { withTimezone: true, mode: 'string' }),
+    retryDisposition: text('retry_disposition').notNull().default('none'),
+    failureKind: text('failure_kind').notNull().default('none'),
+    notificationAcknowledgedAt: timestamp('notification_acknowledged_at', { withTimezone: true, mode: 'string' }),
+    terminalAt: timestamp('terminal_at', { withTimezone: true, mode: 'string' }),
+    errorSummary: text('error_summary'),
+    modelSnapshot: jsonb('model_snapshot').notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex('document_batch_jobs_user_request_unique').on(table.userId, table.clientRequestId),
+    index('document_batch_jobs_owner_created_idx').on(table.userId, table.createdAt),
+    index('document_batch_jobs_pending_idx').on(table.status, table.updatedAt),
+  ],
+);
+
+/** One item row per provider request, keyed independently of provider result ordering. */
+export const documentBatchItems = pgTable(
+  'document_batch_items',
+  {
+    itemId: text('item_id').primaryKey(),
+    batchId: text('batch_id')
+      .notNull()
+      .references(() => documentBatchJobs.batchId, { onDelete: 'cascade' }),
+    status: text('status').notNull().default('queued'),
+    promptSnapshot: jsonb('prompt_snapshot').notNull(),
+    schemaSnapshot: jsonb('schema_snapshot').notNull(),
+    inputSnapshot: jsonb('input_snapshot').notNull(),
+    sourceRefsSnapshot: jsonb('source_refs_snapshot').notNull(),
+    originalDocumentId: text('original_document_id'),
+    originalRevision: integer('original_revision'),
+    providerResult: jsonb('provider_result'),
+    rawOutput: text('raw_output'),
+    errorSummary: text('error_summary'),
+    failureKind: text('failure_kind').notNull().default('none'),
+    appliedDocumentId: text('applied_document_id'),
+    ...timestamps,
+  },
+  (table) => [
+    index('document_batch_items_parent_idx').on(table.batchId),
+    uniqueIndex('document_batch_items_parent_item_unique').on(table.batchId, table.itemId),
+  ],
+);
+
 export const memoryEmbeddings = pgTable(
   'memory_embeddings',
   {
@@ -364,7 +548,14 @@ export const memoryEmbeddings = pgTable(
     contentHash: text('content_hash').notNull(),
     embeddingModel: text('embedding_model').notNull(),
     embeddingVersion: integer('embedding_version').notNull().default(1),
-    embedding: vector('embedding', { dimensions: 1536 }).notNull(),
+    // Native 3072-dimension output of text-embedding-3-large, stored as float32 `vector`.
+    //
+    // pgvector refuses to build an HNSW or IVFFlat index on a `vector` column above 2000
+    // dimensions ("column cannot have more than 2000 dimensions for hnsw index", verified on
+    // pgvector 0.8.x and confirmed for production's 0.8.0), so the index below is built over a
+    // halfvec *expression* on the same column. That keeps full float32 precision at rest and still
+    // gives an ANN index; the search query must use the identical expression to reach it.
+    embedding: vector('embedding', { dimensions: 3072 }).notNull(),
     metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
     active: boolean('active').notNull().default(true),
     ...timestamps,
@@ -373,7 +564,12 @@ export const memoryEmbeddings = pgTable(
     index('memory_embeddings_source_idx').on(table.sourceType, table.sourceId),
     index('memory_embeddings_session_idx').on(table.sessionId),
     index('memory_embeddings_character_idx').on(table.characterId),
-    index('memory_embeddings_hnsw_idx').using('hnsw', table.embedding.op('vector_cosine_ops')),
+    // Expression index: float32 storage, halfvec index. Retrieval orders by
+    // `embedding::halfvec(3072) <=> $1::halfvec(3072)`, which is the only form that uses this index;
+    // an uncast comparison falls back to a sequential scan.
+    // The literal 3072 must stay in step with `EMBEDDING_DIMENSIONS` in the embedding service and
+    // with the column's own `dimensions`; a schema test asserts all three agree.
+    index('memory_embeddings_hnsw_idx').using('hnsw', sql`(${table.embedding}::halfvec(3072)) halfvec_cosine_ops`),
   ],
 );
 
@@ -390,9 +586,14 @@ export type DatabaseSchema = {
   loreCharacterLinks: typeof loreCharacterLinks;
   histories: typeof histories;
   recaps: typeof recaps;
+  relationshipRecapPendingWindows: typeof relationshipRecapPendingWindows;
+  relationshipRecapStates: typeof relationshipRecapStates;
+  relationshipRecapAssessments: typeof relationshipRecapAssessments;
+  recapEditIntents: typeof recapEditIntents;
   recapModelBudgets: typeof recapModelBudgets;
   documents: typeof documents;
   terms: typeof terms;
   finalizationJobs: typeof finalizationJobs;
   memoryEmbeddings: typeof memoryEmbeddings;
+  backgroundJobs: typeof backgroundJobs;
 };

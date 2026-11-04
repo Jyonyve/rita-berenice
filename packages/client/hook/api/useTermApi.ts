@@ -1,4 +1,4 @@
-// src/client/hooks/useGlossaryApi.ts
+// src/client/hook/api/useTermApi.ts
 
 import { useQueryClient, useMutation, useQuery } from '@tanstack/react-query';
 import { apiClient, genApiUrl } from '../../util/clientApiHelpers.js';
@@ -10,10 +10,15 @@ import {
   CharacterTermCdo,
   CharacterTermInfo,
   TermType,
+  type ApplyTermChangeRequest,
+  type CharacterTermAudit,
+  type TermChangeApplyResult,
+  type TermChangePreview,
+  type TermChangeRequest,
 } from '@rita-berenice/shared/domain';
 
 /**
- * A client-side hook for interacting with the GLOSSARY (TERM) API endpoints.
+ * A client-side hook for interacting with the canonical term API endpoints.
  */
 export const useTermApi = () => {
   const MODULE_NAME = MODULE_NAMES.TERM;
@@ -150,7 +155,7 @@ export const useTermApi = () => {
   // --- QUERIES ---
 
   const getTermByKorean = (id: string, koreanTerm: string, type: TermType) =>
-    useQuery<TermResponse | null, Error>({
+    useQuery<TermResponse, Error>({
       queryKey:
         type === 'session'
           ? ['sessionTerms', 'detail', 'getTermByKorean', id, koreanTerm]
@@ -165,7 +170,7 @@ export const useTermApi = () => {
     });
 
   const getTermsBySessionId = (sessionId: string) =>
-    useQuery<TermResponse | null, Error>({
+    useQuery<TermResponse, Error>({
       queryKey: ['sessionTerms', 'list', 'getTermsBySessionId', sessionId], // Session terms hierarchy
       queryFn: async () => {
         const url = genApiUrl(MODULE_NAME, 'getTermsBySessionId', [sessionId]);
@@ -176,7 +181,7 @@ export const useTermApi = () => {
     });
 
   const getTermsByCharacterId = (characterId: string) =>
-    useQuery<TermResponse | null, Error>({
+    useQuery<TermResponse, Error>({
       queryKey: ['characterTerms', 'list', 'getTermsByCharacterId', characterId], // Character terms hierarchy
       queryFn: async () => {
         const url = genApiUrl(MODULE_NAME, 'getTermsByCharacterId', [characterId]);
@@ -185,6 +190,55 @@ export const useTermApi = () => {
       },
       enabled: !!characterId,
     });
+
+  // --- CANONICAL TERM MANAGEMENT ---
+
+  /**
+   * The read-only inventory the term manager screen lists: the canonical spellings a character
+   * stores per Korean term, plus any noncanonical spelling its generated data still contains.
+   */
+  const getTermInventory = (characterId: string) =>
+    useQuery<CharacterTermAudit, Error>({
+      queryKey: ['terms', 'inventory', characterId],
+      queryFn: async () => {
+        const url = genApiUrl(MODULE_NAME, 'getTermInventory', [characterId]);
+        const response = await apiClient.get<CharacterTermAudit>(url);
+        return response.data;
+      },
+      enabled: !!characterId,
+    });
+
+  /**
+   * Plans a term change and returns the grouped preview. The server never writes here, so the screen
+   * can show a plan, let it go stale, and re-plan as often as the reviewer likes.
+   */
+  const previewTermChange = useMutation<TermChangePreview, Error, TermChangeRequest>({
+    mutationFn: async (request) => {
+      const url = genApiUrl(MODULE_NAME, 'previewTermChange');
+      const response = await apiClient.post<TermChangePreview>(url, request);
+      return response.data;
+    },
+  });
+
+  /**
+   * Applies a reviewed plan. The request echoes the plan digest the reviewer saw, so a plan that
+   * went stale in between is rejected by the server instead of being applied blindly.
+   */
+  const applyTermChange = useMutation<TermChangeApplyResult, Error, ApplyTermChangeRequest>({
+    mutationFn: async (request) => {
+      const url = genApiUrl(MODULE_NAME, 'applyTermChange');
+      const response = await apiClient.post<TermChangeApplyResult>(url, request);
+      return response.data;
+    },
+    onSuccess: async (_result, request) => {
+      // The canonical term changed, so every cached term read for this character is now stale.
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['terms', 'inventory', request.characterId] }),
+        queryClient.invalidateQueries({ queryKey: ['characterTerms'] }),
+        queryClient.invalidateQueries({ queryKey: ['sessionTerms'] }),
+      ]);
+    },
+  });
 
   return {
     storeSessionTerm: storeSessionTerm.mutateAsync,
@@ -197,5 +251,10 @@ export const useTermApi = () => {
     ensureAndGetTermsForPrompt: ensureAndGetTermsForPrompt.mutateAsync,
     clearSessionCache: clearSessionCache.mutateAsync,
     clearCharacterCache: clearCharacterCache.mutateAsync,
+    getTermInventory,
+    previewTermChange: previewTermChange.mutateAsync,
+    isPreviewingTermChange: previewTermChange.isPending,
+    applyTermChange: applyTermChange.mutateAsync,
+    isApplyingTermChange: applyTermChange.isPending,
   };
 };

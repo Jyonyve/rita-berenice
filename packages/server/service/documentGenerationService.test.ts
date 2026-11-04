@@ -5,6 +5,10 @@ import { documentDraftRewriteSchema, generatedDocumentDraftCreateSchema } from '
 import {
   buildDocumentSourceRefs,
   generatedDocumentSchema,
+  resolveGeneratedDocumentAttribution,
+  DEFAULT_DOCUMENT_ISSUER,
+  DEFAULT_DOCUMENT_VIEWPOINT,
+  DEFAULT_DOCUMENT_ATTRIBUTION_INSTRUCTION,
   resolveDocumentGroundingMode,
 } from './documentGenerationService.js';
 
@@ -35,7 +39,7 @@ test('document generation schema requires nullable metadata for strict structure
     issuer: null,
     viewpoint: null,
     claimMode: 'rumor',
-    eventKey: 'observatory-incident-2',
+    eventKey: 'sample_setting-incident-2',
     timelineOrder: 42,
     inWorldTime: null,
     includesInventedDetails: true,
@@ -52,6 +56,54 @@ test('document generation schema requires nullable metadata for strict structure
   );
 });
 
+test('document generation defaults unspecified attribution to the literal system value', () => {
+  const base = generatedDocumentSchema.parse({
+    title: 'Report',
+    body: 'Body',
+    documentKind: null,
+    issuer: null,
+    viewpoint: null,
+    claimMode: 'report',
+    eventKey: null,
+    timelineOrder: null,
+    inWorldTime: null,
+    includesInventedDetails: false,
+  });
+  const resolved = resolveGeneratedDocumentAttribution(base);
+  assert.equal(DEFAULT_DOCUMENT_ISSUER, '시스템');
+  assert.equal(DEFAULT_DOCUMENT_VIEWPOINT, '시스템');
+  assert.equal(resolved.issuer, DEFAULT_DOCUMENT_ISSUER);
+  assert.equal(resolved.viewpoint, DEFAULT_DOCUMENT_VIEWPOINT);
+});
+
+test('document generation prompt semantics keep the default external and omniscient', () => {
+  assert.equal(DEFAULT_DOCUMENT_ISSUER, '시스템');
+  assert.equal(DEFAULT_DOCUMENT_VIEWPOINT, '시스템');
+  assert.notEqual(DEFAULT_DOCUMENT_ISSUER, '전지적 외부 시스템');
+  assert.match(DEFAULT_DOCUMENT_ATTRIBUTION_INSTRUCTION, /literal "시스템" for both fields/);
+  assert.match(DEFAULT_DOCUMENT_ATTRIBUTION_INSTRUCTION, /omniscient external system author and viewpoint/);
+  assert.match(DEFAULT_DOCUMENT_ATTRIBUTION_INSTRUCTION, /never an in-world character, institution, or narrator/);
+  assert.match(DEFAULT_DOCUMENT_ATTRIBUTION_INSTRUCTION, /Explicit user-provided issuer or viewpoint is authoritative/);
+});
+
+test('document generation preserves explicitly specified attribution', () => {
+  const base = generatedDocumentSchema.parse({
+    title: 'Report',
+    body: 'Body',
+    documentKind: null,
+    issuer: 'Sample Setting',
+    viewpoint: 'Duty observer',
+    claimMode: 'report',
+    eventKey: null,
+    timelineOrder: null,
+    inWorldTime: null,
+    includesInventedDetails: false,
+  });
+  const resolved = resolveGeneratedDocumentAttribution(base);
+  assert.equal(resolved.issuer, 'Sample Setting');
+  assert.equal(resolved.viewpoint, 'Duty observer');
+});
+
 test('document generation request requires the RAG intent before generation', () => {
   assert.equal(
     generatedDocumentDraftCreateSchema.parse({
@@ -59,6 +111,7 @@ test('document generation request requires the RAG intent before generation', ()
       requestText: 'Create a report.',
       modelName: 'model-1',
       retrievalEnabled: true,
+      clientRequestId: '00000000-0000-4000-8000-000000000010',
     }).retrievalEnabled,
     true,
   );
@@ -76,6 +129,7 @@ test('document rewrite request requires edit instruction, model, and expected re
     editInstruction: 'Make it sound like an SCP containment note.',
     modelName: 'model-1',
     expectedRevision: 3,
+    clientRequestId: '00000000-0000-4000-8000-000000000011',
     retrievalEnabled: false,
     sessionId: 'forged-session',
   });
@@ -84,6 +138,7 @@ test('document rewrite request requires edit instruction, model, and expected re
     editInstruction: 'Make it sound like an SCP containment note.',
     modelName: 'model-1',
     expectedRevision: 3,
+    clientRequestId: '00000000-0000-4000-8000-000000000011',
   });
   assert.throws(() => documentDraftRewriteSchema.parse({ editInstruction: 'Make it shorter.', modelName: 'model-1' }));
 });

@@ -18,7 +18,7 @@ let toastIdCounter = 0; // ✅ Simple counter
 
 export const ToastProvider = ({ children }: { children: ReactNode }) => {
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const [currentToast, setCurrentToast] = useState<Toast | null>(null);
+  const [currentToast, setCurrentToast] = useState<Toast>();
   const [open, setOpen] = useState<boolean>(false);
 
   React.useEffect(() => {
@@ -42,7 +42,7 @@ export const ToastProvider = ({ children }: { children: ReactNode }) => {
     setOpen(false);
   };
 
-  const handleExited = () => setCurrentToast(null);
+  const handleExited = () => setCurrentToast(undefined);
 
   return (
     <ToastContext.Provider value={{ addToast }}>

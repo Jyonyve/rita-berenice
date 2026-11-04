@@ -18,7 +18,7 @@ import {
 } from '../util/authUtils.js';
 import { flowLogger, serializeError } from '../util/jsonlLogger.js';
 import { ensureImageStorageDirectory } from '../util/imageStorageUtils.js';
-import { buildCharacterGlossarySource, characterGlossaryJobService } from '../service/characterGlossaryJobService.js';
+import { buildCharacterTermScanSource, characterTermScanJobService } from '../service/characterTermScanJobService.js';
 
 const router: Router = express.Router();
 const collectionType = RESOURCES.CHARACTER;
@@ -34,7 +34,7 @@ router.get(
   verifySession(),
   asyncHandler(async (req: Request, res: Response): Promise<void> => {
     const viewerUserId = getSessionUserId(req);
-    const response = await characterStore.getAllCharacters();
+    const response = await characterStore.getAllCharacters(viewerUserId);
     res.status(200).json(filterCharacterResponseByViewer(response, viewerUserId));
   }),
 );
@@ -76,7 +76,7 @@ router.get(
     const { showName } = req.params;
 
     const viewerUserId = getSessionUserId(req);
-    const response = await characterStore.getCharactersByShowName(showName);
+    const response = await characterStore.getCharactersByShowName(showName, viewerUserId);
     res.status(200).json(filterCharacterResponseByViewer(response, viewerUserId));
   }),
 );
@@ -131,17 +131,17 @@ router.post(
     characterInfo.userId = getSessionUserId(req);
 
     const response = await characterStore.storeCharacter(characterInfo);
-    const sourceText = buildCharacterGlossarySource(characterInfo);
+    const sourceText = buildCharacterTermScanSource(characterInfo);
     if (sourceText) {
-      const glossaryJob = characterGlossaryJobService.enqueue({
+      const termScanJob = await characterTermScanJobService.enqueue({
         characterId: characterInfo.characterId,
         userId: characterInfo.userId,
         sourceText,
       });
-      flowLogger.info('character.routes', 'characterGlossary.queued', {
+      flowLogger.info('character.routes', 'characterTermScan.queued', {
         characterId: characterInfo.characterId,
-        jobId: glossaryJob.jobId,
-        status: glossaryJob.status,
+        jobId: termScanJob.jobId,
+        status: termScanJob.status,
         sourceLength: sourceText.length,
       });
     }

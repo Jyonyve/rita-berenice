@@ -1,9 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { LoreInfo, RecapInfo } from '@rita-berenice/shared/domain';
-import { filterLoreByScope, sortSessionSummaries, syncEditingLoreRetrievalPreference } from './loreScope.js';
+import { LoreInfo } from '@rita-berenice/shared/domain';
+import { formatSummaryTurnScope, filterLoreByScope, syncEditingLoreRetrievalPreference } from './loreScope.js';
 
 const lore = (loreId: string, sessionId?: string) => ({ loreId, sessionId }) as LoreInfo;
+
+test('relationship summary labels distinguish state time from the evaluation window', () => {
+  const labels = { stateAt: '상태 시점 (턴)', evaluation: '평가 범위', turns: '대화 범위' };
+  assert.equal(
+    formatSummaryTurnScope({ type: 'relationship', turnStart: 16, turnEnd: 19 }, labels),
+    '상태 시점 (턴) 19 · 평가 범위 16–19',
+  );
+  assert.equal(formatSummaryTurnScope({ type: 'recap', turnStart: 16, turnEnd: 19 }, labels), '대화 범위 16–19');
+});
 
 test('character lore scope excludes every session-scoped entry', () => {
   assert.deepEqual(
@@ -18,22 +27,6 @@ test('session lore scope includes only the exact session', () => {
       (item) => item.loreId,
     ),
     ['session-a'],
-  );
-});
-
-test('session summaries are presented in chronological turn order without mutating query results', () => {
-  const later = { recapId: 'later', turnStart: 21, turnEnd: 30 } as RecapInfo;
-  const earlier = { recapId: 'earlier', turnStart: 1, turnEnd: 10 } as RecapInfo;
-  const sameStartLonger = { recapId: 'same-start-longer', turnStart: 1, turnEnd: 20 } as RecapInfo;
-  const source = [later, sameStartLonger, earlier];
-
-  assert.deepEqual(
-    sortSessionSummaries(source).map((summary) => summary.recapId),
-    ['earlier', 'same-start-longer', 'later'],
-  );
-  assert.deepEqual(
-    source.map((summary) => summary.recapId),
-    ['later', 'same-start-longer', 'earlier'],
   );
 });
 

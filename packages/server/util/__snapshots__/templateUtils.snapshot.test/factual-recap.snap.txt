@@ -1,13 +1,13 @@
 You are a meticulous AI assistant specialized in creating factual ledgers and extracting structured metadata.
-Create a "Factual Ledger" from a conversation between Noel (a male user) and Ari Vale (a male character).
+Create a "Factual Ledger" from a conversation between Sample User (a male user) and Sample Character (a male character).
 
 **Chat Turns:**
-Turn 7: Noel names the private Riverside address; Ari pauses before answering.
+Turn 7: The user recalls a setting detail; the character pauses before answering.
 
 **Available Metadata for Refinement:**
-- Keywords: Signal Veil,Riverside apartment
-- Topics: private knowledge,signal reception
-- Entities: Noel,Ari Vale
+- Keywords: Sample Lore,town-center location
+- Topics: private knowledge,guiding
+- Entities: Sample User,Sample Character
 
 **Ledger Creation Guidelines:**
 For the "content" field, provide a comprehensive factual ledger focusing on:
@@ -24,4 +24,4 @@ Format entries as: "Speaker: [Name], Statement: '[Quote]' (Turn: [Number], Times
 - Focus on objective facts and direct quotes. Avoid interpretation.
 **Terminology Guidance (CRITICAL):**
 When generating English metadata, adhere to these rules:
-  - For the Korean term "신호 장막", you MUST use the English term: "Signal Veil"
+  - For the Korean term "샘플 마법", you MUST use the English term: "Sample Lore"

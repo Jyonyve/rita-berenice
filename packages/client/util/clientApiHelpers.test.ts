@@ -1,8 +1,16 @@
+import { isBundledPublicAsset } from '../publicAssetPolicy.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
+import Session from 'supertokens-web-js/recipe/session/index.js';
 import { ApiError } from '@rita-berenice/shared/domain';
-import { getClientErrorMessage, installSessionInterceptors } from './clientApiHelpers.js';
+import { RITA_CORRELATION_HEADER } from '@rita-berenice/shared/config';
+import {
+  getClientErrorMessage,
+  installSessionInterceptors,
+  consumeNdjsonStream,
+  type ApiRequestConfig,
+} from './clientApiHelpers.js';
 
 const successResponse = (config: InternalAxiosRequestConfig) => ({
   data: { ok: true },
@@ -34,6 +42,38 @@ test('session interceptors authenticate the first API request', async () => {
     });
 
     assert.equal(authorization, 'Bearer initial-token');
+  } finally {
+    removeInterceptors();
+  }
+});
+
+test('a suppressed 404 keeps the Axios data field and uses null for its empty payload', async () => {
+  const client = axios.create();
+  const removeInterceptors = installSessionInterceptors(
+    client,
+    {
+      doesSessionExist: async () => false,
+      getAccessToken: async () => undefined,
+      attemptRefreshingSession: async () => false,
+    },
+    () => undefined,
+  );
+
+  try {
+    const response = await client.get('/user/me', {
+      _suppress404Error: true,
+      adapter: async (config) => {
+        throw new AxiosError('Not found', AxiosError.ERR_BAD_REQUEST, config, undefined, {
+          data: {},
+          status: 404,
+          statusText: 'Not Found',
+          headers: {},
+          config,
+        });
+      },
+    } as ApiRequestConfig);
+    assert.equal('data' in response, true);
+    assert.equal(response.data, null);
   } finally {
     removeInterceptors();
   }
@@ -123,4 +163,100 @@ test('client error messages never expose an internal API message', () => {
 
 test('client error messages use the supplied fallback for unexpected errors', () => {
   assert.equal(getClientErrorMessage(new Error('Sensitive implementation detail.'), 'Save failed.'), 'Save failed.');
+});
+
+test('stream requests send the correlation header and report the echoed value', async (t) => {
+  t.mock.method(Session, 'doesSessionExist', async () => false);
+  const seenHeaders: Record<string, string> = {};
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: unknown, init: { headers: HeadersInit }) => {
+    new Headers(init.headers).forEach((value, key) => {
+      seenHeaders[key] = value;
+    });
+    return new Response('{"type":"status","stage":"retrieving"}\n{"type":"complete","data":null}\n', {
+      status: 200,
+      headers: { [RITA_CORRELATION_HEADER]: 'echo-123', 'Content-Type': 'application/x-ndjson' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const events: unknown[] = [];
+    const result = await consumeNdjsonStream(
+      '/orchestration/receive-bot-response-stream',
+      { hello: 1 },
+      (event: unknown) => events.push(event),
+      undefined,
+      { correlationId: 'client-456' },
+    );
+
+    assert.equal(seenHeaders[RITA_CORRELATION_HEADER], 'client-456');
+    assert.equal(result.correlationId, 'echo-123');
+    assert.equal(events.length, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('first-chunk timing fires on first bytes before the first parsed event', async (t) => {
+  t.mock.method(Session, 'doesSessionExist', async () => false);
+  const encoder = new TextEncoder();
+  const networkChunks: Uint8Array[] = [
+    new Uint8Array(0),
+    encoder.encode('{"type":"status","stage":"ret'),
+    encoder.encode('rieving"}\n{"type":"delta","text":"hi"}\n'),
+  ];
+  let pullIndex = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (pullIndex < networkChunks.length) controller.enqueue(networkChunks[pullIndex++]!);
+      else controller.close();
+    },
+  });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(stream, {
+      status: 200,
+      headers: { [RITA_CORRELATION_HEADER]: 'echo-1' },
+    })) as typeof fetch;
+
+  try {
+    const order: string[] = [];
+    const events: unknown[] = [];
+    await consumeNdjsonStream(
+      '/orchestration/receive-bot-response-stream',
+      {},
+      (event: unknown) => {
+        order.push('event');
+        events.push(event);
+      },
+      undefined,
+      { correlationId: 'chunk-1', onFirstChunk: () => order.push('chunk') },
+    );
+
+    // The empty keep-alive read is ignored; the incomplete first chunk marks the
+    // byte boundary before line parsing yields any event.
+    assert.deepEqual(order, ['chunk', 'event', 'event']);
+    assert.equal(events.length, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('static output excludes originals and runtime uploads while preserving default avatars', () => {
+  for (const path of [
+    'temp_image/source.jpg',
+    'assets/character/private/private_0.webp',
+    'assets/profile/profile/avatar.webp',
+    'assets/user/owner/avatar.webp',
+  ]) {
+    assert.equal(isBundledPublicAsset(path), false);
+  }
+  for (const path of [
+    'assets/character/new_character.webp',
+    'assets/user/new_user.webp',
+    'favicon.ico',
+    'fonts/font.woff2',
+  ]) {
+    assert.equal(isBundledPublicAsset(path), true);
+  }
 });

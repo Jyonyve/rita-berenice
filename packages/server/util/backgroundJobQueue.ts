@@ -99,6 +99,10 @@ export class BackgroundJobQueue<TInput, TResult> {
     return job ? this.toSnapshot(job) : undefined;
   }
 
+  forget(jobId: string): void {
+    this.jobs.delete(jobId);
+  }
+
   private scheduleProcessing(): void {
     if (this.processing) return;
     this.processing = true;
@@ -121,6 +125,7 @@ export class BackgroundJobQueue<TInput, TResult> {
 
   private async runJob(job: BackgroundJob<TInput, TResult>): Promise<void> {
     while (job.attempts < job.maxAttempts) {
+      if (this.jobs.get(job.jobId) !== job) return;
       job.status = job.attempts === 0 ? 'running' : 'retrying';
       job.attempts += 1;
       job.updatedAt = new Date().toISOString();
@@ -130,11 +135,13 @@ export class BackgroundJobQueue<TInput, TResult> {
 
       try {
         job.result = await this.options.worker(job.input);
+        if (this.jobs.get(job.jobId) !== job) return;
         job.status = 'completed';
         job.updatedAt = new Date().toISOString();
         await this.notifyChange(job);
         return;
       } catch (error) {
+        if (this.jobs.get(job.jobId) !== job) return;
         job.error = error instanceof Error ? error.message : 'Unknown background job error';
         job.errorMeta = this.options.readErrorMeta?.(error);
         job.updatedAt = new Date().toISOString();

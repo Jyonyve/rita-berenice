@@ -47,20 +47,22 @@ export const ScrollGlow: FC<ScrollGlowProps> = ({ showTop, showBottom, isScrolli
         '&::before': {
           // THE FIX: Position the element *outside* the top of the container.
           top: `-${glowOffset}`,
-          background: `linear-gradient(to bottom, ${solidBackgroundColor} 50%, ${alpha(
-            theme.palette.primary.light,
-            0.3,
-          )} 90%, transparent 100%)`,
+          background: `linear-gradient(to bottom, 
+                        ${solidBackgroundColor} 50%, 
+                        ${alpha(theme.palette.primary.light, 0.3)} 90%, 
+                        transparent 100%
+                    )`,
           opacity: 'var(--top-glow-opacity)',
         },
 
         '&::after': {
           // THE FIX: Position the element *outside* the bottom of the container.
           bottom: `-${glowOffset}`,
-          background: `linear-gradient(to top, ${solidBackgroundColor} 50%, ${alpha(
-            theme.palette.primary.light,
-            0.3,
-          )} 90%, transparent 100%)`,
+          background: `linear-gradient(to top, 
+                        ${solidBackgroundColor} 50%, 
+                        ${alpha(theme.palette.primary.light, 0.3)} 90%, 
+                        transparent 100%
+                    )`,
           opacity: 'var(--bottom-glow-opacity)',
         },
       }}

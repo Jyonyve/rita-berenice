@@ -11,16 +11,22 @@ import {
   TempChatTurn,
 } from '@rita-berenice/shared/domain';
 import { parseEntriesToConversation } from '../util/chatParseUtils.js';
+import { chatTurnToDocument } from '../util/documentUtils.js';
 import { loadRecentChatTurnsForPrompt, orderRecentChatTurnsForPrompt } from '../store/chatStore.js';
 import { getDatabase } from '../db/postgresClient.js';
 import {
+  assertRerollCandidateCurrent,
   continueTempResponse,
+  createGenerationFingerprint,
+  findGenerationResponse,
+  preserveGenerationRetryIdentity,
+  getContinueGrounding,
   mergeResponseContinuation,
   recallMemoriesPreservingRecentTurns,
   reconcileTempTurnRequest,
 } from './orchestrationService.js';
 
-const SESSION_ID = 'seoha_demo_session';
+const SESSION_ID = 'sample_demo_session';
 
 const buildTempTurn = (requestPrompts: string[]): TempChatTurn =>
   ({
@@ -69,6 +75,112 @@ test('a reroll reusing the same request is allowed', () => {
   assert.doesNotThrow(() => reconcileTempTurnRequest(tempTurn, asConversation(FIRST_QUESTION), 'reroll'));
 });
 
+test('reroll selects a matching request from a mixed Continue and edited-text candidate set', () => {
+  const tempTurn = buildTempTurn([FIRST_QUESTION]);
+  tempTurn.chatTurnSets.push({
+    setNo: 1,
+    request: { role: 'system', actionKind: 'continue', entries: [] } as any,
+    response: { entries: [{ type: 'dialogue', prompt: 'continued candidate' }] } as any,
+  });
+  assert.doesNotThrow(() => reconcileTempTurnRequest(tempTurn, '', 'reroll', undefined, 'continue'));
+  assert.doesNotThrow(() => reconcileTempTurnRequest(tempTurn, asConversation(FIRST_QUESTION), 'reroll'));
+  assert.throws(
+    () => reconcileTempTurnRequest(tempTurn, asConversation(SECOND_QUESTION), 'reroll'),
+    (error: unknown) => {
+      assert.ok(error instanceof ApiError);
+      assert.equal(error.status, 409);
+      return true;
+    },
+  );
+});
+
+test('reroll source, version, and candidate existence are fenced before generation', () => {
+  const tempTurn = buildTempTurn([FIRST_QUESTION]);
+  assert.equal(
+    assertRerollCandidateCurrent(tempTurn, {
+      intent: 'reroll',
+      sourceSetNo: 0,
+      expectedUpdatedAt: tempTurn.updatedAt,
+    }),
+    tempTurn.chatTurnSets[0],
+  );
+  for (const options of [
+    { intent: 'reroll' as const, sourceSetNo: 0, expectedUpdatedAt: '2026-08-25T00:00:00.000Z' },
+    { intent: 'reroll' as const, sourceSetNo: 5, expectedUpdatedAt: tempTurn.updatedAt },
+    { intent: 'reroll' as const, sourceSetNo: 0 },
+  ]) {
+    assert.throws(
+      () => assertRerollCandidateCurrent(tempTurn, options),
+      (error: unknown) => {
+        assert.ok(error instanceof ApiError);
+        assert.equal(error.status, 409);
+        return true;
+      },
+    );
+  }
+  assert.throws(
+    () =>
+      assertRerollCandidateCurrent(buildTempTurn([]), {
+        intent: 'reroll',
+        sourceSetNo: 0,
+        expectedUpdatedAt: '2026-08-24T00:00:00.000Z',
+      }),
+    (error: unknown) => error instanceof ApiError && error.status === 409,
+  );
+});
+
+test('a repeated stream correlation ID reuses the already generated candidate', () => {
+  const tempTurn = buildTempTurn([FIRST_QUESTION]);
+  tempTurn.chatTurnSets[0]!.response.generationId = 'stream-retry-1';
+  assert.equal(findGenerationResponse(tempTurn, 'stream-retry-1'), tempTurn.chatTurnSets[0]);
+  assert.equal(findGenerationResponse(tempTurn, 'stream-retry-2'), undefined);
+});
+
+test('a deliberate candidate edit invalidates its old streamed retry identity', () => {
+  const stored = buildTempTurn([FIRST_QUESTION]).chatTurnSets[0]!;
+  stored.response.generationId = 'stream-retry-1';
+  stored.response.generationFingerprint = 'opaque-fingerprint';
+  const unchanged = preserveGenerationRetryIdentity(stored, structuredClone(stored));
+  assert.equal(unchanged.generationId, 'stream-retry-1');
+  const edited = structuredClone(stored);
+  edited.request.entries[0]!.prompt = 'Edited request';
+  const saved = preserveGenerationRetryIdentity(stored, edited);
+  assert.equal(saved.generationId, undefined);
+  assert.equal(saved.generationFingerprint, undefined);
+});
+
+test('stream retry identity covers operation, request kind, memo, source candidate and model', () => {
+  const base = {
+    model: { platform: 'openrouter', provider: 'openrouter', model: 'model-a', temperature: 0.7, maxTokens: 4096 },
+    intent: 'reroll' as const,
+    sourceSetNo: 3,
+    editReroll: true,
+    requestEntries: [{ type: 'dialogue' as const, prompt: FIRST_QUESTION }],
+    memo: 'Keep the pacing brisk.',
+  };
+  const fingerprint = createGenerationFingerprint(base);
+  assert.equal(createGenerationFingerprint({ ...base, memo: '  Keep the pacing brisk.  ' }), fingerprint);
+  assert.notEqual(createGenerationFingerprint({ ...base, model: { ...base.model, model: 'model-b' } }), fingerprint);
+  assert.notEqual(createGenerationFingerprint({ ...base, model: { ...base.model, provider: 'direct' } }), fingerprint);
+  assert.notEqual(createGenerationFingerprint({ ...base, sourceSetNo: 2 }), fingerprint);
+  assert.notEqual(createGenerationFingerprint({ ...base, intent: 'new' }), fingerprint);
+  assert.notEqual(createGenerationFingerprint({ ...base, editReroll: false }), fingerprint);
+  assert.notEqual(
+    createGenerationFingerprint({ ...base, requestEntries: [{ type: 'action', prompt: FIRST_QUESTION }] }),
+    fingerprint,
+  );
+  assert.notEqual(createGenerationFingerprint({ ...base, actionKind: 'continue' }), fingerprint);
+  assert.notEqual(createGenerationFingerprint({ ...base, memo: 'Change the tone.' }), fingerprint);
+  assert.notEqual(
+    createGenerationFingerprint({ ...base, trackerPreset: { id: 'preset-a', version: '1' } }),
+    fingerprint,
+  );
+  assert.notEqual(
+    createGenerationFingerprint({ ...base, trackerPreset: { id: 'preset-a', version: '1' } }),
+    createGenerationFingerprint({ ...base, trackerPreset: { id: 'preset-b', version: '1' } }),
+  );
+});
+
 test('surrounding whitespace does not make a reroll look like a new message', () => {
   const tempTurn = buildTempTurn([FIRST_QUESTION]);
   assert.doesNotThrow(() => reconcileTempTurnRequest(tempTurn, `  ${asConversation(FIRST_QUESTION)}\n`, 'reroll'));
@@ -95,6 +207,39 @@ test('a matching new request reuses the saved turn after a lost stream completio
   assert.equal(reconcileTempTurnRequest(tempTurn, asConversation(FIRST_QUESTION), 'new', makeLogger()), 'reuse');
   assert.equal(tempTurn.chatTurnSets.length, 2);
   assert.equal(tempTurn.setCount, 2);
+});
+
+test('an inputless continue retries the same saved candidate without becoming a dialogue', () => {
+  const tempTurn = buildTempTurn([]);
+  tempTurn.chatTurnSets.push({
+    setNo: 0,
+    request: { role: 'system', actionKind: 'continue', entries: [] } as any,
+    response: { entries: [{ type: 'dialogue', prompt: '문이 열렸다.' }] } as any,
+  });
+  assert.equal(reconcileTempTurnRequest(tempTurn, '', 'new', undefined, 'continue'), 'reuse');
+});
+
+test('continue grounding uses the latest character response and configured first message as fallback', () => {
+  const previousTurns = [
+    { response: { entries: [{ type: 'dialogue', prompt: 'older scene' }] } },
+    { response: { entries: [{ type: 'action', prompt: 'latest finalized scene' }] } },
+  ] as unknown as ChatTurn[];
+  assert.deepEqual(getContinueGrounding(previousTurns, 'first message'), {
+    sceneQuery: 'latest finalized scene',
+    languageSample: 'latest finalized scene',
+  });
+  assert.deepEqual(getContinueGrounding([], '첫 장면'), { sceneQuery: '첫 장면', languageSample: '첫 장면' });
+  assert.deepEqual(getContinueGrounding([], ''), { sceneQuery: '', languageSample: '안녕하세요.' });
+});
+
+test('continue chat embedding text contains the generated scene without fabricated user text', () => {
+  const turn = {
+    request: { role: 'system', actionKind: 'continue', showName: 'Server action', entries: [] },
+    response: { showName: 'Sample Character', entries: [{ type: 'action', prompt: '그녀가 문을 열었다.' }] },
+  } as unknown as ChatTurn;
+  const document = chatTurnToDocument(turn);
+  assert.equal(document, 'Character (Sample Character): "그녀가 문을 열었다."');
+  assert.doesNotMatch(document, /User|Server action/);
 });
 
 test('a new message on an occupied turn resets the turn instead of appending a second request', () => {

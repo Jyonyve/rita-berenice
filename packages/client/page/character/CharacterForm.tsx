@@ -11,13 +11,16 @@ import {
   Chip,
   Stack,
   Avatar,
+  Accordion,
+  AccordionSummary,
+  AccordionDetails,
 } from '@mui/material';
 import { FC, useState, useRef, ChangeEvent, useEffect } from 'react';
 
 import { useForm, Controller } from 'react-hook-form';
 import CloudUpload from '@mui/icons-material/CloudUpload';
 import AutoStoriesOutlinedIcon from '@mui/icons-material/AutoStoriesOutlined';
-import { useCharacterApi, useLoreApi } from '../../hook/api/index.js';
+import { useCharacterApi, useLoreApi, useTermApi } from '../../hook/api/index.js';
 import { GlassButton, GlassCard, GlassPaper, GlassSelect } from '../../layout/component/glass/index.js';
 import { useToast } from '../../provider/ToastProvider.jsx';
 import { containerSpacing } from '../../style/index.js';
@@ -50,6 +53,7 @@ import { getClientErrorMessage } from '../../util/clientApiHelpers.js';
 import { runRetriableQueue } from '../../util/retriableQueue.js';
 import { getCharacterCropAspect, getCharacterCropOutputSize, type CharacterCropStage } from './characterImageCrop.js';
 import { LoreManagerDialog } from '../lore/LoreManagerDialog.js';
+import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 
 // 🎨 Constants
 const AUTO_SLIDE_DELAY = 100;
@@ -88,11 +92,13 @@ export const CharacterForm: FC<Props> = ({
   const { storeCharacter, uploadCharacterImage, createCharacterFolder, deleteCharacterImage, refreshCharacterImages } =
     useCharacterApi();
   const { storeLore } = useLoreApi();
+  const termApi = useTermApi();
+  const characterTermsQuery = termApi.getTermsByCharacterId(characterInfo?.characterId ?? '');
+  const [termDraft, setTermDraft] = useState({ koreanTerm: '', englishTerm: '' });
+  const [termEdits, setTermEdits] = useState<Record<string, { koreanTerm: string; englishTerm: string }>>({});
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const swiperRef = useRef<SwiperClass | null>(null);
-  const pendingCreateIdentityRef = useRef<Pick<CharacterInfo, 'characterId' | 'variant' | 'createdAt'> | undefined>(
-    undefined,
-  );
+  const swiperRef = useRef<SwiperClass>(undefined);
+  const pendingCreateIdentityRef = useRef<Pick<CharacterInfo, 'characterId' | 'variant' | 'createdAt'>>(undefined);
 
   const {
     control,
@@ -123,14 +129,14 @@ export const CharacterForm: FC<Props> = ({
   const [selectedEmotion, setSelectedEmotion] = useState<EmotionValue>(DEFAULT_EMOTION);
   const [cropModalOpen, setCropModalOpen] = useState(false);
   const [cropStage, setCropStage] = useState<CharacterCropStage>('portrait');
-  const [pendingImageFile, setPendingImageFile] = useState<File | null>(null);
+  const [pendingImageFile, setPendingImageFile] = useState<File>();
   const [pendingPortraitCrop, setPendingPortraitCrop] = useState<{
     file: File;
     previewUrl: string;
-  } | null>(null);
+  }>();
   const [modalImageUrl, setModalImageUrl] = useState<string>('');
-  const [lastUploadedEmotion, setLastUploadedEmotion] = useState<string | null>(null);
-  const [uploadProgress, setUploadProgress] = useState<{ completed: number; total: number } | null>(null);
+  const [lastUploadedEmotion, setLastUploadedEmotion] = useState<string>();
+  const [uploadProgress, setUploadProgress] = useState<{ completed: number; total: number }>();
   const [isLoreOpen, setIsLoreOpen] = useState(false);
 
   // 🎨 Helper Functions
@@ -159,7 +165,7 @@ export const CharacterForm: FC<Props> = ({
                 preview: url,
                 avatarPreview: avatarUrls?.[opt.emotionKey as EmotionKey],
               }
-            : null;
+            : undefined;
         })
         .filter(Boolean) as UploadedCharacterImage[];
       setUploadedCharacterImages(entries);
@@ -185,7 +191,7 @@ export const CharacterForm: FC<Props> = ({
       }, AUTO_SLIDE_DELAY);
     }
 
-    setLastUploadedEmotion(null);
+    setLastUploadedEmotion(undefined);
   }, [uploadedImages, lastUploadedEmotion]);
 
   useEffect(() => {
@@ -334,8 +340,8 @@ export const CharacterForm: FC<Props> = ({
       addToast('Failed to process image', 'error');
     } finally {
       if (cropStage === 'avatar') {
-        setPendingImageFile(null);
-        setPendingPortraitCrop(null);
+        setPendingImageFile(undefined);
+        setPendingPortraitCrop(undefined);
         setModalImageUrl('');
         setCropModalOpen(false);
         setCropStage('portrait');
@@ -347,8 +353,8 @@ export const CharacterForm: FC<Props> = ({
   const handleModalClose = () => {
     cleanupBlobUrl(pendingPortraitCrop?.previewUrl);
     setCropModalOpen(false);
-    setPendingImageFile(null);
-    setPendingPortraitCrop(null);
+    setPendingImageFile(undefined);
+    setPendingPortraitCrop(undefined);
     setModalImageUrl('');
     setCropStage('portrait');
   };
@@ -379,7 +385,7 @@ export const CharacterForm: FC<Props> = ({
         onProgress: (completed, total) => setUploadProgress({ completed, total }),
       },
     );
-    setUploadProgress(null);
+    setUploadProgress(undefined);
 
     if (result.failed.length > 0) {
       const succeededEmotionKeys = new Set(result.succeeded.map((image) => image.emotionKey));
@@ -445,10 +451,31 @@ export const CharacterForm: FC<Props> = ({
       pendingCreateIdentityRef.current = undefined;
       onSuccess(characterId);
     } catch (error) {
-      setUploadProgress(null);
+      setUploadProgress(undefined);
       const message = getClientErrorMessage(error, 'An error occurred while saving the character.');
       addToast(message, 'error');
     }
+  };
+  const saveCharacterTerm = async () => {
+    if (!characterInfo?.characterId || !termDraft.koreanTerm.trim() || !termDraft.englishTerm.trim()) return;
+    await termApi.storeCharacterTerm({
+      characterId: characterInfo.characterId,
+      koreanTerm: termDraft.koreanTerm.trim(),
+      initialTerm: termDraft.englishTerm.trim(),
+    });
+    setTermDraft({ koreanTerm: '', englishTerm: '' });
+    await characterTermsQuery.refetch();
+  };
+  const saveExistingCharacterTerm = async (termId: string) => {
+    const term = characterTermsQuery.data?.characterTermInfos.find((item) => item.termId === termId);
+    const edit = termEdits[termId];
+    if (!term || !edit?.koreanTerm.trim() || !edit.englishTerm.trim()) return;
+    await termApi.storeCharacterTerm({
+      ...term,
+      koreanTerm: edit.koreanTerm.trim(),
+      englishTerm: edit.englishTerm.trim(),
+    });
+    await characterTermsQuery.refetch();
   };
   // 🎨 Helper variables for cleaner JSX
   const visibleImages = getVisibleImages(uploadedImages);
@@ -864,6 +891,81 @@ export const CharacterForm: FC<Props> = ({
               </GlassCard>
 
               {/* Action Buttons */}
+              {mode === 'edit' && characterInfo ? (
+                <Accordion disableGutters sx={{ mt: 2 }}>
+                  <AccordionSummary expandIcon={<ExpandMoreIcon />}>
+                    <Typography fontWeight={700}>캐릭터 고유명사</Typography>
+                  </AccordionSummary>
+                  <AccordionDetails>
+                    <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+                      캐릭터 전체에 적용되는 기본 표기입니다. 이 캐릭터의 제작자만 편집할 수 있습니다.
+                    </Typography>
+                    <Stack spacing={1}>
+                      {(characterTermsQuery.data?.characterTermInfos ?? []).map((term) => {
+                        const edit = termEdits[term.termId] ?? {
+                          koreanTerm: term.koreanTerm,
+                          englishTerm: term.englishTerm,
+                        };
+                        return (
+                          <Stack key={term.termId} direction={{ xs: 'column', sm: 'row' }} spacing={1}>
+                            <TextField
+                              size="small"
+                              label="한국어 고유명사"
+                              value={edit.koreanTerm}
+                              onChange={(event) =>
+                                setTermEdits({
+                                  ...termEdits,
+                                  [term.termId]: { ...edit, koreanTerm: event.target.value },
+                                })
+                              }
+                              fullWidth
+                            />
+                            <TextField
+                              size="small"
+                              label="영문 표기"
+                              value={edit.englishTerm}
+                              onChange={(event) =>
+                                setTermEdits({
+                                  ...termEdits,
+                                  [term.termId]: { ...edit, englishTerm: event.target.value },
+                                })
+                              }
+                              fullWidth
+                            />
+                            {userId === characterInfo.userId ? (
+                              <GlassButton onClick={() => void saveExistingCharacterTerm(term.termId)}>
+                                저장
+                              </GlassButton>
+                            ) : null}
+                          </Stack>
+                        );
+                      })}
+                      {userId === characterInfo.userId ? (
+                        <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ mt: 1 }}>
+                          <TextField
+                            size="small"
+                            label="한국어 고유명사"
+                            value={termDraft.koreanTerm}
+                            onChange={(event) => setTermDraft({ ...termDraft, koreanTerm: event.target.value })}
+                          />
+                          <TextField
+                            size="small"
+                            label="영문 표기"
+                            value={termDraft.englishTerm}
+                            onChange={(event) => setTermDraft({ ...termDraft, englishTerm: event.target.value })}
+                          />
+                          <GlassButton
+                            onClick={() => void saveCharacterTerm()}
+                            disabled={!termDraft.koreanTerm.trim() || !termDraft.englishTerm.trim()}
+                          >
+                            추가
+                          </GlassButton>
+                        </Stack>
+                      ) : null}
+                    </Stack>
+                  </AccordionDetails>
+                </Accordion>
+              ) : null}
               <Box display="flex" gap={2} justifyContent="flex-end">
                 <GlassButton colorVariant="silver" variant="outlined" onClick={onCancel} disabled={isSubmitting}>
                   {getLangText(LANG_KEYS.CANCEL)}

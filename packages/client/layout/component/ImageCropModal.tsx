@@ -30,7 +30,7 @@ export const ImageCropModal: FC<ImageCropModalProps> = ({
 }) => {
   const [crop, setCrop] = useState({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(1);
-  const [croppedAreaPixels, setCroppedAreaPixels] = useState<any>(null);
+  const [croppedAreaPixels, setCroppedAreaPixels] = useState<any>();
   const [isProcessing, setIsProcessing] = useState(false);
 
   const onCropCompleteHandler = useCallback((croppedArea: any, croppedAreaPixels: any) => {
@@ -59,7 +59,7 @@ export const ImageCropModal: FC<ImageCropModalProps> = ({
   useEffect(() => {
     setCrop({ x: 0, y: 0 });
     setZoom(1);
-    setCroppedAreaPixels(null);
+    setCroppedAreaPixels(undefined);
   }, [imageSrc, open]);
 
   return (

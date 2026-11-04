@@ -1,7 +1,8 @@
 // src/client/context/AppProviders.tsx
 
-import React, { FC, ReactNode, useMemo, useState } from 'react';
+import React, { FC, ReactNode, useMemo, useEffect } from 'react';
 import { SuperTokensWrapper } from 'supertokens-auth-react';
+import { useSessionContext } from 'supertokens-auth-react/recipe/session/index.js';
 import { Box, CssBaseline, ThemeProvider } from '@mui/material';
 import { CacheProvider, EmotionCache } from '@emotion/react';
 import { ToastProvider } from './provider/ToastProvider.jsx';
@@ -9,14 +10,12 @@ import { ColorModeProvider, useColorMode } from './provider/ColorModeProvider.js
 import { AuthProvider } from './provider/AuthProvider.jsx';
 import { LanguageProvider } from './provider/LanguageProvider.jsx';
 import { getTheme } from './style/globalStyle.js';
-import { LangCode } from '@rita-berenice/shared/config';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 // Define the props for our provider component
 interface AppProvidersProps {
   children: ReactNode;
   emotionCache: EmotionCache; // This prop makes the component reusable
-  initialLang?: LangCode;
 }
 
 // Helper component to bridge ColorModeContext to ThemeProvider
@@ -44,17 +43,39 @@ const initQueryClient = () => {
   });
 };
 
-// This is the main provider component you will export and use.
-export const AppProviders: FC<AppProvidersProps> = ({ children, emotionCache, initialLang }) => {
-  const [queryClient] = useState(initQueryClient);
+// A new authenticated identity gets a fresh query client and component tree. The
+// old client's late requests and mutation callbacks cannot populate the new account.
+const SessionQueryProvider: FC<{ children: ReactNode }> = ({ children }) => {
+  const session = useSessionContext();
+  const identity = session.loading
+    ? 'loading'
+    : session.doesSessionExist
+      ? `${session.userId}:${session.accessTokenPayload?.ritaUserId ?? ''}`
+      : 'anonymous';
+  const queryClient = useMemo(initQueryClient, [identity]);
+  useEffect(
+    () => () => {
+      void queryClient.cancelQueries();
+      queryClient.clear();
+    },
+    [queryClient],
+  );
+  return (
+    <QueryClientProvider key={identity} client={queryClient}>
+      {children}
+    </QueryClientProvider>
+  );
+};
 
+// This is the main provider component you will export and use.
+export const AppProviders: FC<AppProvidersProps> = ({ children, emotionCache }) => {
   return (
     <React.StrictMode>
-      <QueryClientProvider client={queryClient}>
-        <SuperTokensWrapper>
+      <SuperTokensWrapper>
+        <SessionQueryProvider>
           <AuthProvider>
             <CacheProvider value={emotionCache}>
-              <LanguageProvider initialLang={initialLang}>
+              <LanguageProvider>
                 <ColorModeProvider>
                   <ToastProvider>
                     <ThemedAppContent>{children}</ThemedAppContent>
@@ -63,8 +84,8 @@ export const AppProviders: FC<AppProvidersProps> = ({ children, emotionCache, in
               </LanguageProvider>
             </CacheProvider>
           </AuthProvider>
-        </SuperTokensWrapper>
-      </QueryClientProvider>
+        </SessionQueryProvider>
+      </SuperTokensWrapper>
     </React.StrictMode>
   );
 };

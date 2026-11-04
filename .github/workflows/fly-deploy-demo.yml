@@ -1,18 +1,10 @@
 name: Fly Deploy Rita-Berenice Demo
 
 on:
-  workflow_run:
-    workflows:
-      - CI
-    types:
-      - completed
-    branches:
-      - main
   workflow_dispatch:
 
 jobs:
   deploy:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     name: Fly Deploy Demo
     runs-on: ubuntu-latest
     environment: demo
@@ -23,8 +15,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
 
       - name: Setup Fly.io
         uses: superfly/flyctl-actions/setup-flyctl@master

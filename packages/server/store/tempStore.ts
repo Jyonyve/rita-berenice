@@ -12,8 +12,15 @@ const toResponse = (turns: TempChatTurn[]): TempChatResponse => ({
 });
 
 export const tempStore = {
-  saveTempChatTurn: async (tempTurn: TempChatTurn): Promise<{ tempTurnId: string }> => {
-    const now = new Date().toISOString();
+  saveTempChatTurn: async (
+    tempTurn: TempChatTurn,
+    options: { createOnly?: boolean; expectedUpdatedAt?: string } = {},
+  ): Promise<{ tempTurnId: string; updatedAt: string }> => {
+    const expectedUpdatedAt = options.expectedUpdatedAt ?? tempTurn.updatedAt;
+    if (!options.createOnly && !Number.isFinite(Date.parse(expectedUpdatedAt))) {
+      throw new ApiError(400, 'The temporary turn version is required.');
+    }
+    const now = new Date(Math.max(Date.now(), (Date.parse(expectedUpdatedAt) || 0) + 1)).toISOString();
     const updatedTurn: TempChatTurn = {
       ...tempTurn,
       tempTurnId: tempTurn.tempTurnId || buildTempChatTurnId(tempTurn.sessionId, tempTurn.sequence),
@@ -22,21 +29,35 @@ export const tempStore = {
       setCount: tempTurn.chatTurnSets.length,
     };
     try {
-      await getDatabase()
-        .insert(tempChatTurns)
-        .values({
-          sessionId: updatedTurn.sessionId,
-          sequence: updatedTurn.sequence,
-          userId: updatedTurn.userId,
-          data: updatedTurn,
-          createdAt: updatedTurn.createdAt,
-          updatedAt: updatedTurn.updatedAt,
-        })
-        .onConflictDoUpdate({
-          target: [tempChatTurns.sessionId, tempChatTurns.sequence],
-          set: { userId: updatedTurn.userId, data: updatedTurn, updatedAt: updatedTurn.updatedAt },
-        });
-      return { tempTurnId: updatedTurn.tempTurnId };
+      const values = {
+        sessionId: updatedTurn.sessionId,
+        sequence: updatedTurn.sequence,
+        userId: updatedTurn.userId,
+        data: updatedTurn,
+        createdAt: updatedTurn.createdAt,
+        updatedAt: updatedTurn.updatedAt,
+      };
+      const rows = options.createOnly
+        ? await getDatabase()
+            .insert(tempChatTurns)
+            .values(values)
+            .onConflictDoNothing()
+            .returning({ updatedAt: tempChatTurns.updatedAt })
+        : await getDatabase()
+            .update(tempChatTurns)
+            .set({ data: updatedTurn, updatedAt: now })
+            .where(
+              and(
+                eq(tempChatTurns.sessionId, tempTurn.sessionId),
+                eq(tempChatTurns.sequence, tempTurn.sequence),
+                eq(tempChatTurns.userId, tempTurn.userId),
+                eq(tempChatTurns.updatedAt, expectedUpdatedAt),
+              ),
+            )
+            .returning({ updatedAt: tempChatTurns.updatedAt });
+      if (!rows.length)
+        throw new ApiError(409, 'This temporary response changed or was deleted. Reload it before saving.');
+      return { tempTurnId: updatedTurn.tempTurnId, updatedAt: now };
     } catch (error) {
       handleServiceError(error, `Failed to store temp turn ${tempTurn.sessionId}`);
     }

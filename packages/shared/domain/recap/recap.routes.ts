@@ -3,6 +3,7 @@
 import { METADATA_TYPES } from '../../config/index.js';
 import { Reference } from '../BaseTypes.js';
 import { z } from 'zod';
+import { relationshipRecapMetadataV4Schema, type RelationshipRecapMetadataV4 } from './relationshipAssessment.js';
 
 export type RecapIndexContentType = 'RECAP_FLAG';
 
@@ -13,7 +14,7 @@ export type RecapIndexContentType = 'RECAP_FLAG';
  * All array-like fields intended for filtering have been removed.
  */
 export interface RecapMetadata {
-  type: typeof METADATA_TYPES.RECAP | typeof METADATA_TYPES.RELATIONSHIP;
+  type: typeof METADATA_TYPES.RECAP | typeof METADATA_TYPES.RELATIONSHIP | typeof METADATA_TYPES.SUMMARY;
   recapId: string;
   sessionId: string;
   characterId: string;
@@ -59,10 +60,13 @@ export interface RecapIndexMetadata {
  * to reconstruct the flagsArray.
  */
 export interface RecapInfo extends Omit<RecapMetadata, 'loreReferenceList' | 'historyReferenceList'> {
+  summarySource?: RofanSummarySource;
   content: string;
   flagList: string[];
   loreReferenceList: Reference[];
   historyReferenceList: Reference[];
+  /** Versioned structured metadata; relationship v4 narrative remains only in `content`. */
+  relationshipMetadata?: import('./relationshipAssessment.js').RelationshipRecapMetadataV4;
 }
 
 const referenceSchema = z.object({ id: z.string().min(1), relevance: z.number().finite() });
@@ -84,6 +88,7 @@ const recapInfoBaseSchema = z.object({
   flagList: z.array(z.string().max(200)).max(500),
   loreReferenceList: z.array(referenceSchema).max(500),
   historyReferenceList: z.array(referenceSchema).max(500),
+  relationshipMetadata: relationshipRecapMetadataV4Schema.optional(),
 });
 
 const validTurnRange = (recap: { turnStart: number; turnEnd: number }) => recap.turnEnd >= recap.turnStart;
@@ -92,7 +97,31 @@ const turnRangeIssue = {
   path: ['turnEnd'],
 };
 
-export const recapInfoSchema = recapInfoBaseSchema.refine(validTurnRange, turnRangeIssue);
+const validateRelationshipMetadata = (
+  recap: { type: string; flagList: string[]; relationshipMetadata?: RelationshipRecapMetadataV4 },
+  ctx: z.RefinementCtx,
+) => {
+  if (recap.relationshipMetadata && recap.type !== METADATA_TYPES.RELATIONSHIP)
+    ctx.addIssue({
+      code: 'custom',
+      path: ['relationshipMetadata'],
+      message: 'Relationship metadata requires a relationship recap.',
+    });
+  if (
+    recap.type === METADATA_TYPES.RELATIONSHIP &&
+    recap.flagList.includes('relationship_snapshot:v2') &&
+    !recap.relationshipMetadata
+  )
+    ctx.addIssue({
+      code: 'custom',
+      path: ['relationshipMetadata'],
+      message: 'Relationship snapshot v2 requires structured metadata.',
+    });
+};
+
+export const recapInfoSchema = recapInfoBaseSchema
+  .refine(validTurnRange, turnRangeIssue)
+  .superRefine(validateRelationshipMetadata);
 
 export const recapWriteSchema = recapInfoBaseSchema
   .extend({
@@ -100,4 +129,26 @@ export const recapWriteSchema = recapInfoBaseSchema
     userId: z.string().min(1).optional(),
     profileId: z.string().min(1).optional(),
   })
-  .refine(validTurnRange, turnRangeIssue);
+  .refine(validTurnRange, turnRangeIssue)
+  .superRefine(validateRelationshipMetadata);
+
+export const rofanSummarySourceSchema = z.object({
+  system: z.literal('rofan'),
+  chatId: z.string().min(1),
+  episodeId: z.string().min(1),
+  mappingVersion: z.literal(1),
+  sourceCreatedAt: z.string().datetime().nullable(),
+  title: z.string(),
+  summary: z.string(),
+  raw: z.record(z.string(), z.unknown()),
+});
+export type RofanSummarySource = z.infer<typeof rofanSummarySourceSchema>;
+export const rofanSummaryInfoSchema = recapInfoBaseSchema
+  .extend({
+    type: z.literal(METADATA_TYPES.SUMMARY),
+    content: z.string().min(1).max(100_000),
+    summarySource: rofanSummarySourceSchema,
+  })
+  .refine((row) => row.turnEnd === row.turnStart + 9, turnRangeIssue);
+export type RofanSummaryInfo = z.infer<typeof rofanSummaryInfoSchema>;
+export const storedRecapInfoSchema = z.union([recapInfoSchema, rofanSummaryInfoSchema]);

@@ -115,7 +115,6 @@ router.post(
   asyncHandler(async (req: Request, res: Response): Promise<void> => {
     validateRequestData(req.body, 'body', ['content']);
     const characterIds = Array.isArray(req.body.characterIds) ? req.body.characterIds : [];
-    await Promise.all(characterIds.map((characterId: string) => assertOwnedCharacter(req, characterId)));
 
     if (req.body.sessionId) {
       const session = await assertOwnedSession(req, req.body.sessionId);
@@ -127,11 +126,15 @@ router.post(
       }
       req.body.title = parsedSessionLore.data.title;
       req.body.content = parsedSessionLore.data.content;
-      if (!characterIds.includes(session.characterId)) {
-        req.body.characterIds = [...characterIds, session.characterId];
+      if (characterIds.some((characterId: string) => characterId !== session.characterId)) {
+        throw new ApiError(400, 'Session memory must reference only this session character.');
       }
-    } else if (req.body.category !== 'World' && characterIds.length === 0) {
-      throw new ApiError(400, 'Character lore must reference at least one owned character.');
+      req.body.characterIds = [session.characterId];
+    } else {
+      if (req.body.category !== 'World' && characterIds.length === 0) {
+        throw new ApiError(400, 'Character lore must reference at least one owned character.');
+      }
+      await Promise.all(characterIds.map((characterId: string) => assertOwnedCharacter(req, characterId)));
     }
     req.body.userId = getSessionUserId(req);
 

@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { diffDocumentLines, resolveLastDocumentRequest } from './documentDiffUtils.js';
-import { filterDocumentsByRagPreference } from './documentPageUtils.js';
+import { filterDocumentsByRagPreference, resolveSelectedDocument } from './documentPageUtils.js';
 import type { DocumentInfo } from '@rita-berenice/shared/domain';
 
-const documentWithRagPreference = (documentId: string, retrievalEnabled: boolean | undefined): DocumentInfo =>
-  ({ documentId, retrievalEnabled }) as DocumentInfo;
+const documentWithRagPreference = (
+  documentId: string,
+  retrievalEnabled: boolean | undefined,
+  status = 'approved',
+): DocumentInfo => ({ documentId, retrievalEnabled, status }) as DocumentInfo;
 
 test('document list filters by the draft or approved RAG preference', () => {
   const documents = [
@@ -26,6 +29,39 @@ test('document list filters by the draft or approved RAG preference', () => {
     filterDocumentsByRagPreference(documents, 'notIncluded').map((document) => document.documentId),
     ['not-included', 'legacy-not-included'],
   );
+});
+
+test('document filters keep archived status separate from retrieval preference', () => {
+  const documents = [
+    documentWithRagPreference('active', true),
+    documentWithRagPreference('archived', true, 'archived'),
+  ];
+  assert.deepEqual(
+    filterDocumentsByRagPreference(documents, 'all').map((document) => document.documentId),
+    ['active'],
+  );
+  assert.deepEqual(
+    filterDocumentsByRagPreference(documents, 'included').map((document) => document.documentId),
+    ['active'],
+  );
+  assert.deepEqual(
+    filterDocumentsByRagPreference(documents, 'archived').map((document) => document.documentId),
+    ['archived'],
+  );
+});
+
+test('document selection follows the active RAG filter so the editor matches the visible list', () => {
+  const documents = [documentWithRagPreference('not-included', false), documentWithRagPreference('included', true)];
+
+  // Resolving selection from the raw list selected the not-included document and rendered its switch
+  // off while the Included filter showed only the retrieval-enabled document.
+  assert.equal(resolveSelectedDocument(documents, 'included', undefined)?.documentId, 'included');
+  assert.equal(resolveSelectedDocument(documents, 'included', undefined)?.retrievalEnabled, true);
+  assert.equal(resolveSelectedDocument(documents, 'notIncluded', undefined)?.documentId, 'not-included');
+  assert.equal(resolveSelectedDocument(documents, 'all', undefined)?.documentId, 'not-included');
+  assert.equal(resolveSelectedDocument(documents, 'included', 'not-included')?.documentId, 'included');
+  assert.equal(resolveSelectedDocument(documents, 'included', 'included')?.documentId, 'included');
+  assert.equal(resolveSelectedDocument([], 'included', 'included'), undefined);
 });
 
 test('last document request is absent when no document or comparison is selected', () => {

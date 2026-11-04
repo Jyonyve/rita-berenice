@@ -1,11 +1,14 @@
 import { ProfileResponse } from '@rita-berenice/shared/api';
 import { ApiError, ProfileCdo, ProfileInfo } from '@rita-berenice/shared/domain';
 import { buildProfileId, createBasicProfileInfo, isProfileInfo } from '@rita-berenice/shared/util';
-import { eq, ilike } from 'drizzle-orm';
+import { and, eq, ilike } from 'drizzle-orm';
 import { getDatabase } from '../db/postgresClient.js';
 import { profiles } from '../db/schema.js';
 import { handleServiceError } from '../util/serviceHelpers.js';
 import { getProfileImageUrls } from '../util/imageStorageUtils.js';
+
+export const buildProfileNameLookupWhere = (showName: string, userId: string) =>
+  and(eq(profiles.userId, userId), ilike(profiles.showName, `%${showName}%`));
 
 const toResponse = async (profileInfos: ProfileInfo[]): Promise<ProfileResponse> => {
   const imagePairs = await Promise.all(
@@ -68,12 +71,12 @@ export const profileStore = {
     }
   },
 
-  getProfilesByShowName: async (showName: string): Promise<ProfileResponse> => {
+  getProfilesByShowName: async (showName: string, userId: string): Promise<ProfileResponse> => {
     try {
       const rows = await getDatabase()
         .select({ data: profiles.data })
         .from(profiles)
-        .where(ilike(profiles.showName, `%${showName}%`));
+        .where(buildProfileNameLookupWhere(showName, userId));
       return await toResponse(rows.map((row) => row.data));
     } catch (error) {
       handleServiceError(error, `Failed to get profiles by showName '${showName}'`);
@@ -91,7 +94,7 @@ export const profileStore = {
     };
 
     try {
-      await getDatabase()
+      const stored = await getDatabase()
         .insert(profiles)
         .values({
           profileId: updatedProfile.profileId,
@@ -104,6 +107,7 @@ export const profileStore = {
         })
         .onConflictDoUpdate({
           target: profiles.profileId,
+          setWhere: eq(profiles.userId, updatedProfile.userId),
           set: {
             sessionId: updatedProfile.sessionId,
             userId: updatedProfile.userId,
@@ -111,7 +115,9 @@ export const profileStore = {
             data: updatedProfile,
             updatedAt: updatedProfile.updatedAt,
           },
-        });
+        })
+        .returning({ id: profiles.profileId });
+      if (!stored.length) throw new ApiError(403, 'Resource belongs to another user.');
       return { profileId: updatedProfile.profileId };
     } catch (error) {
       handleServiceError(error, `Failed to store profile '${updatedProfile.profileId}'`);

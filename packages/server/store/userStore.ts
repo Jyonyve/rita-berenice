@@ -1,10 +1,13 @@
 import { UserResponse } from '@rita-berenice/shared/api';
 import { ApiError, UserCdo, UserInfo } from '@rita-berenice/shared/domain';
 import { createBasicUserInfo, isUserInfo } from '@rita-berenice/shared/util';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { getDatabase } from '../db/postgresClient.js';
 import { users } from '../db/schema.js';
 import { handleServiceError } from '../util/serviceHelpers.js';
+
+export const buildUserNameLookupWhere = (showName: string, userId: string) =>
+  and(eq(users.userId, userId), eq(users.showName, showName));
 
 const toResponse = (userInfos: UserInfo[]): UserResponse => ({
   userInfos,
@@ -48,14 +51,14 @@ export const userStore = {
     }
   },
 
-  getUserByShowName: async (showName: string): Promise<UserResponse> => {
+  getUserByShowName: async (showName: string, userId: string): Promise<UserResponse> => {
     try {
       const [row] = await getDatabase()
         .select({ data: users.data })
         .from(users)
-        .where(eq(users.showName, showName))
+        .where(buildUserNameLookupWhere(showName, userId))
         .limit(1);
-      if (!row) throw new ApiError(404, `User with showName '${showName}' not found.`);
+      if (!row) throw new ApiError(404, 'User not found.');
       return toResponse([row.data]);
     } catch (error) {
       handleServiceError(error, `Failed to get user with showName ${showName}`);

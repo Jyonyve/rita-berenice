@@ -128,7 +128,7 @@ export const processCroppedImage = (croppedBlob: Blob, originalFileName: string)
  *
  * @param url - The blob URL to revoke
  */
-export const cleanupBlobUrl = (url?: string | null): void => {
+export const cleanupBlobUrl = (url?: string): void => {
   if (url && typeof url === 'string' && url.startsWith('blob:')) {
     try {
       URL.revokeObjectURL(url);

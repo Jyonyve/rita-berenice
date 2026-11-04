@@ -10,30 +10,29 @@ import {
 import { REQUEST_CHARACTER_LIMIT } from '@rita-berenice/shared/config';
 import {
   ChatTurnCdoSchema,
+  SaveTempChatTurnBodySchema,
   ContinueTempResponseBodySchema,
-  createGlossaryExtractionSchema,
+  createTermExtractionSchema,
   createPersonaResponseSchema,
   ReceiveBotResponseBodySchema,
 } from './schemaUtils.js';
 
-const sessionId = 'sample_character_1sYD76a4';
+const sessionId = 'legacy_session_1234';
 
-test('glossary extraction schema accepts canonical Korean and English mappings', () => {
-  const result = createGlossaryExtractionSchema().parse({
+test('term extraction schema accepts canonical Korean and English mappings', () => {
+  const result = createTermExtractionSchema().parse({
     terms: [
-      { koreanTerm: '신호 장막', englishTerm: 'Signal Veil' },
-      { koreanTerm: '북부 관측소', englishTerm: 'North Observatory' },
+      { koreanTerm: '샘플 마법', englishTerm: 'Sample Lore' },
+      { koreanTerm: '화이트아웃', englishTerm: 'Sample Setting' },
     ],
   });
 
   assert.equal(result.terms.length, 2);
-  assert.equal(result.terms[0]?.englishTerm, 'Signal Veil');
+  assert.equal(result.terms[0]?.englishTerm, 'Sample Lore');
 });
 
-test('glossary extraction schema rejects empty term mappings', () => {
-  assert.throws(() =>
-    createGlossaryExtractionSchema().parse({ terms: [{ koreanTerm: '', englishTerm: 'Signal Veil' }] }),
-  );
+test('term extraction schema rejects empty term mappings', () => {
+  assert.throws(() => createTermExtractionSchema().parse({ terms: [{ koreanTerm: '', englishTerm: 'Sample Lore' }] }));
 });
 
 const buildMessage = (messageType: 'request' | 'response') => ({
@@ -169,4 +168,131 @@ test('manual continuation accepts only a concrete temporary response identity', 
     ContinueTempResponseBodySchema.safeParse({ sessionId, sequence: 9, setNo: 2, modelName: 'client-model' }).success,
     false,
   );
+});
+
+test('action turns serialize an empty request only with the explicit continue marker', () => {
+  const base = {
+    sessionId,
+    sequence: 9,
+    messageId: 'message',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    emotion: 'neutral',
+    type: 'message',
+    model: '',
+  };
+  const actionRequest = {
+    ...base,
+    messageType: 'request',
+    role: 'system',
+    showName: 'Server action',
+    actionKind: 'continue',
+    entries: [],
+  };
+  const actionResponse = {
+    ...base,
+    messageType: 'response',
+    role: 'assistant',
+    showName: 'Sample Character',
+    entries: [{ type: 'dialogue', prompt: '계속 이어진다.' }],
+  };
+  assert.equal(
+    ChatTurnCdoSchema.safeParse({
+      userId: 'user-1',
+      sessionId,
+      sequence: 9,
+      request: actionRequest,
+      response: actionResponse,
+    }).success,
+    true,
+  );
+  assert.equal(
+    ChatTurnCdoSchema.safeParse({
+      userId: 'user-1',
+      sessionId,
+      sequence: 9,
+      request: { ...actionRequest, actionKind: undefined },
+      response: actionResponse,
+    }).success,
+    false,
+  );
+});
+
+test('temporary candidates accept a typed system action with zero entries', () => {
+  const message = {
+    sessionId,
+    sequence: 9,
+    messageType: 'request',
+    role: 'system',
+    showName: 'Server action',
+    messageId: 'action-request',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    emotion: 'neutral',
+    type: 'message',
+    model: '',
+    actionKind: 'continue',
+    entries: [],
+  };
+  const response = {
+    ...message,
+    messageType: 'response',
+    role: 'assistant',
+    showName: 'Sample Character',
+    messageId: 'action-response',
+    entries: [{ type: 'dialogue', prompt: 'The scene continues.' }],
+    actionKind: undefined,
+  };
+  assert.equal(
+    SaveTempChatTurnBodySchema.safeParse({
+      sessionId,
+      sequence: 9,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      chatTurnSets: [{ setNo: 0, request: message, response }],
+    }).success,
+    true,
+  );
+});
+
+test('temporary candidate save schema allows a request mode switch in place', () => {
+  const actionRequest = {
+    sessionId,
+    sequence: 9,
+    messageType: 'request',
+    role: 'system',
+    showName: 'Server action',
+    messageId: 'action-request',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    emotion: 'neutral',
+    type: 'message',
+    model: '',
+    actionKind: 'continue',
+    entries: [],
+  };
+  const textRequest = {
+    ...actionRequest,
+    messageType: 'request',
+    role: 'user',
+    showName: 'Reader',
+    actionKind: undefined,
+    entries: [{ type: 'dialogue', prompt: 'A direct request.' }],
+  };
+  const response = {
+    ...actionRequest,
+    messageType: 'response',
+    role: 'assistant',
+    showName: 'Sample Character',
+    messageId: 'response',
+    actionKind: undefined,
+    entries: [{ type: 'dialogue', prompt: 'The original response.' }],
+  };
+  const result = SaveTempChatTurnBodySchema.safeParse({
+    sessionId,
+    sequence: 9,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    chatTurnSets: [{ setNo: 0, request: textRequest, response }],
+  });
+  assert.equal(result.success, true);
+  if (result.success) assert.equal(result.data.chatTurnSets[0]?.request.actionKind, undefined);
 });

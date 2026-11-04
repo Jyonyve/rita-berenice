@@ -7,4 +7,5 @@ export const routeConstants = {
   AUTH: 'auth',
   API: 'api',
   DOCUMENT: 'document',
+  TERM: 'term',
 } as const;

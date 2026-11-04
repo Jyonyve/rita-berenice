@@ -27,6 +27,11 @@ export const DEFAULT_CHARACTER_VISIBILITY: CharacterVisibility = CHARACTER_VISIB
 // Whether {{DIRECTION_TOKEN}} markers in generated chat text are localized into display labels.
 export const DEFAULT_LOCALIZE_DIRECTIONS = true as const;
 
+// Joins server phase timing with browser stream timing on one key. The client sends
+// it as a request header on chat stream calls and the server echoes it back, so both
+// sides correlate TTFT stages without exchanging conversation content.
+export const RITA_CORRELATION_HEADER = 'x-rita-correlation-id' as const;
+
 // Default limit for querying chat logs
 export const DEFAULT_QUERY_LIMIT: number = 10 as const;
 
@@ -60,6 +65,7 @@ export const METADATA_TYPES = {
   TURN: 'turn',
   STORY: 'story',
   RECAP: 'recap',
+  SUMMARY: 'summary',
   RELATIONSHIP: 'relationship',
   LORE: 'lore',
   HISTORY: 'history',

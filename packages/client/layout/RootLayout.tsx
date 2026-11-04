@@ -1,5 +1,5 @@
 import React, { FC, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Outlet, useNavigate } from 'react-router';
+import { Outlet, useLocation, useNavigate } from 'react-router';
 import {
   Box,
   Container,
@@ -21,12 +21,14 @@ import { getLangAlertText, getLangText } from '../util/translateUtils.js';
 import { useAuth } from '../provider/AuthProvider.jsx';
 import { useToast } from '../provider/ToastProvider.jsx';
 import CloseIcon from '@mui/icons-material/Close';
-import { useSessionApi } from '../hook/api/index.js';
+import { useProfileApi, useSessionApi } from '../hook/api/index.js';
 import ReloadToHome from './component/ReloadToHome.js';
 import { APPNAME, LANG_KEYS } from '@rita-berenice/shared/config';
 import { SiteHeader } from './SiteHeader.js';
 import { SessionHeader, type SessionHeaderInfo } from './SessionHeader.js';
 import { LoreManagerDialog } from '../page/lore/LoreManagerDialog.js';
+import { getImageViewerPaperSx } from '../style/imageViewerStyles.js';
+import { ProfileForm } from '../page/character/ProfileForm.tsx';
 
 interface LoginModalProps {
   loginOpen: boolean;
@@ -72,17 +74,7 @@ const ImageModal: FC<ImageModalProps> = ({ open, onClose, imageUrl, characterId 
       fullWidth
       slotProps={{
         paper: {
-          sx: {
-            backgroundColor: 'rgba(0, 0, 0, 0.6)', // Semi-transparent background
-            boxShadow: 'none',
-            maxWidth: 'unset',
-            maxHeight: '90vh',
-            overflow: 'visible',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            p: 0,
-          },
+          sx: getImageViewerPaperSx(theme),
         },
       }}
     >
@@ -131,6 +123,8 @@ const ImageModal: FC<ImageModalProps> = ({ open, onClose, imageUrl, characterId 
               top: theme.spacing(0.5),
               right: theme.spacing(0.5),
               color: 'white',
+              backgroundColor: 'rgba(0, 0, 0, 0.45)',
+              '&:hover': { backgroundColor: 'rgba(0, 0, 0, 0.65)' },
               transition: 'all 0.2s ease-in-out',
             }}
           >
@@ -156,6 +150,7 @@ type VisualViewportBounds = { height: string; left: string; top: string; width: 
 const emptySessionHeaderInfo: SessionHeaderInfo = { characterId: '', profileShowName: '' };
 
 export function RootLayout({ headerMode }: RootLayoutProps) {
+  const location = useLocation();
   const isSmallScreen = useMediaQuery((theme) => theme.breakpoints.down('md'));
   const [visualViewportBounds, setVisualViewportBounds] = useState<VisualViewportBounds>();
   const navigate = useNavigate();
@@ -173,12 +168,13 @@ export function RootLayout({ headerMode }: RootLayoutProps) {
     refetchProfile,
   } = useAuth();
   const { updateSessionTitle } = useSessionApi();
+  const profileApi = useProfileApi();
   const { addToast } = useToast();
 
   // The auth UI is mounted inside the login modal, so a successful sign-up or sign-in has
   // no page transition of its own to signal success. Confirm it explicitly the moment the
   // session settles; the modal unmounts on that same state change.
-  const previousIsLoggedIn = useRef<boolean | undefined>(undefined);
+  const previousIsLoggedIn = useRef<boolean>(undefined);
   useEffect(() => {
     if (isSessionLoading) return;
 
@@ -196,10 +192,19 @@ export function RootLayout({ headerMode }: RootLayoutProps) {
   const [sessionHeaderHidden, setSessionHeaderHidden] = useState(false);
   const [imageModalOpen, setImageModalOpen] = useState(false);
   const [sessionLoreOpen, setSessionLoreOpen] = useState(false);
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const profileQuery = profileApi.getProfileBySessionId(headerInfo?.sessionId ?? '');
+  const activeSessionSection: 'chat' | 'lore' | 'document' | 'term' = sessionLoreOpen
+    ? 'lore'
+    : location.pathname.startsWith(`/${routeConstants.DOCUMENT}/`)
+      ? 'document'
+      : location.pathname.startsWith(`/${routeConstants.TERM}/`)
+        ? 'term'
+        : 'chat';
   const activeHeaderInfo = headerMode === 'session' ? (headerInfo ?? emptySessionHeaderInfo) : undefined;
 
   // State for controlling the dropdown menu
-  const [anchorEl, setAnchorEl] = useState<null | HTMLElement>(null);
+  const [anchorEl, setAnchorEl] = useState<HTMLElement>();
   const isMenuOpen = Boolean(anchorEl);
 
   useLayoutEffect(() => {
@@ -276,7 +281,7 @@ export function RootLayout({ headerMode }: RootLayoutProps) {
   );
 
   const handleProfileModalOpen = () => {
-    headerInfo && setHeaderInfo({ ...headerInfo, editModalOpen: true });
+    setProfileModalOpen(true);
   };
 
   const goUserPage = () => {
@@ -321,7 +326,7 @@ export function RootLayout({ headerMode }: RootLayoutProps) {
   };
 
   const handleMenuClose = () => {
-    setAnchorEl(null);
+    setAnchorEl(undefined);
   };
 
   const handleImageModalOpen = () => {
@@ -386,6 +391,7 @@ export function RootLayout({ headerMode }: RootLayoutProps) {
             activeHeaderInfo.sessionId && navigate(`/${routeConstants.DOCUMENT}/${activeHeaderInfo.sessionId}`)
           }
           onImage={handleImageModalOpen}
+          activeSection={activeSessionSection}
           onAccountMenuOpen={handleMenuOpen}
           onAccountMenuClose={handleMenuClose}
           onLogin={openLoginModal}
@@ -420,6 +426,21 @@ export function RootLayout({ headerMode }: RootLayoutProps) {
         imageUrl={activeHeaderInfo?.mobileImageUrl}
         characterId={activeHeaderInfo?.characterId}
       />
+      {profileModalOpen && userId && profileQuery.data ? (
+        <ProfileForm
+          userId={userId}
+          mode="edit"
+          profile={profileQuery.data.profileInfo}
+          portraitUrl={profileQuery.data.profilePortraits[profileQuery.data.profileInfo.profileId]}
+          avatarUrl={profileQuery.data.profileAvatars[profileQuery.data.profileInfo.profileId]}
+          open={profileModalOpen}
+          onClose={() => setProfileModalOpen(false)}
+          onSubmit={async (profile) => {
+            await profileApi.storeProfile(profile);
+            setProfileModalOpen(false);
+          }}
+        />
+      ) : null}
       {userId && activeHeaderInfo?.characterId && activeHeaderInfo.sessionId ? (
         <LoreManagerDialog
           open={sessionLoreOpen}

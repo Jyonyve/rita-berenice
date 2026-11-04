@@ -2,6 +2,7 @@ import { and, eq } from 'drizzle-orm';
 import { Term, TermResponse } from '@rita-berenice/shared/api';
 import { METADATA_TYPES } from '@rita-berenice/shared/config';
 import {
+  ApiError,
   AiModelInfo,
   CharacterTermCdo,
   CharacterTermInfo,
@@ -19,6 +20,48 @@ import {
 import { getDatabase } from '../db/postgresClient.js';
 import { terms } from '../db/schema.js';
 import { llmService } from '../service/llmService.js';
+import {
+  decideTermAdmission,
+  describeTermAdmissionRejection,
+  type TermAdmissionOrigin,
+} from '../util/termAdmissionUtils.js';
+import { flowLogger } from '../util/jsonlLogger.js';
+
+/**
+ * The admission gate.
+ *
+ * Every canonical term in this system is written through this store, so admission is enforced here
+ * rather than in each producer. That is deliberate: the defect this fixes was produced by three
+ * different call sites (`ensureAndGetTermsForPrompt` from the per-turn extractor,
+ * `storeMissingCharacterTermMappings` from the character scan, and `storeMissingSessionTermMappings`
+ * from recap candidates), and a gate that only some callers remember to apply is not a gate.
+ *
+ * `origin` decides how strict the automatic rules are. See `util/termAdmissionUtils.ts` for why a
+ * manual term is deliberately held to structure only.
+ *
+ * Both origins throw. An automatic candidate is dropped by its caller rather than propagated to the
+ * caller above, so a refused proposal never becomes a stored row; a manual candidate is a typed
+ * request that failed validation, so it is reported to the person who typed it.
+ */
+const admitOrThrow = (
+  candidate: { koreanTerm: string; englishTerm: string },
+  options: { origin: TermAdmissionOrigin; sourceText?: string },
+): void => {
+  const decision = decideTermAdmission(candidate, options);
+  if (decision.admitted) return;
+  const detail = decision.reasons.map(describeTermAdmissionRejection).join(' ');
+  flowLogger.info('termStore', 'admission.rejected', {
+    origin: options.origin,
+    koreanTerm: candidate.koreanTerm,
+    reasons: decision.reasons,
+  });
+  throw new ApiError(
+    400,
+    options.origin === 'manual'
+      ? `This term cannot be stored. ${detail}`
+      : `This candidate cannot become a canonical term. ${detail}`,
+  );
+};
 
 const toResponse = (items: (CharacterTermInfo | SessionTermInfo)[]): TermResponse => {
   const promptTerms: Term[] = items.map((item) => ({
@@ -35,6 +78,37 @@ const toResponse = (items: (CharacterTermInfo | SessionTermInfo)[]): TermRespons
   };
 };
 
+/** Drizzle's declared timestamp type is a string, while the pg driver may hydrate it as a Date. */
+const serializeStoredTimestamp = (timestamp: string | Date): string =>
+  typeof timestamp === 'string' ? timestamp : timestamp.toISOString();
+
+/**
+ * The relational term columns are the identity/scope authority.  `data` is a
+ * denormalized payload and may predate a reviewed re-key, so returning its IDs
+ * verbatim can make an otherwise correctly selected row send a stale ID back
+ * to an ownership-protected route.
+ *
+ * This deliberately does not normalize or reconstruct anything: opaque values
+ * are copied exactly from their authoritative stored columns.
+ */
+export const hydrateTermRow = (row: typeof terms.$inferSelect): CharacterTermInfo | SessionTermInfo => {
+  const base = {
+    ...row.data,
+    termId: row.termId,
+    type: row.termType as TermType,
+    characterId: row.characterId,
+    koreanTerm: row.koreanTerm,
+    englishTerm: row.englishTerm,
+    createdAt: serializeStoredTimestamp(row.createdAt),
+    updatedAt: serializeStoredTimestamp(row.updatedAt),
+  };
+  if (row.termType === METADATA_TYPES.SESSION) {
+    if (!row.sessionId) throw new ApiError(500, `Session term '${row.termId}' has no session scope.`);
+    return { ...base, type: METADATA_TYPES.SESSION, sessionId: row.sessionId } as SessionTermInfo;
+  }
+  return { ...base, type: METADATA_TYPES.CHARACTER } as CharacterTermInfo;
+};
+
 export const mergeTermScopes = (
   characterTerms: CharacterTermInfo[],
   sessionTerms: SessionTermInfo[],
@@ -47,7 +121,8 @@ export const mergeTermScopes = (
 
 const upsert = async (item: CharacterTermInfo | SessionTermInfo): Promise<void> => {
   const now = new Date().toISOString();
-  await getDatabase()
+  const scopeId = item.type === METADATA_TYPES.SESSION ? (item as SessionTermInfo).sessionId : item.characterId;
+  const rows = await getDatabase()
     .insert(terms)
     .values({
       termId: item.termId,
@@ -63,13 +138,16 @@ const upsert = async (item: CharacterTermInfo | SessionTermInfo): Promise<void> 
     })
     .onConflictDoUpdate({
       target: terms.termId,
+      setWhere: and(eq(terms.termType, item.type), eq(terms.scopeId, scopeId), eq(terms.characterId, item.characterId)),
       set: {
         koreanTerm: item.koreanTerm,
         englishTerm: item.englishTerm,
         data: item,
         updatedAt: item.updatedAt || now,
       },
-    });
+    })
+    .returning({ termId: terms.termId });
+  if (!rows.length) throw new ApiError(403, 'The term does not belong to the requested scope.');
 };
 
 export const termStore = {
@@ -96,7 +174,12 @@ export const termStore = {
     return cache;
   },
 
-  storeCharacterTerm: async (input: CharacterTermCdo | CharacterTermInfo): Promise<{ termId: string }> => {
+  storeCharacterTerm: async (
+    input: CharacterTermCdo | CharacterTermInfo,
+    admission: { origin: TermAdmissionOrigin; sourceText?: string },
+  ): Promise<{ termId: string }> => {
+    const englishTerm = isCharacterTermInfo(input) ? input.englishTerm : input.initialTerm;
+    await admitOrThrow({ koreanTerm: input.koreanTerm, englishTerm }, admission);
     const now = new Date().toISOString();
     const existing = isCharacterTermInfo(input);
     const item: CharacterTermInfo = {
@@ -112,16 +195,24 @@ export const termStore = {
     return { termId: item.termId };
   },
 
-  storeCharacterTerms: async (items: (CharacterTermCdo | CharacterTermInfo)[]): Promise<{ termIds: string[] }> => {
+  storeCharacterTerms: async (
+    items: (CharacterTermCdo | CharacterTermInfo)[],
+    admission: { origin: TermAdmissionOrigin; sourceText?: string },
+  ): Promise<{ termIds: string[] }> => {
     const results = [];
-    for (const item of items) results.push(await termStore.storeCharacterTerm(item));
+    for (const item of items) results.push(await termStore.storeCharacterTerm(item, admission));
     return { termIds: results.map((result) => result.termId) };
   },
 
-  storeSessionTerm: async (input: SessionTermCdo | SessionTermInfo): Promise<{ termId: string }> => {
+  storeSessionTerm: async (
+    input: SessionTermCdo | SessionTermInfo,
+    admission: { origin: TermAdmissionOrigin; sourceText?: string },
+  ): Promise<{ termId: string }> => {
+    const { characterId } = parseSessionId(input.sessionId);
+    const englishTerm = isSessionTermInfo(input) ? input.englishTerm : input.initialTerm;
+    await admitOrThrow({ koreanTerm: input.koreanTerm, englishTerm }, admission);
     const now = new Date().toISOString();
     const existing = isSessionTermInfo(input);
-    const { characterId } = parseSessionId(input.sessionId);
     const item: SessionTermInfo = {
       ...input,
       characterId,
@@ -136,36 +227,39 @@ export const termStore = {
     return { termId: item.termId };
   },
 
-  storeSessionTerms: async (items: (SessionTermCdo | SessionTermInfo)[]): Promise<{ termIds: string[] }> => {
+  storeSessionTerms: async (
+    items: (SessionTermCdo | SessionTermInfo)[],
+    admission: { origin: TermAdmissionOrigin; sourceText?: string },
+  ): Promise<{ termIds: string[] }> => {
     const results = [];
-    for (const item of items) results.push(await termStore.storeSessionTerm(item));
+    for (const item of items) results.push(await termStore.storeSessionTerm(item, admission));
     return { termIds: results.map((result) => result.termId) };
   },
 
   getTermByKorean: async (id: string, koreanTerm: string, type: TermType): Promise<TermResponse> => {
     const scope = type === 'character' ? eq(terms.characterId, id) : eq(terms.sessionId, id);
     const rows = await getDatabase()
-      .select({ data: terms.data })
+      .select()
       .from(terms)
       .where(and(eq(terms.termType, type), eq(terms.koreanTerm, koreanTerm), scope))
       .limit(1);
-    return toResponse(rows.map((row) => row.data));
+    return toResponse(rows.map(hydrateTermRow));
   },
 
   getTermsByCharacterId: async (characterId: string): Promise<TermResponse> => {
     const rows = await getDatabase()
-      .select({ data: terms.data })
+      .select()
       .from(terms)
       .where(and(eq(terms.termType, METADATA_TYPES.CHARACTER), eq(terms.characterId, characterId)));
-    return toResponse(rows.map((row) => row.data));
+    return toResponse(rows.map(hydrateTermRow));
   },
 
   getTermsBySessionId: async (sessionId: string): Promise<TermResponse> => {
     const rows = await getDatabase()
-      .select({ data: terms.data })
+      .select()
       .from(terms)
       .where(and(eq(terms.termType, METADATA_TYPES.SESSION), eq(terms.sessionId, sessionId)));
-    return toResponse(rows.map((row) => row.data));
+    return toResponse(rows.map(hydrateTermRow));
   },
 
   getTermsForSession: async (sessionId: string): Promise<TermResponse> => {
@@ -177,11 +271,25 @@ export const termStore = {
     return toResponse(mergeTermScopes([...characterTerms.values()], [...sessionTerms.values()]));
   },
 
+  getExistingTermsForPrompt: async (sessionId: string): Promise<Map<string, string>> => {
+    const { characterId } = parseSessionId(sessionId);
+    const [character, session] = await Promise.all([
+      termStore.getTermsByCharacterId(characterId),
+      termStore.getTermsBySessionId(sessionId),
+    ]);
+    return new Map([...character.terms, ...session.terms].map((term) => [term.koreanTerm, term.englishTerm]));
+  },
+
   ensureAndGetTermsForPrompt: async (
     sessionId: string,
     userId: string,
     koreanTermsToEnsure: string[],
     utilityModelInfo?: AiModelInfo,
+    /**
+     * The text the candidates were extracted from. The per-turn extractor passes the turn it just
+     * read; without it no candidate can be proven grounded and nothing new is stored.
+     */
+    sourceText?: string,
   ): Promise<Map<string, string>> => {
     const { characterId } = parseSessionId(sessionId);
     const [characterTerms, sessionTerms] = await Promise.all([
@@ -197,8 +305,18 @@ export const termStore = {
       }
       const initialTerm = await llmService.translateProperNoun(koreanTerm, userId, utilityModelInfo);
       if (!initialTerm?.trim()) continue;
-      await termStore.storeSessionTerm({ sessionId, koreanTerm, initialTerm });
-      result.set(koreanTerm, initialTerm);
+      const admitted = await termStore
+        .storeSessionTerm({ sessionId, koreanTerm, initialTerm }, { origin: 'automatic', sourceText })
+        .catch((error: unknown) => {
+          // A rejected candidate is dropped, not thrown: one unusable extraction must not fail the
+          // enrichment of a turn that is otherwise fine. A genuine write failure still propagates.
+          if (error instanceof ApiError && error.status === 400) {
+            flowLogger.info('termStore', 'admission.dropped', { sessionId, koreanTerm });
+            return null;
+          }
+          throw error;
+        });
+      if (admitted) result.set(koreanTerm, initialTerm);
     }
     return result;
   },
@@ -208,6 +326,7 @@ export const termStore = {
     userId: string,
     koreanTermsToEnsure: string[],
     utilityModelInfo?: AiModelInfo,
+    sourceText?: string,
   ): Promise<Map<string, string>> => {
     const characterTerms = await termStore._getOrBuildCharacterTermMap(characterId);
     const result = new Map<string, string>();
@@ -219,8 +338,16 @@ export const termStore = {
       }
       const initialTerm = await llmService.translateProperNoun(koreanTerm, userId, utilityModelInfo);
       if (!initialTerm?.trim()) continue;
-      await termStore.storeCharacterTerm({ characterId, koreanTerm, initialTerm });
-      result.set(koreanTerm, initialTerm);
+      const admitted = await termStore
+        .storeCharacterTerm({ characterId, koreanTerm, initialTerm }, { origin: 'automatic', sourceText })
+        .catch((error: unknown) => {
+          if (error instanceof ApiError && error.status === 400) {
+            flowLogger.info('termStore', 'admission.dropped', { characterId, koreanTerm });
+            return null;
+          }
+          throw error;
+        });
+      if (admitted) result.set(koreanTerm, initialTerm);
     }
     return result;
   },
@@ -228,6 +355,8 @@ export const termStore = {
   storeMissingCharacterTermMappings: async (
     characterId: string,
     mappings: Array<{ koreanTerm: string; englishTerm: string }>,
+    /** The character text the scan extracted from. See `buildCharacterTermScanSource`. */
+    sourceText?: string,
   ): Promise<Map<string, string>> => {
     const characterTerms = await termStore._getOrBuildCharacterTermMap(characterId);
     const result = new Map<string, string>();
@@ -240,10 +369,91 @@ export const termStore = {
         result.set(koreanTerm, existing.englishTerm);
         continue;
       }
-      await termStore.storeCharacterTerm({ characterId, koreanTerm, initialTerm: englishTerm });
+      try {
+        await termStore.storeCharacterTerm(
+          { characterId, koreanTerm, initialTerm: englishTerm },
+          { origin: 'automatic', sourceText },
+        );
+      } catch (error) {
+        if (!(error instanceof ApiError && error.status === 400)) throw error;
+        continue;
+      }
       result.set(koreanTerm, englishTerm);
     }
     return result;
+  },
+
+  storeMissingSessionTermMappings: async (
+    sessionId: string,
+    mappings: Array<{ koreanTerm: string; englishTerm: string }>,
+    /** The text the candidates were extracted from. Recap candidates carry their own evidence passage. */
+    sourceText?: string,
+  ): Promise<Map<string, string>> => {
+    const { characterId } = parseSessionId(sessionId);
+    const [characterTerms, sessionTerms] = await Promise.all([
+      termStore._getOrBuildCharacterTermMap(characterId),
+      termStore._getOrBuildSessionTermMap(sessionId),
+    ]);
+    const result = new Map<string, string>();
+    for (const mapping of mappings) {
+      const koreanTerm = mapping.koreanTerm.trim();
+      const englishTerm = mapping.englishTerm.trim();
+      if (!koreanTerm || !englishTerm || result.has(koreanTerm)) continue;
+      const existing = sessionTerms.get(koreanTerm) ?? characterTerms.get(koreanTerm);
+      if (existing) {
+        result.set(koreanTerm, existing.englishTerm);
+        continue;
+      }
+      try {
+        await termStore.storeSessionTerm(
+          { sessionId, koreanTerm, initialTerm: englishTerm },
+          { origin: 'automatic', sourceText },
+        );
+      } catch (error) {
+        if (!(error instanceof ApiError && error.status === 400)) throw error;
+        continue;
+      }
+      result.set(koreanTerm, englishTerm);
+    }
+    return result;
+  },
+
+  admitSessionTermCandidates: async (
+    sessionId: string,
+    mappings: Array<{ koreanTerm: string; englishTerm: string }>,
+    sourceText?: string,
+  ): Promise<Array<{ koreanTerm: string; englishTerm: string; disposition: 'existing' | 'accepted' | 'rejected' }>> => {
+    const { characterId } = parseSessionId(sessionId);
+    const [characterTerms, sessionTerms] = await Promise.all([
+      termStore._getOrBuildCharacterTermMap(characterId),
+      termStore._getOrBuildSessionTermMap(sessionId),
+    ]);
+    const outcomes: Array<{
+      koreanTerm: string;
+      englishTerm: string;
+      disposition: 'existing' | 'accepted' | 'rejected';
+    }> = [];
+    for (const mapping of mappings) {
+      const koreanTerm = mapping.koreanTerm.trim();
+      const englishTerm = mapping.englishTerm.trim();
+      if (!koreanTerm || !englishTerm || outcomes.some((item) => item.koreanTerm === koreanTerm)) continue;
+      const existing = sessionTerms.get(koreanTerm) ?? characterTerms.get(koreanTerm);
+      if (existing) {
+        outcomes.push({ koreanTerm, englishTerm: existing.englishTerm, disposition: 'existing' });
+        continue;
+      }
+      try {
+        await termStore.storeSessionTerm(
+          { sessionId, koreanTerm, initialTerm: englishTerm },
+          { origin: 'automatic', sourceText },
+        );
+        outcomes.push({ koreanTerm, englishTerm, disposition: 'accepted' });
+      } catch (error) {
+        if (!(error instanceof ApiError && error.status === 400)) throw error;
+        outcomes.push({ koreanTerm, englishTerm, disposition: 'rejected' });
+      }
+    }
+    return outcomes;
   },
 
   clearCharacterCache: (characterId: string): void => {
@@ -251,6 +461,25 @@ export const termStore = {
   },
   clearSessionCache: (sessionId: string): void => {
     termStore._sessionTermCache.delete(sessionId);
+  },
+  /**
+   * Drops exactly the caches that hold the given scopes, and nothing else.
+   *
+   * A term change has to invalidate the session-scoped caches as well as the character one. The
+   * character cache was the only thing being cleared before, so a deleted **session** term stayed in
+   * `_sessionTermCache` and `getTermsForSession` kept serving it: that is the read `ragQueryService`
+   * builds `termAliases` from, so the removed Korean-to-English pair went on doing query substitution
+   * and bilingual retrieval boosting until the process restarted. Session-scoped rows therefore
+   * need the same targeted invalidation as character-scoped rows.
+   *
+   * The scopes come from the plan's own `affectedScopes`, so the blast radius is the rows the applied
+   * plan actually touched. Nothing here is a global flush: an unrelated session keeps its cache.
+   */
+  invalidateTermScopes: (scopes: readonly { type: string; scopeId: string }[]): void => {
+    for (const scope of scopes) {
+      if (scope.type === METADATA_TYPES.SESSION) termStore._sessionTermCache.delete(scope.scopeId);
+      else termStore._characterTermCache.delete(scope.scopeId);
+    }
   },
   clearAllCaches: (): void => {
     termStore._characterTermCache.clear();

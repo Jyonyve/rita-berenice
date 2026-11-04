@@ -1,5 +1,7 @@
 // server/util/imageProcessor.ts
-import sharp from 'sharp';
+// sharp 0.35 ships dual ESM/CJS type definitions without the legacy `export =`
+// namespace, so the processor type is imported as a named type instead of `sharp.Sharp`.
+import sharp, { type Sharp } from 'sharp';
 import fs from 'fs';
 import path from 'path';
 import multer from 'multer';
@@ -87,7 +89,7 @@ export const ensureDirectoryExists = (directoryPath: string): void => {
  * Applies lossless/maximum-quality format settings.
  * New runtime images use lossless WebP because it encodes much faster than lossless AVIF.
  */
-const applyFormat = (processor: sharp.Sharp, format: ImageFormat): sharp.Sharp => {
+const applyFormat = (processor: Sharp, format: ImageFormat): Sharp => {
   switch (format) {
     case 'webp':
       return processor.webp({ lossless: true });

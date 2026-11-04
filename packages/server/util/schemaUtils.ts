@@ -1,5 +1,8 @@
-import { curatedEmotionKeywords, REQUEST_CHARACTER_LIMIT } from '@rita-berenice/shared/config';
+import { curatedEmotionKeywords } from '@rita-berenice/shared/config';
+import { ReceiveBotResponseRequestSchema } from '@rita-berenice/shared/api';
 import { convertArrayToString } from '@rita-berenice/shared/util';
+import { isValidTrackerPercent } from '@rita-berenice/shared/util';
+import type { TrackerDefinition } from '@rita-berenice/shared/domain';
 import z from 'zod';
 
 const metadataTypeSchema = z.string().optional();
@@ -23,9 +26,53 @@ const chatTurnInputMessageSchema = z
     type: metadataTypeSchema,
     model: z.string().optional(),
     generationStatus: z.enum(['complete', 'length_limited']).optional(),
-    entries: z.array(chatEntrySchema).min(1),
+    actionKind: z.literal('continue').optional(),
+    entries: z.array(chatEntrySchema).default([]),
   })
+  .refine(
+    (message) =>
+      message.actionKind === 'continue'
+        ? message.entries?.length === 0 && message.messageType === 'request' && message.role === 'system'
+        : (message.entries?.length ?? 0) > 0,
+    {
+      message: 'Messages require entries unless they carry the continue action marker.',
+    },
+  )
   .passthrough();
+
+export const SaveTempChatTurnBodySchema = z
+  .object({
+    sessionId: z.string().min(1),
+    sequence: z.number().int().nonnegative(),
+    updatedAt: z.iso.datetime({ offset: true }),
+    chatTurnSets: z.array(
+      z
+        .object({
+          setNo: z.number().int().nonnegative(),
+          request: chatTurnInputMessageSchema,
+          response: chatTurnInputMessageSchema,
+        })
+        .passthrough(),
+    ),
+  })
+  .passthrough()
+  .superRefine((turn, context) => {
+    const seen = new Set<number>();
+    for (const set of turn.chatTurnSets) {
+      if (
+        seen.has(set.setNo) ||
+        set.request.sessionId !== turn.sessionId ||
+        set.response.sessionId !== turn.sessionId ||
+        set.request.sequence !== turn.sequence ||
+        set.response.sequence !== turn.sequence ||
+        set.request.role !== (set.request.actionKind === 'continue' ? 'system' : 'user') ||
+        set.response.role !== 'assistant'
+      ) {
+        context.addIssue({ code: 'custom', message: 'Invalid temporary candidate identity.' });
+      }
+      seen.add(set.setNo);
+    }
+  });
 
 // NOT WIRED: no caller yet. Kept intentionally for future use — do not remove as dead code.
 export const TempChatTurnCdoSchema = z
@@ -79,25 +126,7 @@ export const AiModelInfoSchema = z
   })
   .passthrough();
 
-export const ReceiveBotResponseBodySchema = z
-  .object({
-    sessionId: z.string().min(1),
-    sequence: z.number().int().nonnegative(),
-    entries: z.array(chatEntrySchema).min(1),
-    modelName: z.string().min(1),
-    intent: z.enum(['new', 'reroll']).optional(),
-  })
-  .strict()
-  .superRefine((body, context) => {
-    const requestLength = body.entries.reduce((total, entry) => total + entry.prompt.length, 0);
-    if (requestLength > REQUEST_CHARACTER_LIMIT) {
-      context.addIssue({
-        code: 'custom',
-        path: ['entries'],
-        message: `Request must not exceed ${REQUEST_CHARACTER_LIMIT} characters.`,
-      });
-    }
-  });
+export const ReceiveBotResponseBodySchema = ReceiveBotResponseRequestSchema;
 
 export const ContinueTempResponseBodySchema = z
   .object({
@@ -114,11 +143,17 @@ export const ChatTurnCdoSchema = z
     sequence: z.number().int().nonnegative(),
     request: chatTurnInputMessageSchema,
     response: chatTurnInputMessageSchema,
+    tempSetNo: z.number().int().nonnegative().optional(),
   })
   .passthrough()
   .superRefine((turn, context) => {
     const messages = [
-      { key: 'request', value: turn.request, expectedType: 'request', expectedRole: 'user' },
+      {
+        key: 'request',
+        value: turn.request,
+        expectedType: 'request',
+        expectedRole: turn.request.actionKind === 'continue' ? 'system' : 'user',
+      },
       { key: 'response', value: turn.response, expectedType: 'response', expectedRole: 'assistant' },
     ] as const;
 
@@ -186,33 +221,56 @@ const emotionList = createEmotionList();
  * Creates an efficient Zod schema for persona responses with minimal token overhead.
  * Focuses on structure validation rather than verbose instructions.
  */
-export const createPersonaResponseSchema = (charName: string, userName: string, langCode: 'kor' | 'eng' = 'kor') =>
-  z
-    .object({
-      groundingDecision: z
-        .enum(['not_applicable', 'supported', 'contradicted', 'uncertain'])
-        .describe(
-          langCode === 'kor'
-            ? `현재 사용자 입력의 사실 전제를 기억 근거와 먼저 비교한다. 단순 요청은 not_applicable, 근거와 일치하면 supported, 근거와 충돌하면 contradicted, 판단 근거가 없거나 지시 대상이 모호하면 uncertain.`
-            : `Before writing the response, compare factual premises in the current user input with memory evidence. Use not_applicable for ordinary requests, supported when evidence agrees, contradicted when evidence conflicts, and uncertain when evidence is absent or the reference is ambiguous.`,
-        ),
-      response: z
-        .string()
-        .describe(
-          langCode === 'kor'
-            ? `${charName}의 3인칭 서술. 가장 앞선 직접 대화 근거의 화자, 행위자, 대상, 행위 방향을 보존한다. groundingDecision이 contradicted이면 거짓 전제를 명확히 부정하고 뒤에서 다시 인정하지 않는다. uncertain이면 설정이나 기록을 언급하지 않고 인물답게 짧게 확인한다. 1000-2000자. 서술은 '~다'로 끝남. 문단 변경, 대화시 줄바꿈(\\n) 사용.`
-            : `Third-person narration for ${charName}. Preserve the speaker, actor, recipient, and action direction from the earliest direct conversation evidence. If groundingDecision is contradicted, explicitly deny the false premise and never admit it later. If uncertain, ask briefly in character without mentioning settings or records. 1000-2000 chars. Use \\n between narration/dialogue/paragraph.`,
-        ),
-      emotion: z.enum(emotionList).describe('Single emotion word from the provided list.'),
-    })
-    .describe(
-      langCode === 'kor'
-        ? `${charName} 캐릭터의 응답 구조. 먼저 근거 판단을 확정한 뒤 3인칭 서술과 감정을 생성하는 JSON 객체.`
-        : `Response structure for character ${charName}. JSON object that commits to a grounding decision before generating third-person narration and emotion.`,
-    );
+const createTrackerOutputSchema = (definition: TrackerDefinition) =>
+  z.object(
+    Object.fromEntries(
+      definition.fields.map((field) => [
+        field.key,
+        field.presentation === 'percent'
+          ? z.string().refine(isValidTrackerPercent, 'Expected a percentage from 0 through 100.')
+          : z.string().max(2_000),
+      ]),
+    ),
+  );
 
-export const createPersonaContinuationSchema = (charName: string, langCode: 'kor' | 'eng' = 'kor') =>
-  z.object({
+export const createPersonaResponseSchema = (
+  charName: string,
+  userName: string,
+  langCode: 'kor' | 'eng' = 'kor',
+  trackerDefinition?: TrackerDefinition,
+) => {
+  const baseSchema = z.object({
+    groundingDecision: z
+      .enum(['not_applicable', 'supported', 'contradicted', 'uncertain'])
+      .describe(
+        langCode === 'kor'
+          ? `현재 사용자 입력의 사실 전제를 기억 근거와 먼저 비교한다. 단순 요청은 not_applicable, 근거와 일치하면 supported, 근거와 충돌하면 contradicted, 판단 근거가 없거나 지시 대상이 모호하면 uncertain.`
+          : `Before writing the response, compare factual premises in the current user input with memory evidence. Use not_applicable for ordinary requests, supported when evidence agrees, contradicted when evidence conflicts, and uncertain when evidence is absent or the reference is ambiguous.`,
+      ),
+    response: z
+      .string()
+      .describe(
+        langCode === 'kor'
+          ? `${charName}의 3인칭 서술. 가장 앞선 직접 대화 근거의 화자, 행위자, 대상, 행위 방향을 보존한다. groundingDecision이 contradicted이면 거짓 전제를 명확히 부정하고 뒤에서 다시 인정하지 않는다. uncertain이면 설정이나 기록을 언급하지 않고 인물답게 짧게 확인한다. 1000-2000자. 서술은 '~다'로 끝남. 문단 변경, 대화시 줄바꿈(\\n) 사용.`
+          : `Third-person narration for ${charName}. Preserve the speaker, actor, recipient, and action direction from the earliest direct conversation evidence. If groundingDecision is contradicted, explicitly deny the false premise and never admit it later. If uncertain, ask briefly in character without mentioning settings or records. 1000-2000 chars. Use \\n between narration/dialogue/paragraph.`,
+      ),
+    emotion: z.enum(emotionList).describe('Single emotion word from the provided list.'),
+  });
+  return (
+    trackerDefinition ? baseSchema.extend({ tracker: createTrackerOutputSchema(trackerDefinition) }) : baseSchema
+  ).describe(
+    langCode === 'kor'
+      ? `${charName} 캐릭터의 응답 구조. 먼저 근거 판단을 확정한 뒤 3인칭 서술과 감정을 생성하는 JSON 객체.`
+      : `Response structure for character ${charName}. JSON object that commits to a grounding decision before generating third-person narration and emotion.`,
+  );
+};
+
+export const createPersonaContinuationSchema = (
+  charName: string,
+  langCode: 'kor' | 'eng' = 'kor',
+  trackerDefinition?: TrackerDefinition,
+) => {
+  const baseSchema = z.object({
     response: z
       .string()
       .min(1)
@@ -223,6 +281,8 @@ export const createPersonaContinuationSchema = (charName: string, langCode: 'kor
       ),
     emotion: z.enum(emotionList).describe('Single final emotion word from the provided list.'),
   });
+  return trackerDefinition ? baseSchema.extend({ tracker: createTrackerOutputSchema(trackerDefinition) }) : baseSchema;
+};
 
 /**
  * Creates a Zod schema for validating ChatTurn metadata.
@@ -573,10 +633,10 @@ export const createNerSchema = () =>
       properNouns: z.array(z.string()).describe('An array of unique proper nouns extracted from the text.'),
     })
     .describe(
-      'Named Entity Recognition schema: Structured extraction of proper nouns from text for terminology management and glossary building.',
+      'Named Entity Recognition schema: Structured extraction of proper nouns from text for terminology management and canonical term building.',
     );
 
-export const createGlossaryExtractionSchema = () =>
+export const createTermExtractionSchema = () =>
   z.object({
     terms: z.array(
       z.object({

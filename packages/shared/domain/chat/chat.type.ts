@@ -1,4 +1,5 @@
 import { EmotionValue, METADATA_TYPES } from '../../config/index.js';
+import type { ConversationTracker } from '../session/session.type.js';
 import { DefaultAiRole } from '../aimodel/aiInfo.type.js';
 import { Reference } from '../BaseTypes.js';
 
@@ -20,6 +21,14 @@ export interface ChatMessageMetadata {
   type: typeof METADATA_TYPES.MESSAGE;
   model: string;
   generationStatus?: 'complete' | 'length_limited';
+  /** Correlation ID of the generation that produced this candidate; makes stream retries idempotent. */
+  generationId?: string;
+  /** Opaque idempotency fingerprint; contains no generation memo text. */
+  generationFingerprint?: string;
+  /** A server-authored story action has no user-authored entries. */
+  actionKind?: 'continue';
+  /** Optional tracker is auxiliary metadata and never part of narrative entries. */
+  tracker?: ConversationTracker;
 }
 
 export interface ChatMessage extends ChatMessageMetadata {
@@ -135,7 +144,10 @@ export interface ChatTurn
 
 // Other interfaces like ChatMessage, ChatMessageSet, etc., remain the same.
 
-export type ChatTurnCdo = Pick<ChatTurn, 'userId' | 'sessionId' | 'sequence' | 'request' | 'response'>;
+export type ChatTurnCdo = Pick<ChatTurn, 'userId' | 'sessionId' | 'sequence' | 'request' | 'response'> & {
+  /** Candidate identity for server-authoritative tracker finalization. */
+  tempSetNo?: number;
+};
 
 export interface MigChatMessage {
   uuid: string;

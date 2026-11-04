@@ -1,6 +1,6 @@
 import './style/index.css';
 import { APPNAME } from '@rita-berenice/shared/config';
-import ReactDOM from 'react-dom/client';
+import { createRoot } from 'react-dom/client';
 import { BrowserRouter } from 'react-router';
 import SuperTokens from 'supertokens-auth-react';
 import EmailPassword from 'supertokens-auth-react/recipe/emailpassword/index.js';
@@ -44,16 +44,17 @@ SuperTokens.init({
   recipeList: [EmailPassword.init(), Session.init()],
 });
 
-// Install session-aware API handling before hydration can start authenticated queries.
+// Install session-aware API handling before the first render can start authenticated queries.
 initializeApiClient();
 
-const initialLang = initializeTranslationLanguage((window as Window & { __INITIAL_LANG__?: unknown }).__INITIAL_LANG__);
+// CSR-only bootstrap, synchronously: stored user language > browser language > default.
+initializeTranslationLanguage();
 
 function ClientApp() {
   const clientSideEmotionCache = createEmotionCache();
   return (
     <BrowserRouter basename={import.meta.env.BASE_URL}>
-      <AppProviders emotionCache={clientSideEmotionCache} initialLang={initialLang}>
+      <AppProviders emotionCache={clientSideEmotionCache}>
         <App />
       </AppProviders>
     </BrowserRouter>
@@ -62,8 +63,8 @@ function ClientApp() {
 
 const container = document.getElementById('root');
 if (!container) {
-  throw new Error("Root element '#root' not found for hydration.");
+  throw new Error("Root element '#root' not found for CSR mount.");
 }
 
-ReactDOM.hydrateRoot(container, <ClientApp />);
-console.log('React app hydrated on client.');
+createRoot(container).render(<ClientApp />);
+console.log('React app mounted on client (CSR).');

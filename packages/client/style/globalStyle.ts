@@ -1,11 +1,47 @@
 // src/styles/theme.ts
 
-import { alpha, createTheme, Theme } from '@mui/material/styles';
+import { alpha, createTheme, Theme, type Components } from '@mui/material/styles';
 import { typography } from './typography.js';
 import { darkPalette, lightPalette } from './colors.js';
 import { chatStyles } from './chatStyles.ts';
 
 // --- THEME CREATION ---
+
+// Portalled overlay surfaces (dialogs, menus, selects) derive their paper background from
+// `theme.palette.background.paper`, which this app keeps semi-transparent for its in-flow
+// backdrop-blurred glass surfaces. A portalled paper has no matching blur behind it, so the
+// page beneath it bleeds through. Keep the palette's own paper RGB and glass translucency,
+// but raise the opacity and add a modest shared blur so the surface stays readable in both
+// color modes without turning solid.
+//
+// The frost lives on the viewport-sized dialog backdrop instead of the dialog paper. The
+// paper's size changes dramatically between the near-full-screen mobile layout and the
+// max-width desktop layout, so a paper blur made the perceived surface weight depend on the
+// breakpoint. A single backdrop blur is breakpoint-independent, so mobile and desktop share
+// one blur behavior. Menus and popovers have no backdrop, so their papers keep the frost.
+export const overlaySurfaceBlur = 'blur(6px)';
+export const overlaySurfaceOpacity = (mode: 'light' | 'dark') => (mode === 'dark' ? 0.72 : 0.82);
+
+/** Translucent palette-tinted fill shared by every portalled overlay paper. */
+export const getOverlaySurfaceFill = (theme: Theme, mode: 'light' | 'dark') => ({
+  backgroundColor: alpha(theme.palette.background.paper, overlaySurfaceOpacity(mode)),
+  backgroundImage: 'none',
+});
+
+/** Frosted veil for the viewport-sized dialog backdrop. */
+export const getOverlayBackdrop = () => ({
+  backdropFilter: overlaySurfaceBlur,
+  WebkitBackdropFilter: overlaySurfaceBlur,
+});
+
+/** Menu and popover papers have no backdrop, so they carry the frost themselves. */
+export const getOverlaySurfacePaper = (theme: Theme, mode: 'light' | 'dark') => ({
+  ...getOverlaySurfaceFill(theme, mode),
+  ...getOverlayBackdrop(),
+});
+
+/** Dialog paper keeps the shared fill only; the backdrop carries the frost. */
+export const getDialogPaperSurface = (theme: Theme, mode: 'light' | 'dark') => getOverlaySurfaceFill(theme, mode);
 
 export const getGlobalScrollbarStyles = (theme: Theme) => ({
   '*': {
@@ -80,6 +116,22 @@ export const getTheme = (mode: 'light' | 'dark') => {
         styleOverrides: {
           root: { fontSize: theme.typography.body2.fontSize },
           shrink: { fontSize: theme.typography.body2.fontSize },
+        },
+      },
+      MuiDialog: {
+        styleOverrides: {
+          paper: getDialogPaperSurface(theme, mode),
+          backdrop: getOverlayBackdrop(),
+        } as unknown as Components['MuiDialog'] extends { styleOverrides?: infer T } ? T : never,
+      },
+      MuiMenu: {
+        styleOverrides: {
+          paper: getOverlaySurfacePaper(theme, mode),
+        },
+      },
+      MuiPopover: {
+        styleOverrides: {
+          paper: getOverlaySurfacePaper(theme, mode),
         },
       },
       MuiCssBaseline: {

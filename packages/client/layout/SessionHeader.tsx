@@ -1,8 +1,10 @@
-import { Avatar, Box, Toolbar, Tooltip, Typography } from '@mui/material';
+import React from 'react';
+import { Avatar, Box, Menu, MenuItem, Toolbar, Tooltip, Typography } from '@mui/material';
 import AccountCircleIcon from '@mui/icons-material/AccountCircle';
 import DescriptionOutlinedIcon from '@mui/icons-material/DescriptionOutlined';
 import AutoStoriesOutlinedIcon from '@mui/icons-material/AutoStoriesOutlined';
 import ImageIcon from '@mui/icons-material/Image';
+import ChatBubbleOutlineIcon from '@mui/icons-material/ChatBubbleOutline';
 import { LANG_KEYS } from '@rita-berenice/shared/config';
 import { getLangText } from '../util/translateUtils.js';
 import { titleFontFamily } from '../style/typography.js';
@@ -17,11 +19,12 @@ export interface SessionHeaderInfo {
   characterId: string;
   profileShowName: string;
   avatarUrl?: string;
+  profileAvatarUrl?: string;
   mobileImageUrl?: string;
   sessionId?: string;
   sessionTitle?: string;
-  editModalOpen?: boolean;
 }
+export type SessionHeaderSection = 'chat' | 'lore' | 'document' | 'term';
 
 type SessionHeaderProps = {
   info: SessionHeaderInfo;
@@ -32,6 +35,7 @@ type SessionHeaderProps = {
   onSessionLore: () => void;
   onDocuments: () => void;
   onImage: () => void;
+  activeSection: SessionHeaderSection;
   hidden?: boolean;
 } & AccountMenuControlProps;
 
@@ -44,6 +48,7 @@ export function SessionHeader({
   onSessionLore,
   onDocuments,
   onImage,
+  activeSection,
   hidden = false,
   isLoggedIn,
   isSessionLoading,
@@ -57,6 +62,8 @@ export function SessionHeader({
   onMyCharacters,
   onLogout,
 }: SessionHeaderProps) {
+  const [mobileCharacterMenu, setMobileCharacterMenu] = React.useState<HTMLElement>();
+  const mobileMenuOpen = Boolean(mobileCharacterMenu);
   return (
     <GlassAppBar
       sx={{
@@ -79,7 +86,14 @@ export function SessionHeader({
             overflow: 'hidden',
           }}
         >
-          <HeaderIconButton size="small" onClick={onCharacter} aria-label={info.characterId}>
+          <HeaderIconButton
+            size="small"
+            onClick={(event) => {
+              if (window.matchMedia('(max-width: 899px)').matches) setMobileCharacterMenu(event.currentTarget);
+              else onCharacter();
+            }}
+            aria-label={info.characterId}
+          >
             <Avatar src={info.avatarUrl} variant="circular" sx={{ width: 36, height: 36 }}>
               <AccountCircleIcon />
             </Avatar>
@@ -100,6 +114,7 @@ export function SessionHeader({
               color="secondary"
               onClick={onProfile}
               sx={{
+                display: { xs: 'none', md: 'block' },
                 maxWidth: '100%',
                 cursor: 'pointer',
                 whiteSpace: 'nowrap',
@@ -111,20 +126,49 @@ export function SessionHeader({
               {info.profileShowName}
             </Typography>
             {info.sessionId && info.sessionTitle !== undefined && (
-              <InlineEditableField
-                initialValue={info.sessionTitle}
-                onSave={onSessionTitleSave}
-                inputAriaLabel={getLangText(LANG_KEYS.SESSION_TITLE)}
-                onTextClick={onSession}
-                showEditButton
-                typographyProps={{
-                  color: 'textPrimary',
-                  variant: 'caption',
-                  sx: { maxWidth: { xs: '180px', md: '320px' } },
-                }}
-                textFieldProps={{ variant: 'standard', size: 'small' }}
-              />
+              <Box sx={{ display: { xs: 'none', md: 'block' } }}>
+                <InlineEditableField
+                  initialValue={info.sessionTitle}
+                  onSave={onSessionTitleSave}
+                  inputAriaLabel={getLangText(LANG_KEYS.SESSION_TITLE)}
+                  onTextClick={onSession}
+                  showEditButton
+                  typographyProps={{
+                    color: 'textPrimary',
+                    variant: 'caption',
+                    sx: { maxWidth: { xs: '180px', md: '320px' } },
+                  }}
+                  textFieldProps={{ variant: 'standard', size: 'small' }}
+                />
+              </Box>
             )}
+          </Box>
+          <Box sx={{ display: { xs: 'flex', md: 'none' }, alignItems: 'center', gap: 0.25, flexShrink: 0 }}>
+            {activeSection !== 'chat' ? (
+              <Tooltip title="세션">
+                <HeaderIconButton size="small" onClick={onSession} aria-label="세션">
+                  <ChatBubbleOutlineIcon />
+                </HeaderIconButton>
+              </Tooltip>
+            ) : null}
+            {activeSection !== 'lore' ? (
+              <Tooltip title={getLangText(LANG_KEYS.SESSION_LORE)}>
+                <HeaderIconButton size="small" onClick={onSessionLore} aria-label={getLangText(LANG_KEYS.SESSION_LORE)}>
+                  <AutoStoriesOutlinedIcon />
+                </HeaderIconButton>
+              </Tooltip>
+            ) : null}
+            {activeSection !== 'document' ? (
+              <Tooltip title={getLangText(LANG_KEYS.SESSION_DOCUMENTS)}>
+                <HeaderIconButton
+                  size="small"
+                  onClick={onDocuments}
+                  aria-label={getLangText(LANG_KEYS.SESSION_DOCUMENTS)}
+                >
+                  <DescriptionOutlinedIcon />
+                </HeaderIconButton>
+              </Tooltip>
+            ) : null}
           </Box>
           <RomanticTitle
             variant="subtitle1"
@@ -153,27 +197,7 @@ export function SessionHeader({
         </Box>
 
         <Box sx={{ display: 'flex', alignItems: 'center', flexShrink: 0 }}>
-          <Tooltip title={getLangText(LANG_KEYS.SESSION_LORE)}>
-            <HeaderIconButton
-              size="small"
-              onClick={onSessionLore}
-              aria-label={getLangText(LANG_KEYS.SESSION_LORE)}
-              sx={{ display: { xs: 'inline-flex', md: 'none' } }}
-            >
-              <AutoStoriesOutlinedIcon />
-            </HeaderIconButton>
-          </Tooltip>
-          <Tooltip title={getLangText(LANG_KEYS.SESSION_DOCUMENTS)}>
-            <HeaderIconButton
-              size="small"
-              onClick={onDocuments}
-              aria-label={getLangText(LANG_KEYS.SESSION_DOCUMENTS)}
-              sx={{ display: { xs: 'inline-flex', md: 'none' } }}
-            >
-              <DescriptionOutlinedIcon />
-            </HeaderIconButton>
-          </Tooltip>
-          {info.mobileImageUrl && (
+          {activeSection === 'chat' && info.mobileImageUrl && (
             <Tooltip title={getLangText(LANG_KEYS.VIEW_CHARACTER_IMAGE)}>
               <HeaderIconButton onClick={onImage} aria-label={getLangText(LANG_KEYS.VIEW_CHARACTER_IMAGE)}>
                 <ImageIcon />
@@ -196,6 +220,32 @@ export function SessionHeader({
           />
         </Box>
       </Toolbar>
+      <Menu
+        anchorEl={mobileCharacterMenu}
+        open={mobileMenuOpen}
+        onClose={() => setMobileCharacterMenu(undefined)}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'left' }}
+        transformOrigin={{ vertical: 'top', horizontal: 'left' }}
+      >
+        <MenuItem
+          onClick={() => {
+            setMobileCharacterMenu(undefined);
+            onCharacter();
+          }}
+          sx={{ minHeight: 44, justifyContent: 'center' }}
+        >
+          <Avatar src={info.avatarUrl} sx={{ width: 32, height: 32 }} />
+        </MenuItem>
+        <MenuItem
+          onClick={() => {
+            setMobileCharacterMenu(undefined);
+            onProfile();
+          }}
+          sx={{ minHeight: 44, justifyContent: 'center' }}
+        >
+          <Avatar src={info.profileAvatarUrl ?? userAvatarUrl} sx={{ width: 32, height: 32 }} />
+        </MenuItem>
+      </Menu>
     </GlassAppBar>
   );
 }

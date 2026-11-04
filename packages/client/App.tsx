@@ -6,6 +6,7 @@ import { getSuperTokensRoutesForReactRouterDom } from 'supertokens-auth-react/ui
 import { EmailPasswordPreBuiltUI } from 'supertokens-auth-react/recipe/emailpassword/prebuiltui.js';
 import * as reactRouter from 'react-router';
 import { useEffect, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { useToast } from './provider/ToastProvider.jsx';
 import { setupApiClient } from './util/clientApiHelpers.js';
 import { SessionAuth } from 'supertokens-auth-react/recipe/session/index.js';
@@ -21,19 +22,46 @@ import {
   HistoryPageLoader,
   UserPageLoader,
   DocumentPage,
+  TermManagerPageLoader,
 } from './page/index.js';
 import { useLanguage } from './provider/LanguageProvider.jsx';
+import { useAuth } from './provider/AuthProvider.jsx';
+import { useDocumentBatchApi } from './hook/api/useDocumentBatchApi.js';
+import { LANG_KEYS } from '@rita-berenice/shared/config';
+import { getLangText } from './util/translateUtils.js';
+import { getUnseenDocumentBatchNotices } from './util/documentBatchNoticeUtils.js';
 
 export function App() {
-  const { CHARACTER, CHAT, USER, HISTORY, DOCUMENT } = routeConstants;
+  const { CHARACTER, CHAT, USER, HISTORY, DOCUMENT, TERM } = routeConstants;
   const { addToast } = useToast();
   const { lang } = useLanguage();
+  const { userId } = useAuth();
+  const queryClient = useQueryClient();
+  const batchesQuery = useDocumentBatchApi(userId ?? '');
   const [hasMounted, setHasMounted] = useState(false);
 
   useEffect(() => {
     setHasMounted(true);
     setupApiClient(addToast); // 안전하게 주입
   }, [addToast]);
+
+  useEffect(() => {
+    if (!userId) return;
+    const batches = batchesQuery.data?.documentBatchInfos ?? [];
+    for (const notice of getUnseenDocumentBatchNotices(userId, batches, localStorage)) {
+      if (notice.status === 'completed') {
+        addToast(getLangText(LANG_KEYS.DOCUMENT_BATCH_COMPLETED, lang), 'success', 5000);
+        void queryClient.invalidateQueries({ queryKey: ['documents', 'list', notice.sessionId] });
+      } else if (notice.status === 'submission_unknown') {
+        addToast(getLangText(LANG_KEYS.DOCUMENT_BATCH_SUBMISSION_UNKNOWN, lang), 'warning', 7000);
+      } else if (notice.status === 'partial') {
+        addToast(getLangText(LANG_KEYS.DOCUMENT_BATCH_PARTIAL, lang), 'warning', 6000);
+        void queryClient.invalidateQueries({ queryKey: ['documents', 'list', notice.sessionId] });
+      } else {
+        addToast(getLangText(LANG_KEYS.DOCUMENT_BATCH_FAILED, lang), 'error', 6000);
+      }
+    }
+  }, [addToast, batchesQuery.data, lang, queryClient, userId]);
 
   return (
     <Routes>
@@ -117,6 +145,14 @@ export function App() {
           element={
             <SessionAuth>
               <ChatPageLoader />
+            </SessionAuth>
+          }
+        />
+        <Route
+          path={`${TERM}/:characterId`}
+          element={
+            <SessionAuth>
+              <TermManagerPageLoader />
             </SessionAuth>
           }
         />

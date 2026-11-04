@@ -5,6 +5,11 @@ import {
   Backdrop,
   Chip,
   CircularProgress,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  Divider,
   FormControlLabel,
   IconButton,
   List,
@@ -21,17 +26,18 @@ import {
   Tooltip,
   Typography,
 } from '@mui/material';
-import AddIcon from '@mui/icons-material/Add';
 import ArchiveOutlinedIcon from '@mui/icons-material/ArchiveOutlined';
 import CheckIcon from '@mui/icons-material/Check';
 import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
 import SaveOutlinedIcon from '@mui/icons-material/SaveOutlined';
 import AutoAwesomeOutlinedIcon from '@mui/icons-material/AutoAwesomeOutlined';
 import DifferenceOutlinedIcon from '@mui/icons-material/DifferenceOutlined';
-import { DOCUMENT_CLAIM_MODES, type DocumentInfo } from '@rita-berenice/shared/domain';
+import { DOCUMENT_CLAIM_MODES, type DocumentDraftUpdate, type DocumentInfo } from '@rita-berenice/shared/domain';
 import { DEFAULT_CHAT_MODEL, DEFAULT_EMOTION, LANG_KEYS } from '@rita-berenice/shared/config';
 import { parseSessionId } from '@rita-berenice/shared/util';
 import { useDocumentApi } from '../../hook/api/useDocumentApi.js';
+import { useDocumentBatchApi } from '../../hook/api/useDocumentBatchApi.js';
+import { useDocumentFailureHistory } from '../../hook/api/useDocumentFailureHistory.js';
 import { useLlmApi } from '../../hook/api/useLlmApi.js';
 import { useCharacterApi, useProfileApi, useSessionApi } from '../../hook/api/index.js';
 import type { HeaderContextType } from '../../layout/RootLayout.js';
@@ -42,9 +48,15 @@ import { getLangText } from '../../util/translateUtils.js';
 import { getClientErrorMessage } from '../../util/clientApiHelpers.js';
 import { getImageForEmotion } from '../../util/portraitUtils.js';
 import { getConversationAvatar } from '../chat/conversationAvatarUtils.js';
+import { useToast } from '../../provider/ToastProvider.jsx';
+import { useAuth } from '../../provider/AuthProvider.jsx';
 import { DocumentDiff } from './DocumentDiff.js';
 import { resolveLastDocumentRequest } from './documentDiffUtils.js';
-import { filterDocumentsByRagPreference, type DocumentRagFilter } from './documentPageUtils.js';
+import {
+  filterDocumentsByRagPreference,
+  resolveSelectedDocument,
+  type DocumentRagFilter,
+} from './documentPageUtils.js';
 
 type EditorState = Pick<
   DocumentInfo,
@@ -57,7 +69,7 @@ type EditorState = Pick<
   | 'eventKey'
   | 'inWorldTime'
   | 'retrievalEnabled'
-> & { timelineOrder: number | null };
+> & { timelineOrder?: number };
 
 type ComparisonState = { documentId: string; before: EditorState; instruction: string };
 
@@ -65,14 +77,23 @@ const toEditorState = (document: DocumentInfo): EditorState => ({
   title: document.title,
   body: document.body,
   documentKind: document.documentKind ?? '',
-  issuer: document.issuer ?? '',
-  viewpoint: document.viewpoint ?? '',
+  issuer: document.issuer ?? '시스템',
+  viewpoint: document.viewpoint ?? '시스템',
   claimMode: document.claimMode ?? 'unknown',
   eventKey: document.eventKey ?? '',
-  timelineOrder: document.timelineOrder ?? null,
+  ...(document.timelineOrder != undefined ? { timelineOrder: document.timelineOrder } : {}),
   inWorldTime: document.inWorldTime ?? '',
   retrievalEnabled: document.retrievalEnabled,
 });
+
+const toDraftUpdate = (editor: EditorState, expectedRevision: number): DocumentDraftUpdate => {
+  const { timelineOrder, ...fields } = editor;
+  return {
+    ...fields,
+    ...(timelineOrder != undefined ? { timelineOrder } : { clearTimelineOrder: true }),
+    expectedRevision,
+  };
+};
 
 const isEditorDirty = (document: DocumentInfo, editor: EditorState): boolean => {
   const original = toEditorState(document);
@@ -131,22 +152,38 @@ export function DocumentPage() {
   const { sessionId = '' } = useParams();
   const { setHeaderInfo } = useOutletContext<HeaderContextType>();
   const api = useDocumentApi();
+  const { addToast } = useToast();
+  const requestIds = useRef(new Map<string, string>());
+  const requestIdFor = (signature: string) => {
+    const known = requestIds.current.get(signature);
+    if (known) return known;
+    const next = crypto.randomUUID();
+    requestIds.current.set(signature, next);
+    return next;
+  };
+  const { userId } = useAuth();
+  const [isFailureHistoryOpen, setFailureHistoryOpen] = useState(false);
+  const failureHistory = useDocumentFailureHistory(userId ?? '', sessionId, isFailureHistoryOpen);
   const { getModelCatalog } = useLlmApi();
   const { data: modelCatalog } = getModelCatalog();
   const { data, isLoading, error } = api.getDocumentsBySession(sessionId);
+  const { data: batches } = useDocumentBatchApi(userId ?? '');
   const characterId = useMemo(() => parseSessionId(sessionId)?.characterId ?? '', [sessionId]);
   const { data: characterRes } = useCharacterApi().getCharacter(characterId);
   const { data: profileRes } = useProfileApi().getProfileBySessionId(sessionId);
   const { data: sessionRes } = useSessionApi().getSession(sessionId);
   const documents = data?.documentInfos ?? [];
+  const documentBatches = (batches?.documentBatchInfos ?? [])
+    .filter((batch) => batch.sessionId === sessionId)
+    .slice(0, 5);
   const loadError = error && getClientErrorMessage(error, 'Could not load documents.');
   const interactionRootRef = useRef<HTMLDivElement>(null);
   const [ragFilter, setRagFilter] = useState<DocumentRagFilter>('all');
   const filteredDocuments = useMemo(() => filterDocumentsByRagPreference(documents, ragFilter), [documents, ragFilter]);
   const [selectedId, setSelectedId] = useState<string>();
   const selected = useMemo(
-    () => documents.find((document) => document.documentId === selectedId) ?? documents[0],
-    [documents, selectedId],
+    () => resolveSelectedDocument(documents, ragFilter, selectedId),
+    [documents, ragFilter, selectedId],
   );
   const [editor, setEditor] = useState<EditorState>();
   const [editorRevision, setEditorRevision] = useState<number>();
@@ -171,6 +208,7 @@ export function DocumentPage() {
         characterRes.characterPortraits[character.characterId],
         DEFAULT_EMOTION,
       ),
+      profileAvatarUrl: profileRes.profileAvatars[profileRes.profileInfo.profileId],
       mobileImageUrl: getImageForEmotion(characterRes.characterPortraits[character.characterId], DEFAULT_EMOTION) ?? '',
     });
   }, [characterRes, profileRes, sessionId, sessionRes, setHeaderInfo]);
@@ -234,17 +272,17 @@ export function DocumentPage() {
 
   const generateDraft = async () => {
     if (!generationRequest.trim()) return;
-    const result = await api.generateDraft({
+    const requestText = generationRequest.trim();
+    const signature = JSON.stringify(['generate', sessionId, requestText, generationModelName]);
+    await api.generateDraft({
       sessionId,
-      requestText: generationRequest.trim(),
+      requestText,
       modelName: generationModelName,
       retrievalEnabled: false,
+      clientRequestId: requestIdFor(signature),
     });
-    setSelectedId(result.documentInfo.documentId);
-    setEditor(toEditorState(result.documentInfo));
-    setEditorRevision(result.documentInfo.revision);
-    setComparison(undefined);
-    setIsComparisonVisible(true);
+    requestIds.current.delete(signature);
+    addToast(getLangText(LANG_KEYS.DOCUMENT_BATCH_ACCEPTED), 'info', 5000);
     setGenerationRequest('');
   };
 
@@ -253,7 +291,7 @@ export function DocumentPage() {
     const result = await api.updateDraft({
       documentId: selected.documentId,
       sessionId,
-      input: { ...editor, expectedRevision: editorRevision },
+      input: toDraftUpdate(editor, editorRevision),
     });
     setEditor(toEditorState(result.documentInfo));
     setEditorRevision(result.documentInfo.revision);
@@ -266,25 +304,32 @@ export function DocumentPage() {
           await api.updateDraft({
             documentId: selected.documentId,
             sessionId,
-            input: { ...editor, expectedRevision: editorRevision },
+            input: toDraftUpdate(editor, editorRevision),
           })
         ).documentInfo
       : selected;
     const instruction = rewriteInstruction.trim();
-    const result = await api.rewriteDraft({
+    const signature = JSON.stringify([
+      'rewrite',
+      baseDocument.documentId,
+      baseDocument.revision,
+      instruction,
+      rewriteModelName,
+    ]);
+    await api.rewriteDraft({
       documentId: baseDocument.documentId,
       sessionId,
       input: {
         editInstruction: instruction,
         modelName: rewriteModelName,
         expectedRevision: baseDocument.revision,
+        clientRequestId: requestIdFor(signature),
       },
     });
-    setSelectedId(result.documentInfo.documentId);
-    setEditor(toEditorState(result.documentInfo));
-    setEditorRevision(result.documentInfo.revision);
+    requestIds.current.delete(signature);
+    addToast(getLangText(LANG_KEYS.DOCUMENT_BATCH_ACCEPTED), 'info', 5000);
     setComparison({
-      documentId: result.documentInfo.documentId,
+      documentId: baseDocument.documentId,
       before: toEditorState(baseDocument),
       instruction,
     });
@@ -335,7 +380,7 @@ export function DocumentPage() {
         const result = await api.updateDraft({
           documentId: selected.documentId,
           sessionId,
-          input: { ...updatedEditor, expectedRevision: editorRevision },
+          input: toDraftUpdate(updatedEditor, editorRevision),
         });
         setEditor(toEditorState(result.documentInfo));
         setEditorRevision(result.documentInfo.revision);
@@ -373,8 +418,66 @@ export function DocumentPage() {
         sx={{ width: '100%', height: '100%', overflowY: 'auto', p: { xs: 1, sm: 2, md: 3 } }}
       >
         {loadError && <Typography color="error">{loadError}</Typography>}
+        {documentBatches
+          .filter(
+            (batch) =>
+              batch.status !== 'completed' &&
+              !(['failed', 'partial'].includes(batch.status) && batch.notificationAcknowledgedAt),
+          )
+          .map((batch) => (
+            <GlassPaper key={batch.batchId} role="status" sx={{ mb: 1, p: 1.5 }}>
+              <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
+                <Typography variant="body2">
+                  {batch.status === 'submission_unknown'
+                    ? getLangText(LANG_KEYS.DOCUMENT_BATCH_SUBMISSION_UNKNOWN)
+                    : batch.status === 'partial'
+                      ? getLangText(LANG_KEYS.DOCUMENT_BATCH_PARTIAL)
+                      : batch.status === 'failed'
+                        ? getLangText(
+                            batch.failureKind === 'provider_rejected'
+                              ? LANG_KEYS.DOCUMENT_BATCH_PROVIDER_REJECTED
+                              : LANG_KEYS.DOCUMENT_BATCH_FAILED,
+                          )
+                        : getLangText(LANG_KEYS.DOCUMENT_BATCH_IN_PROGRESS)}
+                </Typography>
+                <Stack direction="row" spacing={1}>
+                  {batch.status === 'submission_unknown' && (
+                    <GlassButton
+                      size="small"
+                      disabled={api.isMutating}
+                      onClick={() => void api.reconcileGenerationBatch({ batchId: batch.batchId, sessionId })}
+                    >
+                      {getLangText(LANG_KEYS.DOCUMENT_BATCH_RECONCILE)}
+                    </GlassButton>
+                  )}
+                  {batch.retryEligible && (
+                    <GlassButton
+                      size="small"
+                      disabled={api.isMutating}
+                      onClick={() => void api.retryGenerationBatch({ batchId: batch.batchId, sessionId })}
+                    >
+                      {getLangText(LANG_KEYS.RETRY)}
+                    </GlassButton>
+                  )}
+                </Stack>
+                {['failed', 'partial'].includes(batch.status) && (
+                  <GlassButton size="small" onClick={() => setFailureHistoryOpen(true)}>
+                    {getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY)}
+                  </GlassButton>
+                )}
+              </Stack>
+            </GlassPaper>
+          ))}
         <GlassCard sx={{ mb: 2, height: 'auto' }} contentProps={{ sx: { p: 2, '&:last-child': { pb: 2 } } }}>
-          <Stack direction={{ xs: 'column', md: 'row' }} spacing={1} alignItems={{ md: 'center' }}>
+          <Box
+            sx={{
+              display: 'grid',
+              gridTemplateColumns: { xs: 'minmax(0, 1fr)', md: 'minmax(220px, 1fr) minmax(0, 2fr)' },
+              gap: 1,
+              alignItems: 'center',
+              minWidth: 0,
+            }}
+          >
             <TextField
               label={getLangText(LANG_KEYS.DOCUMENT_GENERATION_REQUEST)}
               value={generationRequest}
@@ -385,22 +488,197 @@ export function DocumentPage() {
               disabled={api.isMutating}
               slotProps={{ htmlInput: { maxLength: 5000 } }}
             />
-            <AiModelSelector
-              modelName={generationModelName}
-              onAiModel={setGenerationModelName}
-              models={modelCatalog?.models}
-              disabled={api.isMutating}
-            />
-            <GlassButton
-              startIcon={<AutoAwesomeOutlinedIcon />}
-              onClick={generateDraft}
-              disabled={api.isMutating || !generationRequest.trim()}
-              sx={{ flexShrink: 0 }}
+            <Stack
+              direction="row"
+              alignItems="center"
+              spacing={{ xs: 0.5, sm: 1 }}
+              sx={{ minWidth: 0, flexWrap: 'nowrap' }}
             >
-              {getLangText(LANG_KEYS.GENERATE_DOCUMENT)}
-            </GlassButton>
-          </Stack>
+              <Box sx={{ flex: '1 1 0', minWidth: 0, maxWidth: { xs: 'none', sm: 260 } }}>
+                <AiModelSelector
+                  modelName={generationModelName}
+                  onAiModel={setGenerationModelName}
+                  models={modelCatalog?.models}
+                  disabled={api.isMutating}
+                  compact
+                />
+              </Box>
+              <GlassButton
+                aria-label={getLangText(LANG_KEYS.GENERATE_DOCUMENT)}
+                startIcon={<AutoAwesomeOutlinedIcon />}
+                onClick={generateDraft}
+                disabled={api.isMutating || !generationRequest.trim()}
+                sx={{
+                  flexShrink: 0,
+                  height: 38,
+                  minWidth: 0,
+                  px: { xs: 0.5, sm: 1.5 },
+                  fontSize: { xs: '0.75rem', sm: undefined },
+                  whiteSpace: 'nowrap',
+                  '& .MuiButton-startIcon': { mr: 0.5, display: { xs: 'none', sm: 'inline-flex' } },
+                }}
+              >
+                {getLangText(LANG_KEYS.GENERATE_DOCUMENT)}
+              </GlassButton>
+              <GlassButton
+                aria-label={getLangText(LANG_KEYS.NEW_DOCUMENT)}
+                onClick={createDraft}
+                disabled={!sessionId || api.isMutating}
+                sx={{
+                  flexShrink: 0,
+                  height: 38,
+                  minWidth: 0,
+                  px: { xs: 0.5, sm: 1.5 },
+                  fontSize: { xs: '0.75rem', sm: undefined },
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                <Box component="span" sx={{ display: { xs: 'none', sm: 'inline' } }}>
+                  {getLangText(LANG_KEYS.NEW_DOCUMENT)}
+                </Box>
+                <Box component="span" sx={{ display: { xs: 'inline', sm: 'none' } }}>
+                  {getLangText(LANG_KEYS.NEW_DOCUMENT_SHORT)}
+                </Box>
+              </GlassButton>
+              <GlassButton
+                aria-label={getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY)}
+                onClick={() => setFailureHistoryOpen(true)}
+                sx={{
+                  flexShrink: 0,
+                  height: 38,
+                  minWidth: 0,
+                  px: { xs: 0.5, sm: 1.5 },
+                  fontSize: { xs: '0.75rem', sm: undefined },
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                <Box component="span" sx={{ display: { xs: 'none', sm: 'inline' } }}>
+                  {getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY)}
+                </Box>
+                <Box component="span" sx={{ display: { xs: 'inline', sm: 'none' } }}>
+                  {getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY_SHORT)}
+                </Box>
+              </GlassButton>
+            </Stack>
+          </Box>
         </GlassCard>
+        <Dialog
+          open={isFailureHistoryOpen}
+          onClose={() => setFailureHistoryOpen(false)}
+          fullWidth
+          maxWidth="sm"
+          aria-labelledby="document-failure-history-title"
+        >
+          <DialogTitle id="document-failure-history-title">
+            {getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY_TITLE)}
+          </DialogTitle>
+          <DialogContent dividers>
+            {failureHistory.isLoading && (
+              <Stack direction="row" spacing={1} alignItems="center" role="status" aria-live="polite">
+                <CircularProgress size={20} />
+                <Typography>{getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY_LOADING)}</Typography>
+              </Stack>
+            )}
+            {failureHistory.isError && (
+              <Typography color="error" role="alert">
+                {getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY_ERROR)}
+              </Typography>
+            )}
+            {!failureHistory.isLoading && !failureHistory.isError && failureHistory.failures.length === 0 && (
+              <Typography>{getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY_EMPTY)}</Typography>
+            )}
+            <Stack spacing={2} divider={<Divider flexItem />}>
+              {[...new Map(failureHistory.failures.map((failure) => [failure.batchId, failure])).values()].map(
+                (failure) => {
+                  const failedItems = failureHistory.failures.filter((item) => item.batchId === failure.batchId);
+                  return (
+                    <Box
+                      key={failure.batchId}
+                      component="article"
+                      aria-label={getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY_TITLE)}
+                    >
+                      <Stack spacing={1}>
+                        <Typography variant="body2">
+                          {getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY_MODEL)}: {failure.model}
+                        </Typography>
+                        <Typography variant="body2">
+                          {getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY_TIME)}:{' '}
+                          {new Date(failure.requestedAt).toLocaleString()}
+                        </Typography>
+                        <Typography variant="body2">
+                          {getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY_STATUS)}:{' '}
+                          {getLangText(
+                            failure.status === 'partial'
+                              ? LANG_KEYS.DOCUMENT_FAILURE_HISTORY_STATUS_PARTIAL
+                              : LANG_KEYS.DOCUMENT_FAILURE_HISTORY_STATUS_FAILED,
+                          )}
+                        </Typography>
+                        {failedItems.map((item) => (
+                          <Box key={item.itemId}>
+                            <Typography variant="subtitle2">
+                              {getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY_REQUEST)}
+                            </Typography>
+                            <Typography sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                              {item.requestText}
+                            </Typography>
+                            <Typography variant="subtitle2">
+                              {getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY_DETAIL)}
+                            </Typography>
+                            <Typography color="error" sx={{ overflowWrap: 'anywhere' }}>
+                              {getLangText(
+                                {
+                                  provider_rejected: LANG_KEYS.DOCUMENT_FAILURE_KIND_PROVIDER_REJECTED,
+                                  provider_terminal: LANG_KEYS.DOCUMENT_FAILURE_KIND_PROVIDER_TERMINAL,
+                                  invalid_output: LANG_KEYS.DOCUMENT_FAILURE_KIND_INVALID_OUTPUT,
+                                  missing_result: LANG_KEYS.DOCUMENT_FAILURE_KIND_MISSING_RESULT,
+                                  source_stale: LANG_KEYS.DOCUMENT_FAILURE_KIND_SOURCE_STALE,
+                                  submission_unknown: LANG_KEYS.DOCUMENT_FAILURE_KIND_SUBMISSION_UNKNOWN,
+                                  none: LANG_KEYS.DOCUMENT_FAILURE_KIND_OTHER,
+                                }[item.failureKind],
+                              )}
+                            </Typography>
+                          </Box>
+                        ))}
+                        <Box>
+                          {failure.notificationAcknowledgedAt ? (
+                            <Typography color="text.secondary">
+                              {getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY_ACKED)}
+                            </Typography>
+                          ) : (
+                            <GlassButton
+                              size="small"
+                              disabled={failureHistory.acknowledge.isPending}
+                              onClick={() => failureHistory.acknowledge.mutate(failure.batchId)}
+                            >
+                              {getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY_ACK)}
+                            </GlassButton>
+                          )}
+                        </Box>
+                      </Stack>
+                    </Box>
+                  );
+                },
+              )}
+            </Stack>
+            {failureHistory.acknowledge.isError && (
+              <Typography sx={{ mt: 1 }} color="error" role="alert">
+                {getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY_ACK_ERROR)}
+              </Typography>
+            )}
+            {failureHistory.hasNextPage && (
+              <GlassButton
+                sx={{ mt: 2 }}
+                disabled={failureHistory.isFetchingNextPage}
+                onClick={() => void failureHistory.fetchNextPage()}
+              >
+                {getLangText(LANG_KEYS.DOCUMENT_FAILURE_HISTORY_MORE)}
+              </GlassButton>
+            )}
+          </DialogContent>
+          <DialogActions>
+            <GlassButton onClick={() => setFailureHistoryOpen(false)}>{getLangText(LANG_KEYS.CLOSE)}</GlassButton>
+          </DialogActions>
+        </Dialog>
         <Stack direction={{ xs: 'column', md: 'row' }} spacing={2} alignItems="stretch">
           <GlassCard
             sx={{ flex: { md: '0 0 30%' }, minWidth: 0, height: 'auto' }}
@@ -450,23 +728,26 @@ export function DocumentPage() {
                 }}
               >
                 <Tab disableRipple value="all" label={getLangText(LANG_KEYS.DOCUMENT_FILTER_ALL)} />
-                <Tab disableRipple value="included" label={getLangText(LANG_KEYS.DOCUMENT_FILTER_INCLUDED)} />
-                <Tab disableRipple value="notIncluded" label={getLangText(LANG_KEYS.DOCUMENT_FILTER_NOT_INCLUDED)} />
+                <Tab
+                  disableRipple
+                  value="included"
+                  label={
+                    <Box component="span" sx={{ whiteSpace: 'pre-line', lineHeight: 1.2 }}>
+                      {getLangText(LANG_KEYS.DOCUMENT_FILTER_INCLUDED).replace(/\s+/, '\n')}
+                    </Box>
+                  }
+                />
+                <Tab
+                  disableRipple
+                  value="notIncluded"
+                  label={
+                    <Box component="span" sx={{ whiteSpace: 'pre-line', lineHeight: 1.2 }}>
+                      {getLangText(LANG_KEYS.DOCUMENT_FILTER_NOT_INCLUDED).replace(/\s+/, '\n')}
+                    </Box>
+                  }
+                />
+                <Tab disableRipple value="archived" label={getLangText(LANG_KEYS.DOCUMENT_STATUS_ARCHIVED)} />
               </Tabs>
-              <Tooltip title={getLangText(LANG_KEYS.NEW_DOCUMENT)}>
-                <Box
-                  component="span"
-                  sx={{ display: 'flex', alignItems: 'center', borderBottom: 1, borderColor: 'divider' }}
-                >
-                  <IconButton
-                    onClick={createDraft}
-                    aria-label={getLangText(LANG_KEYS.NEW_DOCUMENT)}
-                    disabled={!sessionId || api.isMutating}
-                  >
-                    <AddIcon />
-                  </IconButton>
-                </Box>
-              </Tooltip>
             </Box>
             <Box sx={{ p: 1, pt: 0.5, backgroundColor: 'background.paper' }}>
               {isLoading ? (
@@ -578,7 +859,7 @@ export function DocumentPage() {
                       onChange={(event) =>
                         setEditor({
                           ...editor,
-                          timelineOrder: event.target.value === '' ? null : Number(event.target.value),
+                          timelineOrder: event.target.value === '' ? undefined : Number(event.target.value),
                         })
                       }
                       disabled={selected.status !== 'draft' || api.isMutating}
@@ -693,16 +974,22 @@ export function DocumentPage() {
                       </Stack>
                     </GlassPaper>
                   )}
-                  <FormControlLabel
-                    control={
-                      <Switch
-                        checked={editor.retrievalEnabled}
-                        onChange={(_, checked) => void setRetrievalPreference(checked)}
-                        disabled={selected.status === 'archived' || api.isMutating}
-                      />
-                    }
-                    label={getLangText(LANG_KEYS.USE_IN_CONVERSATION_RAG)}
-                  />
+                  {selected.status === 'approved' ? (
+                    <FormControlLabel
+                      control={
+                        <Switch
+                          checked={editor.retrievalEnabled}
+                          onChange={(_, checked) => void setRetrievalPreference(checked)}
+                          disabled={api.isMutating}
+                        />
+                      }
+                      label={getLangText(LANG_KEYS.USE_IN_CONVERSATION_RAG)}
+                    />
+                  ) : selected.status === 'draft' ? (
+                    <Typography variant="body2" color="text.secondary">
+                      승인 후 대화 기억 포함 여부를 설정할 수 있습니다.
+                    </Typography>
+                  ) : null}
                   <Stack direction="row" spacing={1} justifyContent="flex-end" flexWrap="wrap">
                     {selected.status === 'draft' && (
                       <>

@@ -12,8 +12,8 @@ Workspaces are defined in `pnpm-workspace.yaml`:
 
 Main packages:
 
-- `packages/client`: Vite React 19 SSR/browser client, package `@rita-berenice/client`.
-- `packages/server`: Express 5 SSR/API server and RAG/LLM orchestration layer, package `@rita-berenice/server`.
+- `packages/client`: Vite React 19 browser client, package `@rita-berenice/client`.
+- `packages/server`: Express 5 API server and RAG/LLM orchestration layer, package `@rita-berenice/server`.
 - `packages/shared`: shared API/domain/config/util types, package `@rita-berenice/shared`.
 
 Baseline scaffolding:
@@ -37,9 +37,7 @@ Baseline scaffolding:
 - Run focused tests: `pnpm test`
 - Run server tests: `pnpm test:server`
 - Run client tests: `pnpm test:client`
-- Run deterministic RAG retrieval evaluation: `pnpm eval:rag`
-- Run deterministic adult-mode persona/RAG parity evaluation without API calls: `pnpm eval:persona:adult`
-- Smoke-test local health, readiness, SSR, and anonymous auth protection: `pnpm smoke:local`
+- Smoke-test local health, readiness, SPA delivery, and anonymous auth protection: `pnpm smoke:local`
 - Smoke-test local authenticated user/session API flow with explicit smoke credentials: `pnpm smoke:local:auth`
 - Start local PostgreSQL, pgvector, and SuperTokens: `pnpm db:up`
 - Generate Drizzle migrations: `pnpm db:generate`
@@ -47,7 +45,7 @@ Baseline scaffolding:
 - Check formatting: `pnpm format:check`
 - Run the baseline local gate: `pnpm check`
 - Clear Vite dev optimizer cache after Windows cache lock/rename errors: `pnpm clean:vite`
-- Start the Express SSR/API host with Vite middleware: `pnpm dev`
+- Start the Express API host with Vite middleware: `pnpm dev`
 - Start the standalone Vite client only: `pnpm dev:client`
 - Start production server after build: `pnpm start`
 - Check outdated dependencies: `pnpm update:check`
@@ -64,7 +62,7 @@ Package-local commands:
 
 - `client` depends on `shared`.
 - `server` depends on `shared`.
-- The server is both the API server and the SSR host.
+- The server hosts the API and serves the client as a single-page application; it does not render React on the server.
 - PostgreSQL with `pgvector` is the active persistence and vector retrieval layer.
 - `server/service/llmService.ts` is the central LLM provider adapter.
 - `server/service/orchestrationService.ts` coordinates chat response generation and turn finalization.
@@ -124,7 +122,7 @@ For AI/RAG behavior changes, prefer focused tests or fixtures over manual inspec
 
 - Use existing MUI, Emotion, and local glass UI patterns.
 - Keep the app experience practical and task-focused.
-- Preserve SSR compatibility; avoid browser-only APIs outside client-only effects or guards.
+- Preserve browser compatibility and static SPA builds; keep browser-only APIs guarded in tests and non-browser contexts.
 - Use React Query patterns already present in `packages/client/hook/api`.
 - Keep mobile chat layout and portrait/background behavior in mind when changing chat UI.
 

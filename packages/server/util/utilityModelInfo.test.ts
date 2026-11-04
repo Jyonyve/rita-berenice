@@ -54,7 +54,7 @@ test('a direct OpenAI turn resolves to the balanced OpenAI tier', () => {
 
   assert.equal(utility.platform, 'direct');
   assert.equal(utility.provider, 'openai');
-  assert.equal(utility.model, 'gpt-5.6-luna');
+  assert.equal(utility.model, 'gpt-6-luna');
 });
 
 test('only a missing or unreadable turn model reaches the default extraction model', () => {
@@ -77,7 +77,7 @@ test('the key-based preference order only names supported models', () => {
 
 test('turn-less work runs on a provider the user actually registered', () => {
   // The gap that made this necessary: an account with only a Google key could chat but could not
-  // create a character, because glossary extraction was pinned to OpenAI.
+  // create a character, because term extraction was pinned to OpenAI.
   const googleOnly = resolveUtilityModelInfoForKeyTypes(['googleApiKey']);
   assert.equal(googleOnly.platform, 'direct');
   assert.equal(googleOnly.provider, 'google');
@@ -93,7 +93,7 @@ test('an OpenAI key still wins, so nothing changes for accounts that already had
   const both = resolveUtilityModelInfoForKeyTypes(['googleApiKey', 'openaiApiKey', 'openrouterApiKey']);
   assert.equal(both.platform, 'direct');
   assert.equal(both.provider, 'openai');
-  assert.equal(both.model, 'gpt-5.6-luna');
+  assert.equal(both.model, 'gpt-6-luna');
 });
 
 test('no registered key leaves the existing missing-key failure in place', () => {

@@ -2,7 +2,15 @@
 
 import { MemoryResponse } from '@rita-berenice/shared/api';
 import { LangCode, DEFAULT_EMOTION, NA } from '@rita-berenice/shared/config';
-import { ApiError, CharacterInfo, ChatTurn, HistoryInfo, ProfileInfo, RecapInfo } from '@rita-berenice/shared/domain';
+import {
+  ApiError,
+  CharacterInfo,
+  ChatTurn,
+  HistoryInfo,
+  LoreInfo,
+  ProfileInfo,
+  RecapInfo,
+} from '@rita-berenice/shared/domain';
 import { parseSessionId, convertArrayToString, resolveUtilityModelInfo } from '@rita-berenice/shared/util';
 import { ChatCompletionMessageParam } from 'openai/resources/index.mjs';
 import { characterStore } from '../store/characterStore.js';
@@ -32,6 +40,10 @@ import { buildChatTurnMetadataPrompt } from '../util/templateUtils.js';
 import { createQueryEmbeddingCache } from './embeddingService.js';
 import { llmService } from './llmService.js';
 import { ragQueryService } from './ragQueryService.js';
+import { rerankChatTurnsWithJev } from './jevRerankIntegration.js';
+import type { JevDiagnostic } from './jevRerankIntegration.js';
+import { resolveChatRecallRoute, type RecallRouterGateRunner } from './recallRouterGate.js';
+import type { TtftTimer } from '../util/ttftTimingUtils.js';
 
 export const resolveTrustedRecallIdentity = (
   sessionId: string,
@@ -55,6 +67,76 @@ export const resolveTrustedRecallIdentity = (
   };
 };
 
+/**
+ * Semantic recall limits passed to each store below. They pin the strict maximum number of
+ * semantic IDs the concurrent keyword overfetch must be able to absorb, so the prefetch window
+ * reproduces the previous "SQL NOT IN semantic ids" result exactly.
+ */
+export const RECALL_SEMANTIC_LIMITS = {
+  chat: 30,
+  lore: 10,
+  history: 10,
+  recap: 20,
+} as const;
+
+/** Keyword fallback final slice and pool (the old helpers' `Math.max(limit * 5, 50)`). */
+export const KEYWORD_FALLBACK_LIMIT = 10;
+export const KEYWORD_CANDIDATE_POOL = Math.max(KEYWORD_FALLBACK_LIMIT * 5, 50);
+
+/** Overfetch per type = the original 50-candidate pool + that type's semantic result bound. */
+export const KEYWORD_PREFETCH_LIMITS = {
+  chat: KEYWORD_CANDIDATE_POOL + RECALL_SEMANTIC_LIMITS.chat,
+  lore: KEYWORD_CANDIDATE_POOL + RECALL_SEMANTIC_LIMITS.lore,
+  history: KEYWORD_CANDIDATE_POOL + RECALL_SEMANTIC_LIMITS.history,
+  recap: KEYWORD_CANDIDATE_POOL + RECALL_SEMANTIC_LIMITS.recap,
+} as const;
+
+/**
+ * Removes the semantic IDs from an ordered keyword pool and truncates back to the original pool
+ * size.
+ *
+ * This is equivalent to running the keyword SQL with `NOT IN` semantic IDs: every excluded ID can
+ * push the Nth survivor at most K positions later, so a pool overfetched by K = the semantic
+ * limit still contains all of the original 50 survivors in the same total order. Pure and
+ * exported so the equivalence is unit-testable.
+ */
+export const filterKeywordPoolByExcludedIds = <T>(
+  pool: readonly T[],
+  excludedIds: ReadonlySet<string>,
+  getId: (item: T) => string,
+  poolSize: number,
+): T[] => pool.filter((item) => !excludedIds.has(getId(item))).slice(0, poolSize);
+
+/**
+ * The unchanged keyword ranking: query-term hit count descending, then the SQL pool's stable
+ * index order, then the 10-item slice. Pure and exported so order/selection is unit-testable.
+ */
+export const rankKeywordCandidates = <T>(
+  candidates: readonly T[],
+  boostTerms: string[],
+  limit: number = KEYWORD_FALLBACK_LIMIT,
+): T[] =>
+  candidates
+    .map((item, index) => ({ item, index, hitCount: countQueryTermHits(JSON.stringify(item), boostTerms) }))
+    .filter((entry) => entry.hitCount > 0)
+    .sort((left, right) => right.hitCount - left.hitCount || left.index - right.index)
+    .slice(0, limit)
+    .map((entry) => entry.item);
+
+/** The recent-turns-only memory context used by the recall fallback and the fast router path. */
+export const buildRecentTurnsOnlyMemoryResponse = (
+  langCode: LangCode,
+  recentChatTurns: ChatTurn[],
+): MemoryResponse => ({
+  langCode,
+  shortTermHistory: recentChatTurns,
+  longTermHistory: [],
+  relevantLore: [],
+  relevantHistory: [],
+  factualRecapSummary: '',
+  relationshipRecapSummary: '',
+});
+
 export const memoryEngine = {
   /**
    * Gathers all relevant context (memories) needed to generate a coherent, in-character response.
@@ -72,6 +154,10 @@ export const memoryEngine = {
     // caller already has a model in hand, and defaulting it would silently send the RAG calls
     // back to OpenAI for a user who never registered an OpenAI key.
     chatModelName: string,
+    onJevDiagnostic?: (diagnostic: JevDiagnostic) => void,
+    timing?: TtftTimer,
+    // Test seam: production uses the default Jev-only router gate (`resolveChatRecallRoute`).
+    recallRouter?: RecallRouterGateRunner,
   ): Promise<MemoryResponse> {
     const { characterId, characterOwnerUserId, characterName, userName } = resolveTrustedRecallIdentity(
       sessionId,
@@ -79,8 +165,10 @@ export const memoryEngine = {
       characterInfo,
       profileInfo,
     );
-    const INITIAL_QUERY_LIMIT = 30;
-    const INITIAL_RECAP_QUERY_LIMIT = 20;
+    const INITIAL_QUERY_LIMIT = RECALL_SEMANTIC_LIMITS.chat;
+    const INITIAL_LORE_QUERY_LIMIT = RECALL_SEMANTIC_LIMITS.lore;
+    const INITIAL_HISTORY_QUERY_LIMIT = RECALL_SEMANTIC_LIMITS.history;
+    const INITIAL_RECAP_QUERY_LIMIT = RECALL_SEMANTIC_LIMITS.recap;
     const FINAL_MEMORY_LIMIT = 5;
     const MAX_CONTINUATION_TURNS = 4;
     const latestRecentTurn = recentChatTurns.at(-1);
@@ -93,14 +181,66 @@ export const memoryEngine = {
     });
 
     try {
+      // Jev-only recall router gate. Fast skips query transform, semantic/keyword search,
+      // critical-term fallback, and Jev rerank, returning the recent-turns-only context. Any
+      // operational failure (disabled, no key, term lookup error, timeout/API/malformed) or a
+      // hybrid decision continues with the existing recall path unchanged.
+      const routeRecall = recallRouter ?? resolveChatRecallRoute;
+      const route = await routeRecall({
+        sessionId,
+        userConversation,
+        recentChatTurns,
+        userName,
+        characterName,
+        timing,
+      });
+      if (route.outcome === 'fast') {
+        flowLogger.info('memoryEngine', 'recallRouter.fast', {
+          sessionId,
+          userId,
+          characterId,
+          reason: route.reason,
+          probability: route.probability,
+          latencyMs: route.latencyMs,
+          recentTurnCount: route.recentTurnCount,
+          termEntryCount: route.termEntryCount,
+        });
+        traceRagEvent(ragTraceContext, 'retrieval.fastRoute', {
+          reason: route.reason,
+          probability: route.probability,
+          latencyMs: route.latencyMs,
+          recentTurnCount: route.recentTurnCount,
+          termEntryCount: route.termEntryCount,
+        });
+        timing?.mark('memoryRecall.complete', {
+          routeFast: true,
+          shortTermCount: recentChatTurns.length,
+          longTermCount: 0,
+          loreCount: 0,
+          historyCount: 0,
+          recapCount: 0,
+          hasRelationshipRecap: false,
+          documentCount: 0,
+        });
+        return buildRecentTurnsOnlyMemoryResponse(langCode, recentChatTurns);
+      }
       const transformedQuery = await ragQueryService.transformQuery(
         userConversation,
         sessionId,
         userId,
         userName,
         characterName,
+        // Provider-affine routing: the transform runs on the same platform/provider as the
+        // turn's own model, so the whole turn stays on the one credential the user registered.
+        // The transform never inspects another provider's configured keys and never falls back
+        // to a different provider.
         resolveUtilityModelInfo(chatModelName),
+        timing,
       );
+      timing?.mark('queryTransform.complete', {
+        queryCount: transformedQuery.queryTexts.length,
+        hasCriticalTerm: Boolean(transformedQuery.criticalTerm),
+      });
       flowLogger.info('memoryEngine', 'queryTransformed', {
         sessionId,
         userId,
@@ -115,6 +255,39 @@ export const memoryEngine = {
       });
       const queryEmbeddingCache = createQueryEmbeddingCache();
 
+      // Keyword ranking depends only on the query transform, not on semantic recall, so the
+      // boost terms and the pre-semantic exclusion IDs can be computed now.
+      const criticalTerm = transformedQuery.criticalTerm;
+      const boostTerms = extractRetrievalBoostTerms(
+        userConversation,
+        criticalTerm,
+        [userName, characterName],
+        transformedQuery.termAliases,
+      );
+      const recentChatTurnIds = recentChatTurns.map((turn) => turn.chatTurnId);
+
+      // Start the keyword overfetch concurrently with the semantic vector search. Chat can only
+      // pre-exclude the recent turns; every semantic ID is removed after the semantic results
+      // arrive, and each pool is overfetched by that type's semantic bound so that removing the
+      // semantic IDs still leaves the original 50-candidate window intact.
+      const keywordPrefetchPromise = Promise.all([
+        prefetchKeywordChatTurns(sessionId, userId, boostTerms, recentChatTurnIds, KEYWORD_PREFETCH_LIMITS.chat),
+        prefetchKeywordLores(
+          characterId,
+          userId,
+          sessionId,
+          boostTerms,
+          KEYWORD_PREFETCH_LIMITS.lore,
+          characterOwnerUserId,
+        ),
+        prefetchKeywordRecaps(sessionId, userId, boostTerms, KEYWORD_PREFETCH_LIMITS.recap),
+        prefetchKeywordHistories(characterId, characterOwnerUserId, boostTerms, KEYWORD_PREFETCH_LIMITS.history),
+      ]);
+      // The semantic branch rejects recall on its own; keep this concurrently running prefetch
+      // from surfacing an unhandled rejection before it is awaited below.
+      keywordPrefetchPromise.catch(() => {});
+
+      timing?.mark('vectorSearch.start', { queryCount: transformedQuery.queryTexts.length });
       const [
         longTermChatRes,
         relevantLoreRes,
@@ -141,7 +314,7 @@ export const memoryEngine = {
           transformedQuery.queryTexts,
           transformedQuery.filterCriteria,
           undefined,
-          undefined,
+          INITIAL_LORE_QUERY_LIMIT,
           queryEmbeddingCache,
           ragTraceContext,
           characterOwnerUserId,
@@ -152,7 +325,7 @@ export const memoryEngine = {
           transformedQuery.queryTexts,
           transformedQuery.filterCriteria,
           undefined,
-          undefined,
+          INITIAL_HISTORY_QUERY_LIMIT,
           queryEmbeddingCache,
           ragTraceContext,
         ),
@@ -178,34 +351,70 @@ export const memoryEngine = {
           ragTraceContext,
         ),
       ]);
+      timing?.mark('vectorSearch.complete', {
+        longTermCount: longTermChatRes.chatTurns?.length ?? 0,
+        loreCount: relevantLoreRes.loreInfos?.length ?? 0,
+        historyCount: relevantHistoryRes.historyInfos?.length ?? 0,
+        recapCount: relevantRecaps?.length ?? 0,
+        hasRelationshipRecap: Boolean(latestRelationshipRecap),
+        documentCount: relevantDocuments?.length ?? 0,
+      });
 
       // Step 1: Apply critical-term and query-keyword boosting to all result types.
-      const criticalTerm = transformedQuery.criticalTerm;
-      const boostTerms = extractRetrievalBoostTerms(
-        userConversation,
-        criticalTerm,
-        [userName, characterName],
-        transformedQuery.termAliases,
-      );
       const semanticChatTurns = longTermChatRes.chatTurns || [];
-      const keywordFallbackChatTurns = await getKeywordFallbackChatTurns(sessionId, userId, boostTerms, [
-        ...semanticChatTurns,
-        ...recentChatTurns,
-      ]);
-      const keywordFallbackRecaps = await getKeywordFallbackRecaps(sessionId, userId, boostTerms, relevantRecaps || []);
-      const keywordFallbackHistories = await getKeywordFallbackHistories(
-        characterId,
-        characterOwnerUserId,
+      // Keyword fallback: drop the semantic IDs that could not be excluded up front, truncate to
+      // the original 50-candidate pool, then apply the unchanged hit-count stable sort and slice.
+      const [keywordChatPool, keywordLorePool, keywordRecapPool, keywordHistoryPool] = await keywordPrefetchPromise;
+      const keywordFallbackChatTurns = rankKeywordCandidates(
+        filterKeywordPoolByExcludedIds(
+          keywordChatPool,
+          new Set(semanticChatTurns.map((turn) => turn.chatTurnId)),
+          (turn) => turn.chatTurnId,
+          KEYWORD_CANDIDATE_POOL,
+        ),
         boostTerms,
-        relevantHistoryRes.historyInfos || [],
       );
+      const keywordFallbackLore = rankKeywordCandidates(
+        filterKeywordPoolByExcludedIds(
+          keywordLorePool,
+          new Set((relevantLoreRes.loreInfos || []).map((lore) => lore.loreId)),
+          (lore) => lore.loreId,
+          KEYWORD_CANDIDATE_POOL,
+        ),
+        boostTerms,
+      );
+      const keywordFallbackRecaps = rankKeywordCandidates(
+        filterKeywordPoolByExcludedIds(
+          keywordRecapPool,
+          new Set((relevantRecaps || []).map((recap) => recap.recapId)),
+          (recap) => recap.recapId,
+          KEYWORD_CANDIDATE_POOL,
+        ),
+        boostTerms,
+      );
+      const keywordFallbackHistories = rankKeywordCandidates(
+        filterKeywordPoolByExcludedIds(
+          keywordHistoryPool,
+          new Set((relevantHistoryRes.historyInfos || []).map((history) => history.historyId)),
+          (history) => history.historyId,
+          KEYWORD_CANDIDATE_POOL,
+        ),
+        boostTerms,
+      );
+      timing?.mark('keywordFallback.complete', {
+        boostTermCount: boostTerms.length,
+        chatCount: keywordFallbackChatTurns.length,
+        loreCount: keywordFallbackLore.length,
+        recapCount: keywordFallbackRecaps.length,
+        historyCount: keywordFallbackHistories.length,
+      });
       const boostedChatTurns = boostByQueryTerms(
         boostByCriticalTerm([...semanticChatTurns, ...keywordFallbackChatTurns], criticalTerm),
         boostTerms,
         (turn) => JSON.stringify(turn),
       );
       const boostedLore = boostByQueryTerms(
-        boostByCriticalTerm(relevantLoreRes.loreInfos || [], criticalTerm),
+        boostByCriticalTerm([...(relevantLoreRes.loreInfos || []), ...keywordFallbackLore], criticalTerm),
         boostTerms,
         (lore) => JSON.stringify(lore),
       );
@@ -289,14 +498,60 @@ export const memoryEngine = {
         (recap) => JSON.stringify(recap),
         FINAL_MEMORY_LIMIT,
       );
+      timing?.mark('candidateSelection.complete', {
+        chatAnchorCount: selectedChatTurns.length,
+        recapCount: selectedRecaps.length,
+        loreCount: selectedLore.length,
+        historyCount: selectedHistory.length,
+        documentCount: selectedDocuments.length,
+      });
       const continuationSequences = selectedChatTurns.map((turn) => turn.sequence + 1);
+      timing?.mark('continuationFetch.start', {
+        anchorCount: selectedChatTurns.length,
+        sequenceCount: continuationSequences.length,
+      });
       const continuationCandidates = (await chatStore.getChatTurnsBySequences(sessionId, continuationSequences))
         .chatTurns;
-      const expandedChatTurns = expandWithFollowingItems(selectedChatTurns, continuationCandidates, {
+      timing?.mark('continuationFetch.complete', { candidateCount: continuationCandidates.length });
+      let jevRequestCount = 0;
+      let jevSuccessCount = 0;
+      let jevFallbackCount = 0;
+      let jevLatencyMs = 0;
+      // Timing only: Jev questions, thresholds, timeout, candidate limit, batch
+      // semantics, and fail-open behavior are untouched.
+      timing?.mark('jevRerank.start', { candidateCount: selectedChatTurns.length });
+      const jevRankedChatTurns = await rerankChatTurnsWithJev(
+        // queryTexts is ordered as original-language query, translated query,
+        // then optional expansions. Jev's candidate fields are English; use
+        // the explicit translation only and avoid mixing expansions here.
+        transformedQuery.translatedQuery,
+        selectedChatTurns,
+        fetch,
+        (diagnostic) => {
+          jevRequestCount = diagnostic.requestCount;
+          jevSuccessCount = diagnostic.successCount;
+          jevFallbackCount = diagnostic.fallbackCount;
+          jevLatencyMs = diagnostic.latencyMs;
+          onJevDiagnostic?.(diagnostic);
+        },
+      );
+      timing?.mark('jevRerank.complete', {
+        candidateCount: selectedChatTurns.length,
+        requestCount: jevRequestCount,
+        successCount: jevSuccessCount,
+        fallbackCount: jevFallbackCount,
+        latencyMs: jevLatencyMs,
+      });
+      // Synchronous in-memory join of the already-fetched continuation rows; no I/O here.
+      const expandedChatTurns = expandWithFollowingItems(jevRankedChatTurns, continuationCandidates, {
         getId: (turn) => turn.chatTurnId,
         getSequence: (turn) => turn.sequence,
         excludedIds: recentChatTurns.map((turn) => turn.chatTurnId),
         maxContinuations: MAX_CONTINUATION_TURNS,
+      });
+      timing?.mark('continuationExpansion.complete', {
+        anchorCount: jevRankedChatTurns.length,
+        continuationCount: expandedChatTurns.continuations.length,
       });
 
       // Step 4: Log analysis for debugging and optimization
@@ -311,6 +566,7 @@ export const memoryEngine = {
           longTermChat: boostedChatTurns.length,
           keywordFallbackChat: keywordFallbackChatTurns.length,
           lore: boostedLore.length,
+          keywordFallbackLore: keywordFallbackLore.length,
           history: boostedHistory.length,
           keywordFallbackHistory: keywordFallbackHistories.length,
           recap: boostedRecaps.length,
@@ -342,6 +598,7 @@ export const memoryEngine = {
         boostTerms,
         keywordFallbackIds: {
           chat: keywordFallbackChatTurns.map((turn) => turn.chatTurnId),
+          lore: keywordFallbackLore.map((lore) => lore.loreId),
           history: keywordFallbackHistories.map((history) => history.historyId),
           recap: keywordFallbackRecaps.map((recap) => recap.recapId),
         },
@@ -357,6 +614,14 @@ export const memoryEngine = {
       });
 
       // Step 5: Return final curated memory response
+      timing?.mark('memoryRecall.complete', {
+        longTermCount: expandedChatTurns.items.length,
+        loreCount: selectedLore.length,
+        historyCount: selectedHistory.length,
+        recapCount: selectedRecaps.length,
+        hasRelationshipRecap: Boolean(latestRelationshipRecap),
+        documentCount: selectedDocuments.length,
+      });
       return {
         langCode,
         shortTermHistory: recentChatTurns,
@@ -387,7 +652,7 @@ export const memoryEngine = {
 
   /**
    * Takes a chat turn, enriches it with LLM-generated metadata, and populates the `enrichedMetadata` field.
-   * This process includes term standardization using the session glossary.
+   * This process includes term standardization using the session term map.
    */
   async enrichChatTurnViaLlm(turn: ChatTurn, options: { skipTermNormalization?: boolean } = {}): Promise<ChatTurn> {
     const { sessionId, userId } = turn;
@@ -397,7 +662,7 @@ export const memoryEngine = {
     const utilityModelInfo = resolveUtilityModelInfo(turn.response.model);
 
     try {
-      // 1. Extract named entities to ensure they are in the glossary.
+      // 1. Extract named entities to ensure they have a canonical term.
       const textForNer = `${parseEntriesToConversation(
         turn.request.entries,
       )}\n${parseEntriesToConversation(turn.response.entries)}`;
@@ -414,7 +679,7 @@ export const memoryEngine = {
           loreStore.getActiveLoresForSession(sessionId, characterId, userId, response.characterInfo.userId),
         ),
         characterPromise.then((response) => historyStore.getHistories(characterId, response.characterInfo.userId)),
-        termStore.ensureAndGetTermsForPrompt(sessionId, userId, extractedKpns, utilityModelInfo),
+        termStore.ensureAndGetTermsForPrompt(sessionId, userId, extractedKpns, utilityModelInfo, textForNer),
       ]);
 
       const loreContexts = mapLoreContexts(loreRes.loreInfos);
@@ -431,6 +696,8 @@ export const memoryEngine = {
         loreContexts,
         historyContexts,
         termGuidanceMap,
+        undefined,
+        false,
       );
 
       const messages: ChatCompletionMessageParam[] = [
@@ -478,94 +745,57 @@ export const memoryEngine = {
   },
 };
 
-const getKeywordFallbackChatTurns = async (
+// Keyword overfetch. Each helper returns the store's ordered candidate window (SQL order:
+// hit score desc, source-id length asc, source-id asc) and does no ranking or exclusion of
+// semantic IDs; those happen after semantic recall resolves, so the query can overlap.
+const prefetchKeywordChatTurns = async (
   sessionId: string,
   userId: string,
   boostTerms: string[],
-  existingTurns: ChatTurn[],
-  limit = 10,
+  preExcludeIds: string[],
+  limit: number,
 ): Promise<ChatTurn[]> => {
   if (!boostTerms.length) return [];
-
-  const existingIds = new Set(existingTurns.map((turn) => turn.chatTurnId));
-  const keywordCandidateTurns =
-    (await chatStore.queryChatTurnsByKeywords(sessionId, userId, boostTerms, [...existingIds], Math.max(limit * 5, 50)))
-      .chatTurns || [];
-
-  return keywordCandidateTurns
-    .map((turn, index) => ({
-      turn,
-      index,
-      hitCount: countQueryTermHits(JSON.stringify(turn), boostTerms),
-    }))
-    .filter((item) => item.hitCount > 0)
-    .sort((left, right) => right.hitCount - left.hitCount || left.index - right.index)
-    .slice(0, limit)
-    .map((item) => item.turn);
+  return (
+    (await chatStore.queryChatTurnsByKeywords(sessionId, userId, boostTerms, preExcludeIds, limit)).chatTurns || []
+  );
 };
 
-const getKeywordFallbackHistories = async (
+const prefetchKeywordLores = async (
+  characterId: string,
+  userId: string,
+  sessionId: string,
+  boostTerms: string[],
+  limit: number,
+  creatorUserId: string,
+): Promise<LoreInfo[]> => {
+  if (!boostTerms.length) return [];
+  return (
+    (await loreStore.queryLoresByKeywords(characterId, userId, sessionId, boostTerms, [], limit, creatorUserId))
+      .loreInfos || []
+  );
+};
+
+const prefetchKeywordHistories = async (
   characterId: string,
   creatorUserId: string,
   boostTerms: string[],
-  existingHistories: HistoryInfo[],
-  limit = 10,
+  limit: number,
 ): Promise<HistoryInfo[]> => {
   if (!boostTerms.length) return [];
-
-  const existingIds = new Set(existingHistories.map((history) => history.historyId));
-  const keywordCandidateHistories =
-    (
-      await historyStore.queryHistoriesByKeywords(
-        characterId,
-        creatorUserId,
-        boostTerms,
-        [...existingIds],
-        Math.max(limit * 5, 50),
-      )
-    ).historyInfos || [];
-
-  return keywordCandidateHistories
-    .map((history, index) => ({
-      history,
-      index,
-      hitCount: countQueryTermHits(JSON.stringify(history), boostTerms),
-    }))
-    .filter((item) => item.hitCount > 0)
-    .sort((left, right) => right.hitCount - left.hitCount || left.index - right.index)
-    .slice(0, limit)
-    .map((item) => item.history);
+  return (
+    (await historyStore.queryHistoriesByKeywords(characterId, creatorUserId, boostTerms, [], limit)).historyInfos || []
+  );
 };
 
-const getKeywordFallbackRecaps = async (
+const prefetchKeywordRecaps = async (
   sessionId: string,
   userId: string,
   boostTerms: string[],
-  existingRecaps: RecapInfo[],
-  limit = 10,
+  limit: number,
 ): Promise<RecapInfo[]> => {
   if (!boostTerms.length) return [];
-
-  const existingIds = new Set(existingRecaps.map((recap) => recap.recapId));
-  const keywordCandidateRecaps = await recapStore.queryRecapsByKeywords(
-    sessionId,
-    userId,
-    boostTerms,
-    'recap',
-    [...existingIds],
-    Math.max(limit * 5, 50),
-  );
-
-  return keywordCandidateRecaps
-    .map((recap, index) => ({
-      recap,
-      index,
-      hitCount: countQueryTermHits(JSON.stringify(recap), boostTerms),
-    }))
-    .filter((item) => item.hitCount > 0)
-    .sort((left, right) => right.hitCount - left.hitCount || left.index - right.index)
-    .slice(0, limit)
-    .map((item) => item.recap);
+  return recapStore.queryRecapsByKeywords(sessionId, userId, boostTerms, 'recap', [], limit);
 };
 
 /**

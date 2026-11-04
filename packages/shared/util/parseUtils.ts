@@ -56,6 +56,14 @@ export const parseChatTurnToMetadata = (turn: ChatTurn): ChatTurnMetadata => {
   };
 };
 
+/**
+ * Parses the canonical session grammar `characterName_variant_uuid` into its components.
+ *
+ * Syntax only: this never checks that the session, character, or owner exists. The database record
+ * remains authoritative for existence and ownership. `characterName` and `variant` are single
+ * tokens; `uuid` absorbs every remaining token so a legacy underscore-containing uuid tail is not
+ * truncated. See the shared ID builder contracts.
+ */
 export const parseSessionId = (
   sessionId: string,
 ): { charName: string; variant: string; uuid: string; characterId: string } => {
@@ -63,14 +71,22 @@ export const parseSessionId = (
   if (parts.length < 3) {
     throw new Error(`Invalid session ID format: ${sessionId}`);
   }
-  return {
-    charName: parts[0],
-    variant: parts[1],
-    uuid: parts[2], // In case UUID contains underscores
-    characterId: buildCharacterId(parts[0], parts[1]),
-  };
+  const [charName, variant] = parts;
+  const uuid = parts.slice(2).join('_');
+  if (!charName || !variant || !uuid) {
+    throw new Error(`Invalid session ID format: ${sessionId}`);
+  }
+  return { charName, variant, uuid, characterId: buildCharacterId(charName, variant) };
 };
 
+/**
+ * Parses the canonical message grammar `sessionId_sequence_messageType`.
+ *
+ * The session prefix itself contains `_`, so the fixed suffix and sequence are read from the right;
+ * this also keeps legacy single-token session prefixes working. `sequence` must be a nonnegative
+ * safe integer and `type` must be exactly `request` or `response`. Syntax only: no ownership or
+ * existence check is performed. See the shared ID builder contracts.
+ */
 export const parseMessageId = (
   messageId: string,
 ): { sessionId: string; sequence: number; type: ChatMessageType; index?: number } => {
@@ -79,9 +95,29 @@ export const parseMessageId = (
     throw new Error(`Invalid message ID format: ${messageId}`);
   }
 
-  return { sessionId: parts[0], sequence: parseInt(parts[1]), type: parts[2] as ChatMessageType };
+  const type = parts[parts.length - 1] as ChatMessageType;
+  const sequenceToken = parts[parts.length - 2] ?? '';
+  const sessionId = parts.slice(0, -2).join('_');
+
+  if ((type !== 'request' && type !== 'response') || !/^\d+$/.test(sequenceToken) || sessionId.length === 0) {
+    throw new Error(`Invalid message ID format: ${messageId}`);
+  }
+
+  const sequence = Number(sequenceToken);
+  if (!Number.isSafeInteger(sequence)) {
+    throw new Error(`Invalid message ID format: ${messageId}`);
+  }
+
+  return { sessionId, sequence, type };
 };
 
+/**
+ * Parses the canonical profile grammar `sessionId_userId`.
+ *
+ * The session prefix is exactly three tokens; every remaining token belongs to the user id, so an
+ * underscore-containing user id is preserved instead of truncated. Syntax only: no ownership or
+ * existence check is performed. See the shared ID builder contracts.
+ */
 export const parseProfileId = (profileId: string): { sessionId: string; userId: string } => {
   const parts = profileId.split('_');
   if (parts.length < 4) {
@@ -90,5 +126,11 @@ export const parseProfileId = (profileId: string): { sessionId: string; userId: 
     );
   }
 
-  return { sessionId: parts.slice(0, 3).join('_'), userId: parts[3] };
+  const sessionId = parts.slice(0, 3).join('_');
+  const userId = parts.slice(3).join('_');
+  if (!sessionId || !userId) {
+    throw new Error(`Invalid profile ID format: Expected a session prefix and user id for ID "${profileId}"`);
+  }
+
+  return { sessionId, userId };
 };

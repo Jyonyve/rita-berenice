@@ -16,9 +16,10 @@ export const buildChatMessage = (
   emotion?: EmotionValue,
   model?: string,
   generationStatus?: ChatMessage['generationStatus'],
+  actionKind?: ChatMessage['actionKind'],
 ): ChatMessage => {
   const entries = parseConversationToEntries(entriesString);
-  const messageType: ChatMessageType = role === 'user' ? 'request' : 'response';
+  const messageType: ChatMessageType = role === 'assistant' ? 'response' : 'request';
   return {
     role,
     sequence,
@@ -33,5 +34,6 @@ export const buildChatMessage = (
     type: 'message',
     model: model || '',
     generationStatus,
+    actionKind,
   };
 };

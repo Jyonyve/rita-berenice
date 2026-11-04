@@ -12,25 +12,18 @@ export const useTempChatApi = () => {
 
   /**
    * Saves a temporary chat turn object.
-   * REFACTORED: Now expects an object { tempTurnId: string } from the server.
+   * REFACTORED: Now expects an object { tempTurnId: string; updatedAt: string } from the server.
    */
-  const saveTempChatTurn = useMutation<{ tempTurnId: string }, Error, TempChatTurn>({
+  const saveTempChatTurn = useMutation<{ tempTurnId: string; updatedAt: string }, Error, TempChatTurn>({
     mutationFn: async (tempData) => {
       const url = genApiUrl(MODULE_NAMES.TEMP, 'saveTempChatTurn');
-      const response = await apiClient.post<{ tempTurnId: string }>(url, tempData);
+      const response = await apiClient.post<{ tempTurnId: string; updatedAt: string }>(url, tempData);
       return response.data;
     },
     onSuccess: (data, variables) => {
       // Invalidate the specific temp chat turn that was saved
       queryClient.invalidateQueries({
-        queryKey: [
-          'tempChat',
-          'detail',
-          'getTempChatTurn',
-          variables.sessionId,
-          variables.sequence,
-          variables.setCount,
-        ],
+        queryKey: ['tempChat', 'detail', 'getTempChatTurn', variables.sessionId, variables.sequence],
       });
     },
   });

@@ -13,6 +13,7 @@ import { loreCharacterLinks, lores } from '../db/schema.js';
 import { loreToDocument } from '../util/documentUtils.js';
 import {
   buildLoreCandidateWhere,
+  buildLoreKeywordSearchScope,
   hydrateLoreRow,
   loreCandidateIdProjection,
   shouldEnqueueLoreEmbedding,
@@ -58,6 +59,13 @@ test('Lore persistence uses relational columns instead of an aggregate data JSON
 
 test('RAG candidate selection fetches only Lore IDs before vector ranking', () => {
   assert.deepEqual(Object.keys(loreCandidateIdProjection), ['loreId']);
+});
+
+test('lore keyword fallback is restricted to SQL-authorized candidate IDs', () => {
+  assert.deepEqual(buildLoreKeywordSearchScope(['lore-a', 'lore-b']), {
+    sourceType: 'lore',
+    sourceIds: ['lore-a', 'lore-b'],
+  });
 });
 
 test('lore candidates are filtered by creator authority, session ownership, and retrieval state in SQL', () => {

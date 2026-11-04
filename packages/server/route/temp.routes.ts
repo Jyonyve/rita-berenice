@@ -1,3 +1,4 @@
+import { SaveTempChatTurnBodySchema } from '../util/schemaUtils.js';
 // src/server/routes/tempChat.routes.ts
 import express, { type Request, type Response, type Router } from 'express';
 import { verifySession } from 'supertokens-node/recipe/session/framework/express';
@@ -11,9 +12,11 @@ import {
   validateSequenceRule,
   validateServiceId,
 } from '../util/routeHelpers.js';
-import { ApiError, TempChatTurn } from '@rita-berenice/shared/domain';
+import { ApiError, ChatMessageSet, TempChatTurn } from '@rita-berenice/shared/domain';
 import { isResponseEditAllowed, serializeChatEntries } from '@rita-berenice/shared/util';
 import { assertOwnedSession, getSessionUserId } from '../util/authUtils.js';
+import { preserveGenerationRetryIdentity } from '../service/orchestrationService.js';
+import { preserveTrackerAfterEdit } from '../util/trackerEditUtils.js';
 
 const router: Router = express.Router();
 router.use(verifySession());
@@ -30,9 +33,12 @@ const collectionType = RESOURCES.TEMP;
 router.post(
   genRoutePattern('saveTempChatTurn'),
   asyncHandler(async (req: Request, res: Response<{ tempTurnId: string }>): Promise<void> => {
-    const { sessionId, sequence } = req.body;
+    const parsed = SaveTempChatTurnBodySchema.safeParse(req.body);
+    if (!parsed.success) throw new ApiError(400, 'Invalid temporary response.', undefined, parsed.error.flatten());
+    req.body = parsed.data;
+    const { sessionId, sequence } = parsed.data;
     validateServiceId(sessionId, collectionType);
-    validateRequestData(req.body, 'body', ['sessionId', 'sequence', 'chatTurnSets']);
+    validateRequestData(req.body, 'body', ['sessionId', 'sequence', 'chatTurnSets', 'updatedAt']);
     await assertOwnedSession(req, sessionId);
     req.body.userId = getSessionUserId(req);
 
@@ -42,6 +48,15 @@ router.post(
       throw error;
     });
     const storedTurn = storedResponse?.tempChatTurn;
+    if (!storedTurn) throw new ApiError(409, 'This temporary response was deleted.');
+    if (incomingTurn.updatedAt !== storedTurn.updatedAt)
+      throw new ApiError(409, 'Temporary candidates changed. Reload before editing.');
+    if (
+      incomingTurn.chatTurnSets.length !== storedTurn.chatTurnSets.length ||
+      incomingTurn.chatTurnSets.some((set) => !storedTurn.chatTurnSets.some((original) => original.setNo === set.setNo))
+    ) {
+      throw new ApiError(409, 'Temporary candidates changed. Reload before editing.');
+    }
     if (storedTurn) {
       for (const incomingSet of incomingTurn.chatTurnSets) {
         const storedSet = storedTurn.chatTurnSets.find((candidate) => candidate.setNo === incomingSet.setNo);
@@ -57,7 +72,30 @@ router.post(
       }
     }
 
-    const response = await tempStore.saveTempChatTurn(incomingTurn);
+    const response = await tempStore.saveTempChatTurn(
+      {
+        ...storedTurn,
+        updatedAt: incomingTurn.updatedAt,
+        chatTurnSets: storedTurn.chatTurnSets.map((storedSet) => {
+          const incomingSet = incomingTurn.chatTurnSets.find((candidate) => candidate.setNo === storedSet.setNo);
+          if (!incomingSet) return storedSet;
+          const editableCandidate: ChatMessageSet = {
+            ...storedSet,
+            request: { ...storedSet.request, entries: incomingSet.request.entries },
+            response: {
+              ...storedSet.response,
+              entries: incomingSet.response.entries,
+              tracker: preserveTrackerAfterEdit(storedSet.response, incomingSet.response),
+            },
+          };
+          return {
+            ...editableCandidate,
+            response: preserveGenerationRetryIdentity(storedSet, editableCandidate),
+          };
+        }),
+      },
+      { expectedUpdatedAt: storedTurn.updatedAt },
+    );
     res.status(200).json(response);
   }),
 );

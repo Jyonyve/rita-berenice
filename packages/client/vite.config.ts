@@ -2,18 +2,15 @@
 import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'node:path';
+import fs from 'node:fs/promises';
+import { isBundledPublicAsset } from './publicAssetPolicy.js';
 import { fileURLToPath } from 'node:url';
-import { builtinModules } from 'node:module';
-import { nodePolyfills } from 'vite-plugin-node-polyfills';
 import svgr from 'vite-plugin-svgr';
-import tsconfigPaths from 'vite-tsconfig-paths';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const nodeBuiltinModules = builtinModules.map((m) => `node:${m}`);
-const allBuiltinModules = [...new Set([...builtinModules, ...nodeBuiltinModules])];
 
-export default defineConfig(({ mode, isSsrBuild }) => {
+export default defineConfig(({ mode }) => {
   const isStaticBuild = mode === 'static';
   const isProduction = mode === 'production';
   const rootDir = path.resolve(__dirname, '../../');
@@ -24,21 +21,45 @@ export default defineConfig(({ mode, isSsrBuild }) => {
     cacheDir: '../../.vite_cache',
     envDir: rootDir,
     publicDir: '../../public',
-    ssr: {
-      // `@emotion/server` is a Node-side library (html-tokenize -> readable-stream). Bundling it
-      // into the SSR output drags CommonJS Node internals in and breaks the bundle at import time,
-      // so it stays external while the browser-facing emotion/MUI packages keep being inlined.
-      external: [...allBuiltinModules, '@emotion/server', '@emotion/server/create-instance'],
-      noExternal: [/^@mui\//, /^@emotion\/(?!server)/, 'react-router'],
-      target: 'node',
-    },
 
     plugins: [
+      {
+        name: 'bundled-public-assets-only',
+        configureServer(server) {
+          server.middlewares.use((req, res, next) => {
+            let requestPath: string;
+            try {
+              requestPath = decodeURIComponent((req.url || '/').split('?')[0]);
+            } catch {
+              res.statusCode = 404;
+              res.end();
+              return;
+            }
+            if (!isBundledPublicAsset(requestPath)) {
+              res.statusCode = 404;
+              res.end();
+              return;
+            }
+            next();
+          });
+        },
+        async writeBundle(output) {
+          if (!output.dir) return;
+          const publicRoot = path.resolve(rootDir, 'public');
+          await fs.cp(publicRoot, output.dir, {
+            recursive: true,
+            filter: (source) => {
+              const relative = path.relative(publicRoot, source).split(path.sep).join('/');
+              // Keep traversing the three category directories so their bundled defaults survive.
+              return (
+                ['assets/character', 'assets/profile', 'assets/user'].includes(relative) ||
+                isBundledPublicAsset(relative)
+              );
+            },
+          });
+        },
+      },
       react({ jsxImportSource: '@emotion/react', babel: { plugins: ['@emotion/babel-plugin'] } }),
-      // Browser polyfills for Node builtins must never be injected into the SSR bundle: they would
-      // shadow the real `util`/`buffer`/`stream` that server-side dependencies rely on.
-      ...(isSsrBuild ? [] : [nodePolyfills({ protocolImports: true })]),
-      tsconfigPaths({ root: '../../' }),
       svgr(),
     ],
 
@@ -60,6 +81,7 @@ export default defineConfig(({ mode, isSsrBuild }) => {
     build: {
       outDir: '../../dist/client',
       emptyOutDir: true,
+      copyPublicDir: false,
       target: 'baseline-widely-available',
       // target: 'es2022',
       sourcemap: !isProduction,
@@ -68,30 +90,26 @@ export default defineConfig(({ mode, isSsrBuild }) => {
 
       rollupOptions: {
         // The HTML entry and the vendor-chunk split below describe the browser bundle only.
-        // Vite supplies its own entry for `--ssr`, and manual chunking there produces circular
-        // vendor chunks that break CommonJS interop (react-is) at import time.
-        input: isSsrBuild ? undefined : path.resolve(__dirname, 'index.html'),
+        input: path.resolve(__dirname, 'index.html'),
         output: {
-          manualChunks: isSsrBuild
-            ? undefined
-            : (id: string) => {
-                if (id.includes('node_modules')) {
-                  if (id.includes('@mui') || id.includes('@emotion')) {
-                    return 'vendor-mui';
-                  }
-                  if (id.includes('react')) {
-                    return 'vendor-react';
-                  }
-                  if (id.includes('supertokens')) {
-                    return 'vendor-auth';
-                  }
-                  if (id.includes('langchain')) {
-                    return 'vendor-langchain';
-                  }
-                  return 'vendor';
-                }
-                return undefined;
-              },
+          manualChunks: (id: string) => {
+            if (id.includes('node_modules')) {
+              if (id.includes('@mui') || id.includes('@emotion')) {
+                return 'vendor-mui';
+              }
+              if (id.includes('react')) {
+                return 'vendor-react';
+              }
+              if (id.includes('supertokens')) {
+                return 'vendor-auth';
+              }
+              if (id.includes('langchain')) {
+                return 'vendor-langchain';
+              }
+              return 'vendor';
+            }
+            return undefined;
+          },
           chunkFileNames: (chunkInfo) => {
             const facadeModuleId = chunkInfo.facadeModuleId ? chunkInfo.facadeModuleId.split('/').pop() : 'chunk';
             return `js/${facadeModuleId}-[hash].js`;
@@ -102,10 +120,16 @@ export default defineConfig(({ mode, isSsrBuild }) => {
       write: true,
     },
 
-    esbuild: { target: 'es2022', logOverride: { 'this-is-undefined-in-esm': 'silent' } },
+    // NOTE (Vite 8): the legacy `esbuild` transform-option key is ignored when Oxc
+    // options are present, so no per-transform esbuild tuning lives here. JS
+    // minification still explicitly uses esbuild via `minify: 'esbuild'` above.
 
     resolve: {
       alias: { '@rita-berenice/shared': path.resolve(__dirname, '../shared') },
+      // Native Vite 8 tsconfig-paths resolution. No tsconfig in this repo
+      // defines `paths`/`baseUrl`, so this is currently a no-op safety net;
+      // `@rita-berenice/shared` resolves via the alias above plus workspace link.
+      tsconfigPaths: true,
       dedupe: ['react', 'react-dom', '@emotion/react', '@emotion/styled', '@emotion/cache'],
     },
   };

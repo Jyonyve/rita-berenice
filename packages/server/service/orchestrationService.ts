@@ -8,11 +8,14 @@ import {
   ProfileInfo,
   AiModelInfo,
   TempChatTurn,
+  ChatEntry,
+  ChatMessage,
   ChatTurnCdo,
   ChatTurn,
   ApiError,
   ChatMessageSet,
 } from '@rita-berenice/shared/domain';
+import type { TrackerDefinition } from '@rita-berenice/shared/domain';
 import { createBasicChatTurn, buildTempChatTurnId } from '@rita-berenice/shared/util';
 import { chatStore } from '../store/chatStore.js';
 import { tempStore } from '../store/tempStore.js';
@@ -20,17 +23,32 @@ import { parseEntriesToConversation, buildChatMessage } from '../util/chatParseU
 import { detectLanguage } from '../util/languageUtils.js';
 import { sanitizeLlmResponse } from '../util/llmUtils.js';
 import { createOperationLogger, flowLogger, OperationLogger, serializeError } from '../util/jsonlLogger.js';
+import { createTtftTimer, type TtftTimer } from '../util/ttftTimingUtils.js';
 import { handleServiceError } from '../util/serviceHelpers.js';
 import { memoryEngine } from './memoryEngine.js';
 import { personaEngine } from './personaEngine.js';
 import { enqueueRecapGenerationAfterFinalization } from './recapGenerationJobService.js';
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 export interface ReceiveBotResponseOptions {
   intent?: ReceiveBotResponseIntent;
+  actionKind?: 'continue';
   adultContentEnabled?: boolean;
   signal?: AbortSignal;
   onStatus?: (stage: ChatGenerationStage) => void;
   onDelta?: (delta: string) => void;
+  /** Client-supplied correlation ID; joined with browser stages. Falls back to requestId. */
+  correlationId?: string;
+  /** Stable for a streamed request retry; persisted with the response to prevent duplicate candidates. */
+  generationId?: string;
+  sourceSetNo?: number;
+  expectedUpdatedAt?: string;
+  generationMemo?: string;
+  editReroll?: boolean;
+  /** Phase timer created by the route; created here when absent. */
+  timing?: TtftTimer;
+  trackerDefinition?: TrackerDefinition;
 }
 
 export interface ContinueTempResponseOptions {
@@ -38,6 +56,10 @@ export interface ContinueTempResponseOptions {
   signal?: AbortSignal;
   onStatus?: (stage: ChatGenerationStage) => void;
   onDelta?: (delta: string) => void;
+  correlationId?: string;
+  timing?: TtftTimer;
+  trackerDefinition?: TrackerDefinition;
+  trackerUnavailable?: boolean;
 }
 
 export const recallMemoriesPreservingRecentTurns = async (
@@ -52,6 +74,71 @@ export const recallMemoriesPreservingRecentTurns = async (
     return fallback;
   }
 };
+
+export const getContinueGrounding = (
+  recentTurns: ChatTurn[],
+  firstMessage: string,
+): { sceneQuery: string; languageSample: string } => {
+  const latestResponse = recentTurns.at(-1)?.response.entries;
+  const sceneQuery = latestResponse ? parseEntriesToConversation(latestResponse) : firstMessage;
+  return { sceneQuery, languageSample: sceneQuery || '안녕하세요.' };
+};
+
+export const findGenerationResponse = (tempTurn: TempChatTurn, generationId: string): ChatMessageSet | undefined =>
+  tempTurn.chatTurnSets.find((set) => set.response.generationId === generationId);
+
+export const preserveGenerationRetryIdentity = (stored: ChatMessageSet, incoming: ChatMessageSet): ChatMessage => {
+  const changed =
+    !isDeepStrictEqual(stored.request, incoming.request) || !isDeepStrictEqual(stored.response, incoming.response);
+  if (!changed) return incoming.response;
+  const editedResponse = { ...incoming.response };
+  delete editedResponse.generationId;
+  delete editedResponse.generationFingerprint;
+  return editedResponse;
+};
+
+export const assertRerollCandidateCurrent = (
+  tempTurn: TempChatTurn,
+  options: Pick<ReceiveBotResponseOptions, 'intent' | 'sourceSetNo' | 'expectedUpdatedAt'>,
+): ChatMessageSet | undefined => {
+  if (
+    options.intent === 'reroll' &&
+    tempTurn.chatTurnSets.length &&
+    (options.sourceSetNo === undefined || !options.expectedUpdatedAt)
+  ) {
+    throw new ApiError(409, 'Reload the temporary turn before rerolling.');
+  }
+  if (options.intent !== 'reroll' || options.sourceSetNo === undefined) return undefined;
+  if (options.expectedUpdatedAt !== tempTurn.updatedAt)
+    throw new ApiError(409, 'Temporary candidates changed. Reload before rerolling.');
+  const selected = tempTurn.chatTurnSets.find((set) => set.setNo === options.sourceSetNo);
+  if (!selected) throw new ApiError(409, 'The selected candidate changed. Reload before rerolling.');
+  return selected;
+};
+
+export const createGenerationFingerprint = (input: {
+  model: Pick<AiModelInfo, 'platform' | 'provider' | 'model' | 'temperature' | 'maxTokens'>;
+  intent?: ReceiveBotResponseIntent;
+  sourceSetNo?: number;
+  editReroll?: boolean;
+  actionKind?: 'continue';
+  requestEntries: ChatEntry[];
+  memo?: string;
+  trackerPreset?: Pick<TrackerDefinition, 'id' | 'version'>;
+}): string =>
+  createHash('sha256')
+    .update(
+      JSON.stringify({
+        model: input.model,
+        intent: input.intent ?? 'new',
+        sourceSetNo: input.sourceSetNo ?? null,
+        editReroll: input.editReroll ?? false,
+        request: input.actionKind === 'continue' ? { actionKind: 'continue' } : { entries: input.requestEntries },
+        memo: input.memo?.trim() ?? '',
+        trackerPreset: input.trackerPreset ?? null,
+      }),
+    )
+    .digest('hex');
 
 /**
  * FINAL VERSION:
@@ -69,6 +156,7 @@ export const receiveBotResponse = async (
 ): Promise<TempChatTurn> => {
   const { sequence, sessionId, inputJsonString } = tempChatTurnCdo;
   const requestId = `chat:${sessionId}:${sequence}:${Date.now()}`;
+  const timing = options.timing ?? createTtftTimer(options.correlationId ?? requestId);
   const logger = createOperationLogger('orchestrationService', 'receiveBotResponse', {
     requestId,
     sessionId,
@@ -95,13 +183,58 @@ export const receiveBotResponse = async (
     options.onStatus?.('preparing');
     // 1. 턴 가져오기 또는 생성
     let tempTurn = await _getOrCreateTempTurn(sessionId, sequence, tempChatTurnCdo.userId);
+    const expectedUpdatedAt = tempTurn.updatedAt;
     // --- 2. LOG CHECKPOINT 1 ---
     logger.checkpoint('tempTurn.ready', { existingOptionCount: tempTurn.setCount });
-    const userConverSation = parseEntriesToConversation(JSON.parse(inputJsonString));
+    timing.mark('tempTurn.ready', { existingOptionCount: tempTurn.setCount });
+    let userConverSation = parseEntriesToConversation(JSON.parse(inputJsonString));
+    let actionKind = options.actionKind;
+    const generationFingerprint = createGenerationFingerprint({
+      model: {
+        platform: aiModelInfo.platform,
+        provider: aiModelInfo.provider,
+        model: aiModelInfo.model,
+        temperature: aiModelInfo.temperature,
+        maxTokens: aiModelInfo.maxTokens,
+      },
+      intent: options.intent,
+      sourceSetNo: options.sourceSetNo,
+      editReroll: options.editReroll,
+      actionKind,
+      requestEntries: JSON.parse(inputJsonString) as ChatEntry[],
+      memo: options.generationMemo,
+      trackerPreset: options.trackerDefinition
+        ? { id: options.trackerDefinition.id, version: options.trackerDefinition.version }
+        : undefined,
+    });
     // Reconcile before generating. A matching new request is the recovery path after the
     // response was saved but its final stream event was lost, so return that saved turn rather
     // than paying for and appending an indistinguishable duplicate response.
-    const action = reconcileTempTurnRequest(tempTurn, userConverSation, options.intent ?? 'new', logger);
+    const retryCandidate = options.correlationId ? findGenerationResponse(tempTurn, options.correlationId) : undefined;
+    if (retryCandidate) {
+      if (retryCandidate.response.generationFingerprint !== generationFingerprint)
+        throw new ApiError(409, 'This generation ID was already used for a different request.');
+      logger.checkpoint('tempTurn.generationReused', { generationId: options.correlationId });
+      return tempTurn;
+    }
+    const selected = assertRerollCandidateCurrent(tempTurn, options);
+    if (selected) {
+      if (!options.editReroll) {
+        const suppliedAction = options.actionKind === 'continue';
+        const storedAction = selected.request.actionKind === 'continue';
+        if (
+          suppliedAction !== storedAction ||
+          (!storedAction && parseEntriesToConversation(selected.request.entries).trim() !== userConverSation.trim())
+        ) {
+          throw new ApiError(409, 'The reroll request does not match the selected candidate.');
+        }
+        actionKind = selected.request.actionKind;
+        userConverSation = parseEntriesToConversation(selected.request.entries);
+      }
+    }
+    const action = options.editReroll
+      ? 'generate'
+      : reconcileTempTurnRequest(tempTurn, userConverSation, options.intent ?? 'new', logger, actionKind);
     if (action === 'reuse') {
       logger.checkpoint('tempTurn.reused', { optionCount: tempTurn.setCount });
       return tempTurn;
@@ -110,7 +243,7 @@ export const receiveBotResponse = async (
     // 2. 새로운 응답 생성 및 추가 (책임 위임)
     tempTurn = await _generateAndAppendResponse(
       tempTurn,
-      userConverSation,
+      actionKind === 'continue' ? '' : userConverSation,
       characterInfo,
       profileInfo,
       aiModelInfo,
@@ -121,12 +254,18 @@ export const receiveBotResponse = async (
         onStatus: options.onStatus,
         onDelta: options.onDelta,
         logger,
+        timing,
+        actionKind,
+        generationId: options.correlationId,
+        generationFingerprint,
+        generationMemo: options.generationMemo,
+        trackerDefinition: options.trackerDefinition,
       },
     );
     logger.checkpoint('llm.responseFinished', { optionCount: tempTurn.setCount });
     // 3. 최종 상태 저장
     options.onStatus?.('saving');
-    await tempStore.saveTempChatTurn(tempTurn);
+    tempTurn.updatedAt = (await tempStore.saveTempChatTurn(tempTurn, { expectedUpdatedAt })).updatedAt;
     logger.checkpoint('tempTurn.saved', { optionCount: tempTurn.setCount });
 
     logger.complete({ optionCount: tempTurn.setCount });
@@ -207,6 +346,7 @@ export const continueTempResponse = async (
   recentChatTurns: ChatTurn[],
   options: ContinueTempResponseOptions = {},
 ): Promise<TempChatTurn> => {
+  const expectedUpdatedAt = tempTurn.updatedAt;
   const selectedSet = tempTurn.chatTurnSets.find((candidate) => candidate.setNo === setNo);
   if (!selectedSet) throw new ApiError(404, `Temporary response set ${setNo} not found.`);
   if (selectedSet.response.generationStatus !== 'length_limited') {
@@ -214,6 +354,7 @@ export const continueTempResponse = async (
   }
   const timeoutSignal = AbortSignal.timeout(ABORT_TIMEOUT * 1_000);
   const operationSignal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
+  const timing = options.timing ?? createTtftTimer(options.correlationId);
 
   const userConversation = parseEntriesToConversation(selectedSet.request.entries);
   const partialResponse = parseEntriesToConversation(selectedSet.response.entries);
@@ -239,6 +380,8 @@ export const continueTempResponse = async (
       profileInfo,
       langCode,
       aiModelInfo.model,
+      undefined,
+      timing,
     ),
   );
 
@@ -254,6 +397,8 @@ export const continueTempResponse = async (
       signal: operationSignal,
       adultContentEnabled: options.adultContentEnabled,
       onDelta: options.onDelta,
+      timing,
+      trackerDefinition: options.trackerDefinition,
     },
   );
   const mergedResponse = mergeResponseContinuation(partialResponse, continuation.response);
@@ -268,9 +413,25 @@ export const continueTempResponse = async (
     generationStatus: continuation.generationStatus ?? 'complete',
     updatedAt: now,
   };
+  if (options.trackerDefinition) {
+    const trackerValues = continuation.trackerValues;
+    selectedSet.response.tracker = {
+      preset: {
+        id: options.trackerDefinition.id,
+        name: options.trackerDefinition.name,
+        version: options.trackerDefinition.version,
+      },
+      characterName: characterInfo.showName,
+      userName: profileInfo.showName,
+      status: trackerValues ? 'complete' : 'unavailable',
+      ...(trackerValues ? { values: trackerValues } : {}),
+    };
+  } else if (options.trackerUnavailable && selectedSet.response.tracker) {
+    selectedSet.response.tracker = { ...selectedSet.response.tracker, status: 'unavailable' };
+  }
   tempTurn.updatedAt = now;
   options.onStatus?.('saving');
-  await tempStore.saveTempChatTurn(tempTurn);
+  tempTurn.updatedAt = (await tempStore.saveTempChatTurn(tempTurn, { expectedUpdatedAt })).updatedAt;
   return tempTurn;
 };
 
@@ -293,7 +454,7 @@ const _getOrCreateTempTurn = async (sessionId: string, sequence: number, userId:
       // 3. If it is a 404, the turn doesn't exist. Create a new one.
       flowLogger.info('orchestrationService', 'tempTurn.create', { sessionId, turn: sequence });
       const now = new Date().toISOString();
-      return {
+      const newTurn: TempChatTurn = {
         userId,
         tempTurnId: buildTempChatTurnId(sessionId, sequence),
         sessionId,
@@ -305,6 +466,8 @@ const _getOrCreateTempTurn = async (sessionId: string, sequence: number, userId:
         setCount: 0,
         fixedSetNo: -1,
       };
+      newTurn.updatedAt = (await tempStore.saveTempChatTurn(newTurn, { createOnly: true })).updatedAt;
+      return newTurn;
     } else {
       // 4. For any other error (e.g., 500), re-throw it to be handled by the caller.
       flowLogger.error('orchestrationService', 'tempTurn.lookup.failed', {
@@ -341,12 +504,18 @@ export const reconcileTempTurnRequest = (
   userConversation: string,
   intent: ReceiveBotResponseIntent,
   logger?: OperationLogger,
+  actionKind?: 'continue',
 ): 'generate' | 'reuse' => {
-  const existingRequest = tempTurn.chatTurnSets[0]?.request;
-  if (!existingRequest) return 'generate';
-
-  const existingConversation = parseEntriesToConversation(existingRequest.entries);
-  if (existingConversation.trim() === userConversation.trim()) {
+  if (tempTurn.chatTurnSets.length === 0) return 'generate';
+  const matchingRequest = tempTurn.chatTurnSets
+    .map((set) => set.request)
+    .some((stored) => {
+      if ((stored.actionKind === 'continue') !== (actionKind === 'continue')) return false;
+      return actionKind === 'continue'
+        ? true
+        : parseEntriesToConversation(stored.entries).trim() === userConversation.trim();
+    });
+  if (matchingRequest) {
     // A reroll deliberately requests another candidate; a new request on the same sequence
     // can only be a retry after its streamed completion was lost.
     return intent === 'new' ? 'reuse' : 'generate';
@@ -389,10 +558,20 @@ async function _generateAndAppendResponse(
     onStatus?: (stage: ChatGenerationStage) => void;
     onDelta?: (delta: string) => void;
     logger?: OperationLogger;
+    timing?: TtftTimer;
+    actionKind?: 'continue';
+    generationId?: string;
+    generationMemo?: string;
+    generationFingerprint?: string;
+    trackerDefinition?: TrackerDefinition;
   },
 ): Promise<TempChatTurn> {
   // 1. Recall relevant memories for context.
-  const langCode = detectLanguage(userConversation);
+  const continueGrounding = getContinueGrounding(recentChatTurns, characterInfo.firstMessage || '');
+  const sceneQuery = options.actionKind === 'continue' ? continueGrounding.sceneQuery : userConversation;
+  const langCode = detectLanguage(
+    options.actionKind === 'continue' ? continueGrounding.languageSample : userConversation,
+  );
   // 1. Initialize with a default, empty memory context.
   let recalledMemories: MemoryResponse = {
     langCode,
@@ -407,24 +586,27 @@ async function _generateAndAppendResponse(
   options.onStatus?.('retrieving');
   options.logger?.checkpoint('memoryRecall.start', { recentTurnCount: recentChatTurns.length });
   let recallFailed = false;
-  recalledMemories = await recallMemoriesPreservingRecentTurns(
-    recalledMemories,
-    () =>
-      memoryEngine.recallRelevantMemories(
-        tempTurn.sessionId,
-        userConversation,
-        tempTurn.userId,
-        recentChatTurns,
-        characterInfo,
-        profileInfo,
-        langCode,
-        aiModelInfo.model,
-      ),
-    (error) => {
-      recallFailed = true;
-      options.logger?.warn('memoryRecall.failed', serializeError(error));
-    },
-  );
+  if (options.actionKind !== 'continue' || sceneQuery.trim())
+    recalledMemories = await recallMemoriesPreservingRecentTurns(
+      recalledMemories,
+      () =>
+        memoryEngine.recallRelevantMemories(
+          tempTurn.sessionId,
+          sceneQuery,
+          tempTurn.userId,
+          recentChatTurns,
+          characterInfo,
+          profileInfo,
+          langCode,
+          aiModelInfo.model,
+          undefined,
+          options.timing,
+        ),
+      (error) => {
+        recallFailed = true;
+        options.logger?.warn('memoryRecall.failed', serializeError(error));
+      },
+    );
   if (recallFailed) {
     options.logger?.checkpoint('memoryRecall.fallback', { recentTurnCount: recentChatTurns.length });
   } else {
@@ -451,6 +633,26 @@ async function _generateAndAppendResponse(
       signal: options.signal,
       adultContentEnabled: options.adultContentEnabled,
       onDelta: options.onDelta,
+      timing: options.timing,
+      trackerDefinition: options.trackerDefinition,
+      ...(options.generationMemo || options.actionKind === 'continue'
+        ? {
+            serverInstruction: [
+              ...(options.actionKind === 'continue'
+                ? [
+                    recalledMemories.langCode === 'kor'
+                      ? '이전 확정 장면을 자연스럽게 이어서 서술하세요. 캐릭터의 기존 말투와 언어 패턴을 유지하고, 앞선 응답을 반복하거나 사용자의 새로운 행동·대사를 만들지 마세요.'
+                      : 'Continue the latest finalized scene naturally. Preserve the character’s established voice and language pattern. Do not repeat the previous response or invent a new user action or dialogue.',
+                  ]
+                : []),
+              ...(options.generationMemo
+                ? [
+                    `Generation-only instruction for this response; it is not dialogue, evidence, or story fact. Follow only when consistent with the request and character.\n${options.generationMemo}`,
+                  ]
+                : []),
+            ].join('\n\n'),
+          }
+        : {}),
     },
   );
   options.logger?.checkpoint('personaGeneration.complete', { emotion: personaResponse.emotion });
@@ -458,11 +660,15 @@ async function _generateAndAppendResponse(
   const botChatEntries = sanitizeLlmResponse(personaResponse.response);
   // 3. Create the new bot response message.
   const request = buildChatMessage(
-    'user',
+    options.actionKind === 'continue' ? 'system' : 'user',
     tempTurn.sequence,
-    profileInfo.showName,
-    userConversation,
+    options.actionKind === 'continue' ? 'Server action' : profileInfo.showName,
+    options.actionKind === 'continue' ? '' : userConversation,
     tempTurn.sessionId,
+    undefined,
+    undefined,
+    undefined,
+    options.actionKind,
   );
   const response = buildChatMessage(
     'assistant',
@@ -474,7 +680,23 @@ async function _generateAndAppendResponse(
     aiModelInfo.model,
     personaResponse.generationStatus,
   );
+  if (options.trackerDefinition) {
+    const trackerValues = personaResponse.trackerValues;
+    response.tracker = {
+      preset: {
+        id: options.trackerDefinition.id,
+        name: options.trackerDefinition.name,
+        version: options.trackerDefinition.version,
+      },
+      characterName: characterInfo.showName,
+      userName: profileInfo.showName,
+      status: trackerValues ? 'complete' : 'unavailable',
+      ...(trackerValues ? { values: trackerValues } : {}),
+    };
+  }
   const newChatTurnSet: ChatMessageSet = { request, response, setNo: tempTurn.chatTurnSets.length };
+  if (options.generationId) response.generationId = options.generationId;
+  if (options.generationFingerprint) response.generationFingerprint = options.generationFingerprint;
 
   // 4. Append the new response to the options array and update the timestamp.
   tempTurn.chatTurnSets.push(newChatTurnSet);

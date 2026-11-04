@@ -1,86 +1,87 @@
-// src/client/util/idbUtils.ts
+import type { DisplayTurn } from '@rita-berenice/shared/domain';
+import { openDB, type IDBPDatabase } from 'idb';
 
-import { ChatTurn, DisplayTurn } from '@rita-berenice/shared/domain';
-import { openDB, IDBPDatabase } from 'idb';
-
-const DB_NAME = 'ChatTurnDB';
 const STORE_NAME = 'messages';
-const VERSION = 2; // Increment DB version to trigger the upgrade
+const databases = new Map<string, Promise<IDBPDatabase>>();
+const epochs = new Map<string, number>();
 
-// Define a compound key for uniqueness
-type MessageKey = [string, number]; // [sessionId, sequence]
+const epochFor = (userId: string) => epochs.get(userId) ?? 0;
 
-export const initDB = async (): Promise<IDBPDatabase> => {
-  const db = await openDB(DB_NAME, VERSION, {
-    upgrade(db, oldVersion) {
-      if (oldVersion < 2) {
-        // Re-create the store with a compound key and a proper index
-        if (db.objectStoreNames.contains(STORE_NAME)) {
-          db.deleteObjectStore(STORE_NAME);
-        }
+export const initDB = (userId: string): Promise<IDBPDatabase> => {
+  if (!userId) return Promise.reject(new Error('A cache owner is required.'));
+  let pending = databases.get(userId);
+  if (!pending) {
+    // Legacy, unscoped ChatTurnDB is intentionally never read.
+    pending = openDB(`ChatTurnDB:${encodeURIComponent(userId)}`, 1, {
+      upgrade(db) {
         const store = db.createObjectStore(STORE_NAME, { keyPath: ['sessionId', 'sequence'] });
-        // Create an index on sessionId to query by session
         store.createIndex('by-session', 'sessionId');
-      }
-    },
-  });
-  return db;
+      },
+    });
+    databases.set(userId, pending);
+    void pending.catch(() => {
+      if (databases.get(userId) === pending) databases.delete(userId);
+    });
+  }
+  return pending;
 };
 
-// Now accepts sessionId to fetch only relevant messages
+export const loadAllCachedMessagesForSession = async (userId: string, sessionId: string): Promise<DisplayTurn[]> => {
+  const epoch = epochFor(userId);
+  const db = await initDB(userId);
+  const rows = (await db.getAllFromIndex(STORE_NAME, 'by-session', sessionId)) as DisplayTurn[];
+  return epoch === epochFor(userId)
+    ? rows.filter((row) => row.userId === userId).sort((a, b) => b.sequence - a.sequence)
+    : [];
+};
+
 export const getCachedMessages = async (
+  userId: string,
   sessionId: string,
   beforeSequence: number,
   batchSize: number,
-): Promise<ChatTurn[]> => {
-  const db = await initDB();
-  const tx = db.transaction(STORE_NAME, 'readonly');
-  const index = tx.store.index('by-session');
-  // Query the index for the specific session, then sort by sequence manually
-  const allMessagesForSession = await index.getAll(sessionId);
-
-  // Filter and sort in memory
-  const relevantMessages = allMessagesForSession
-    .filter((msg) => msg.sequence < beforeSequence)
-    .sort((a, b) => b.sequence - a.sequence)
+): Promise<DisplayTurn[]> =>
+  (await loadAllCachedMessagesForSession(userId, sessionId))
+    .filter((row) => row.sequence < beforeSequence)
     .slice(0, batchSize);
 
-  await tx.done;
-  return relevantMessages;
-};
-
-// No change needed here, as the keyPath is set on the object.
-// The puts are issued together and awaited once at the end rather than one at a time: awaiting
-// each put in turn serializes the whole batch, and a session's history can run to thousands of
-// turns, all written while the user is looking at the freshly opened chat.
-export const saveMessagesToCache = async (messages: DisplayTurn[]) => {
-  if (messages.length === 0) return;
-  const db = await initDB();
+export const saveMessagesToCache = async (userId: string, messages: DisplayTurn[]): Promise<void> => {
+  if (!messages.length) return;
+  const epoch = epochFor(userId);
+  const db = await initDB(userId);
+  if (epoch !== epochFor(userId)) return;
   const tx = db.transaction(STORE_NAME, 'readwrite');
-  const writes = messages.map((msg) => tx.store.put(msg));
-  await Promise.all([...writes, tx.done]);
+  await Promise.all([...messages.filter((row) => row.userId === userId).map((row) => tx.store.put(row)), tx.done]);
 };
 
-// This function is now session-specific
-export const loadAllCachedMessagesForSession = async (sessionId: string): Promise<DisplayTurn[]> => {
-  const db = await initDB();
-  const tx = db.transaction(STORE_NAME, 'readonly');
-  const index = tx.store.index('by-session');
-  const all = await index.getAll(sessionId); // Use the index to get all messages for the session
-  await tx.done;
-  return all.sort((a, b) => b.sequence - a.sequence); // Sort by sequence descending
-};
-
-// Add a function to clear the cache for a specific session if needed
-export const clearSessionCache = async (sessionId: string) => {
-  const db = await initDB();
+// A full server snapshot replaces the cached session in one transaction, including
+// the empty snapshot. A deleted turn therefore cannot return on the next visit.
+export const replaceSessionCache = async (
+  userId: string,
+  sessionId: string,
+  messages: DisplayTurn[],
+): Promise<void> => {
+  const epoch = epochFor(userId);
+  const db = await initDB(userId);
+  if (epoch !== epochFor(userId)) return;
   const tx = db.transaction(STORE_NAME, 'readwrite');
-  const index = tx.store.index('by-session');
-  let cursor = await index.openCursor(IDBKeyRange.only(sessionId));
+  let cursor = await tx.store.index('by-session').openCursor(IDBKeyRange.only(sessionId));
   while (cursor) {
     await cursor.delete();
     cursor = await cursor.continue();
   }
-  await tx.done;
-  console.log(`Cache cleared for session: ${sessionId}`);
+  await Promise.all([
+    ...messages.filter((row) => row.userId === userId && row.sessionId === sessionId).map((row) => tx.store.put(row)),
+    tx.done,
+  ]);
+};
+
+export const clearSessionCache = (userId: string, sessionId: string): Promise<void> =>
+  replaceSessionCache(userId, sessionId, []);
+
+export const clearUserChatCache = async (userId: string): Promise<void> => {
+  epochs.set(userId, epochFor(userId) + 1);
+  if (typeof indexedDB === 'undefined') return;
+  const db = await initDB(userId);
+  await db.clear(STORE_NAME);
 };

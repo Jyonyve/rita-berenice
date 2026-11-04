@@ -94,9 +94,9 @@ export const UserPage: FC<{
   const [isUploading, setIsUploading] = useState(false);
 
   // Avatar states similar to CharacterForm's image states
-  const [uploadedAvatar, setUploadedAvatar] = useState<UploadedImage | null>(null);
+  const [uploadedAvatar, setUploadedAvatar] = useState<UploadedImage>();
   const [cropModalOpen, setCropModalOpen] = useState(false);
-  const [pendingAvatarFile, setPendingAvatarFile] = useState<File | null>(null);
+  const [pendingAvatarFile, setPendingAvatarFile] = useState<File>();
   const [modalImageUrl, setModalImageUrl] = useState<string>('');
 
   // Detail section
@@ -215,7 +215,7 @@ export const UserPage: FC<{
       cleanupBlobUrl(uploadedAvatar?.preview);
 
       setUploadedAvatar(newAvatar);
-      setPendingAvatarFile(null);
+      setPendingAvatarFile(undefined);
       setCropModalOpen(false);
       setModalImageUrl('');
 
@@ -229,7 +229,7 @@ export const UserPage: FC<{
   // Simplified modal close (no cleanup needed for data URLs)
   const handleModalClose = () => {
     setCropModalOpen(false);
-    setPendingAvatarFile(null);
+    setPendingAvatarFile(undefined);
     setModalImageUrl('');
   };
 
@@ -280,7 +280,7 @@ export const UserPage: FC<{
 
       // Step 3: Clean up and close edit mode
       setIsEditing(false);
-      setUploadedAvatar(null);
+      setUploadedAvatar(undefined);
     } catch (error) {
       console.error('❌ Submit error:', error);
       const message = getClientErrorMessage(error, 'An error occurred while updating the profile.');
@@ -292,7 +292,7 @@ export const UserPage: FC<{
 
   const handleCancelEdit = () => {
     reset(); // Revert changes to original values
-    setUploadedAvatar(null);
+    setUploadedAvatar(undefined);
     setIsEditing(false);
 
     // Clean up preview URL

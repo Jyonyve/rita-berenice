@@ -1,6 +1,6 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
 
-type ScrollDirection = 'up' | 'down' | null;
+type ScrollDirection = 'up' | 'down' | undefined;
 
 /**
  * Enhanced scroll effect hook that combines react-virtuoso's API with direct DOM access
@@ -8,10 +8,10 @@ type ScrollDirection = 'up' | 'down' | null;
  */
 export const useScrollEffect = () => {
   const [isScrolling, setIsScrolling] = useState(false);
-  const [scrollDirection, setScrollDirection] = useState<ScrollDirection>(null);
-  const scrollContainerElement = useRef<HTMLElement | null>(null);
+  const [scrollDirection, setScrollDirection] = useState<ScrollDirection>();
+  const scrollContainerElement = useRef<HTMLElement>(undefined);
   const lastScrollTop = useRef<number>(0);
-  const scrollTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const scrollTimeoutRef = useRef<NodeJS.Timeout>(undefined);
 
   /**
    * Direct scroll event handler - this gives us the real-time responsiveness
@@ -42,7 +42,8 @@ export const useScrollEffect = () => {
     // Reset scrolling state after scroll stops (same as react-window behavior)
     scrollTimeoutRef.current = setTimeout(() => {
       setIsScrolling((prev) => (prev ? false : prev));
-      setScrollDirection((prev) => (prev === null ? prev : null));
+      setScrollDirection(undefined);
+      scrollTimeoutRef.current = undefined;
     }, 150); // 150ms matches typical scroll momentum timing
   }, []);
 
@@ -63,7 +64,7 @@ export const useScrollEffect = () => {
         scrollContainerElement.current = ref;
       } else {
         // Handle Window case or null - we only care about HTMLElement for scroll events
-        scrollContainerElement.current = null;
+        scrollContainerElement.current = undefined;
       }
 
       // Don't return anything - Virtuoso expects void or any, not a cleanup function
@@ -80,6 +81,7 @@ export const useScrollEffect = () => {
     }
     if (scrollTimeoutRef.current) {
       clearTimeout(scrollTimeoutRef.current);
+      scrollTimeoutRef.current = undefined;
     }
   }, [handleScroll]);
 
@@ -95,7 +97,7 @@ export const useScrollEffect = () => {
   const handleIsScrollingChange = useCallback((scrolling: boolean) => {
     if (!scrolling) {
       setIsScrolling((prev) => (prev ? false : prev));
-      setScrollDirection((prev) => (prev === null ? prev : null));
+      setScrollDirection(undefined);
     }
   }, []);
 
