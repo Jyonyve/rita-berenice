@@ -20,9 +20,9 @@
     "db:migrate": "tsx --env-file ../../.env ./db/migrate.ts",
     "db:migrate:run": "tsx ./db/migrate.ts",
     "db:studio": "drizzle-kit studio --config drizzle.config.ts",
-    "test": "cross-env NODE_ENV=test NODE_OPTIONS=--conditions=development tsx --test util/indexContentTypes.test.ts util/documentBatchFailureHistory.test.ts util/documentBatchFailureCursor.test.ts service/authIdentityService.test.ts service/documentBatchProvider.test.ts service/documentGenerationService.test.ts service/llmService.test.ts service/llmServiceStructuredOutput.test.ts service/llmServiceProviderEnumFit.test.ts service/modelCatalogService.test.ts service/queryTransformRouting.test.ts service/memoryEngine.keywordWindow.test.ts service/characterTermScanJobService.test.ts service/termChange/termChangePlan.test.ts service/termChange/termChangeRecovery.test.ts service/termChange/termDeletionImpact.test.ts service/termChange/termDeletionPropagation.test.ts service/termChange/termIndexRebuildService.test.ts service/termChange/termChangeStore.test.ts service/embeddingJobService.test.ts service/finalizationJobService.test.ts service/factualRecapTruncation.test.ts service/recapGenerationJobService.test.ts service/recapModelRoute.test.ts service/relationshipRecapGenerationService.test.ts util/canonicalHash.test.ts util/termVariantUtils.test.ts util/termAdmissionUtils.test.ts util/tokenEstimateUtils.test.ts service/orchestrationGuards.test.ts route/orchestrationRouteProfileGuard.test.ts route/sessionTrackerPreset.test.ts route/termRouteAuthorization.test.ts service/embeddingService.test.ts config/embeddingModelCanonical.test.ts service/jevRecallRouterService.test.ts service/recallRouterGate.test.ts service/recallRouter.integration.test.ts service/preProviderTiming.test.ts service/personaEngine.test.ts service/jevRerankIntegration.test.ts store/documentStore.test.ts store/loreStore.test.ts store/ragStoragePolicy.test.ts store/termStore.test.ts store/reviewedFactualRecapReplacement.test.ts store/characterStore.test.ts util/structuredOutputUtils.test.ts util/partialJsonUtils.test.ts util/backgroundJobQueue.test.ts util/utilityModelInfo.test.ts util/languageUtils.test.ts util/authUtils.test.ts util/schemaUtils.test.ts util/ragKeywordUtils.test.ts util/ragContinuityUtils.test.ts util/ragTraceUtils.test.ts util/jsonlLogger.test.ts util/imageStorageUtils.test.ts util/imageProcessingUtils.test.ts util/chatParseUtils.test.ts util/spaFallbackUtils.test.ts util/templateUtils.snapshot.test.ts util/ttftTimingUtils.test.ts",
-    "test:jev:integration": "cross-env NODE_ENV=test NODE_OPTIONS=--conditions=development tsx --test service/jevRerankIntegration.test.ts",
-    "test:document-batch": "cross-env NODE_ENV=test NODE_OPTIONS=--conditions=development tsx --test service/documentBatchProvider.test.ts service/documentGenerationService.test.ts store/documentStore.test.ts"
+    "test": "cross-env NODE_ENV=test node --conditions=development --import tsx --test util/indexContentTypes.test.ts util/documentBatchFailureHistory.test.ts util/documentBatchFailureCursor.test.ts util/requestLogSafety.test.ts service/providerEvidence.test.ts service/documentBatchEvidence.test.ts service/authIdentityService.test.ts service/documentBatchProvider.test.ts service/documentGenerationService.test.ts service/llmService.test.ts service/llmServiceStructuredOutput.test.ts service/llmServiceProviderEnumFit.test.ts service/modelCatalogService.test.ts service/queryTransformRouting.test.ts service/memoryEngine.keywordWindow.test.ts service/characterTermScanJobService.test.ts service/termChange/termChangePlan.test.ts service/termChange/termChangeRecovery.test.ts service/termChange/termDeletionImpact.test.ts service/termChange/termDeletionPropagation.test.ts service/termChange/termIndexRebuildService.test.ts service/termChange/termChangeStore.test.ts service/embeddingJobService.test.ts service/finalizationJobService.test.ts service/factualRecapTruncation.test.ts service/recapGenerationJobService.test.ts service/recapModelRoute.test.ts service/relationshipRecapGenerationService.test.ts util/canonicalHash.test.ts util/termVariantUtils.test.ts util/termAdmissionUtils.test.ts util/tokenEstimateUtils.test.ts service/orchestrationGuards.test.ts route/orchestrationRouteProfileGuard.test.ts route/sessionTrackerPreset.test.ts route/termRouteAuthorization.test.ts service/embeddingService.test.ts config/embeddingModelCanonical.test.ts service/jevRecallRouterService.test.ts service/recallRouterGate.test.ts service/recallRouter.integration.test.ts service/preProviderTiming.test.ts service/personaEngine.test.ts service/jevRerankIntegration.test.ts store/documentStore.test.ts store/loreStore.test.ts store/ragStoragePolicy.test.ts store/termStore.test.ts store/reviewedFactualRecapReplacement.test.ts store/characterStore.test.ts util/structuredOutputUtils.test.ts util/partialJsonUtils.test.ts util/backgroundJobQueue.test.ts util/utilityModelInfo.test.ts util/languageUtils.test.ts util/authUtils.test.ts util/schemaUtils.test.ts util/ragKeywordUtils.test.ts util/ragContinuityUtils.test.ts util/ragTraceUtils.test.ts util/jsonlLogger.test.ts util/imageStorageUtils.test.ts util/imageProcessingUtils.test.ts util/chatParseUtils.test.ts util/spaFallbackUtils.test.ts util/templateUtils.snapshot.test.ts util/ttftTimingUtils.test.ts",
+    "test:jev:integration": "cross-env NODE_ENV=test node --conditions=development --import tsx --test service/jevRerankIntegration.test.ts",
+    "test:document-batch": "cross-env NODE_ENV=test node --conditions=development --import tsx --test service/documentBatchProvider.test.ts service/documentGenerationService.test.ts store/documentStore.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1136.0",
@@ -36,13 +36,13 @@
     "drizzle-orm": "^0.45.3",
     "express": "^5.2.1",
     "franc": "^6.2.0",
-    "multer": "^2.4.0",
+    "multer": "^2.5.0",
     "openai": "^7.20.0",
     "pg": "^8.23.0",
-    "sharp": "^0.35.4",
+    "sharp": "^0.35.6",
     "sirv": "^3.0.2",
-    "supertokens-node": "^23.0.1",
-    "zod": "^4.6.5"
+    "supertokens-node": "^24.1.0",
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@types/compression": "^1.8.1",
@@ -52,7 +52,7 @@
     "@types/pg": "^8.23.1",
     "cross-env": "^10.1.0",
     "drizzle-kit": "^0.31.11",
-    "tsc-alias": "^1.9.5",
+    "tsc-alias": "^1.9.12",
     "tsx": "4.23.15"
   }
 }

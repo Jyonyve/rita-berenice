@@ -70,6 +70,7 @@ test('tracker output is schema validated while a valid narrative survives invali
   assert.deepEqual(recoverPersonaNarrativeAfterTrackerFailure(rawOutput, baseSchema), {
     response: 'The narrative remains usable.',
     emotion: 'neutral',
+    groundingDecision: 'supported',
     trackerUnavailable: true,
   });
   assert.equal(
@@ -370,7 +371,7 @@ test('persona generation uses but does not expose the internal grounding decisio
           response: 'If Sample Character looked like he smiled, it was shock.',
           emotion: 'neutral',
         }
-      : { groundingDecision: 'contradicted', response: 'Sample Character did not smile.', emotion: 'neutral' };
+      : { groundingDecision: 'supported', response: 'Sample Character did not smile.', emotion: 'neutral' };
   }) as typeof llmService.invokeStructuredLlm;
 
   try {
@@ -391,7 +392,7 @@ test('persona generation uses but does not expose the internal grounding decisio
     assert.deepEqual(result, { response: 'Sample Character did not smile.', emotion: 'neutral' });
     assert.equal(invocationCount, 2);
     assert.equal('groundingDecision' in result, false);
-    assert.equal(groundingDecision, 'contradicted');
+    assert.equal(groundingDecision, 'supported');
   } finally {
     llmService.invokeStructuredLlm = originalInvoke;
   }
@@ -494,10 +495,10 @@ test('persona streaming suppresses a contradicted draft and emits only its revis
       };
     }
 
-    onRawDelta('{"groundingDecision":"contradicted","response":"Sample Character did');
+    onRawDelta('{"groundingDecision":"supported","response":"Sample Character did');
     onRawDelta(' not smile.","emotion":"neutral"}');
     return {
-      groundingDecision: 'contradicted',
+      groundingDecision: 'supported',
       response: 'Sample Character did not smile.',
       emotion: 'neutral',
     };

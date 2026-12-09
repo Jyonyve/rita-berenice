@@ -20,6 +20,8 @@ import {
   DocumentInfo,
   DocumentBatchStatusInfo,
   DocumentBatchFailureHistoryResponse,
+  DocumentBatchRecoveredResult,
+  DocumentBatchRecoveryResponse,
 } from '../domain/index.js';
 
 export interface ApiErrorResponse {
@@ -145,8 +147,94 @@ export type ModelCatalogResponse = {
 };
 
 export type DocumentResponse = { documentInfo: DocumentInfo; documentInfos: DocumentInfo[] };
+export type DocumentOperationInfo = {
+  clientRequestId: string;
+  operation: 'generate' | 'rewrite';
+  status: 'prepared' | 'processing' | 'response_saved' | 'completed' | 'outcome_unknown' | 'provider_failed';
+  createdAt: string;
+  updatedAt: string;
+  documentId?: string;
+  replayable: boolean;
+  mode?: 'instant' | 'batch';
+  batchId?: string;
+  batchPreparationStatus?: 'prepared' | 'preparing' | 'registered' | 'outcome_unknown';
+  identityConflict?: boolean;
+  batchStatus?: string;
+  batchFailureKind?: string;
+  previousRequestId?: string;
+};
+export type DocumentOperationListResponse = { operations: DocumentOperationInfo[]; nextCursor?: string };
+export type DocumentOperationStatusResponse = { operation: DocumentOperationInfo };
+export type DocumentOperationActionResponse = { operation: DocumentOperationInfo };
 export type DocumentBatchResponse = {
-  documentBatchInfo: DocumentBatchStatusInfo;
+  documentBatchInfo?: DocumentBatchStatusInfo;
   documentBatchInfos: DocumentBatchStatusInfo[];
 };
+export type DocumentGenerationPendingResponse = {
+  documentGenerationStatus: 'pending' | 'outcome_unknown';
+  clientRequestId: string;
+};
+export type DocumentBatchPreparationPendingResponse = {
+  documentBatchPreparationStatus: 'preparing' | 'outcome_unknown';
+  clientRequestId: string;
+};
+export type DocumentGenerationResponse =
+  | DocumentResponse
+  | DocumentBatchResponse
+  | DocumentGenerationPendingResponse
+  | DocumentBatchPreparationPendingResponse;
+export type DocumentRewriteBatchResponse = DocumentBatchResponse & { proposalItemId: string };
+export type DocumentBatchProposalInfo = {
+  batchId: string;
+  proposalItemId: string;
+  passages?: Array<{ id: string; start: number; end: number; text: string; instruction?: string }>;
+  targetDocumentId?: string;
+  selection?: string;
+  applyAllowed: boolean;
+  originalBody?: string;
+  expectedRevision?: number;
+  currentRevision?: number;
+  proposal: DocumentRewriteProposalInfo['proposal'];
+};
+export type DocumentRewriteStatusInfo = {
+  documentRewriteStatus: 'accepted' | 'processing' | 'outcome_unknown' | 'provider_failed';
+  clientRequestId: string;
+  targetDocumentId: string;
+  originalBody: string;
+  expectedRevision: number;
+  selection?: string;
+  passages?: Array<{ id: string; start: number; end: number; text: string; instruction?: string }>;
+  error?: string;
+};
+export type DocumentRewriteProposalInfo = {
+  documentRewriteStatus: 'proposal_ready';
+  clientRequestId: string;
+  targetDocumentId: string;
+  originalBody: string;
+  expectedRevision: number;
+  currentRevision: number;
+  selection?: string;
+  passages?: Array<{ id: string; start: number; end: number; text: string; instruction?: string }>;
+  proposal: {
+    title: string;
+    body: string;
+    replacements?: Array<{ id: string; text: string }>;
+    documentKind?: string;
+    issuer?: string;
+    viewpoint?: string;
+    claimMode: DocumentInfo['claimMode'];
+    eventKey?: string;
+    timelineOrder?: number;
+    inWorldTime?: string;
+    recordedMetadataFields?: DocumentInfo['recordedMetadataFields'];
+  };
+};
+export type DocumentRewriteRequestResponse = DocumentRewriteStatusInfo | DocumentRewriteProposalInfo;
+export type DocumentRewriteResponse =
+  | DocumentBatchPreparationPendingResponse
+  | DocumentResponse
+  | DocumentRewriteBatchResponse
+  | DocumentRewriteRequestResponse
+  | { proposal: DocumentRewriteProposalInfo['proposal'] };
 export type DocumentBatchFailureHistoryApiResponse = DocumentBatchFailureHistoryResponse;
+export type DocumentBatchRecoveredResultApiResponse = DocumentBatchRecoveryResponse;

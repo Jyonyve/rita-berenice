@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { DocumentBatchStatusInfo } from '@rita-berenice/shared/domain';
-import { getUnseenDocumentBatchNotices } from './documentBatchNoticeUtils.js';
+import { createDocumentBatchNoticeTracker, getUnseenDocumentBatchNotices } from './documentBatchNoticeUtils.js';
 
 const batch = (status: DocumentBatchStatusInfo['status'], updatedAt = new Date(1_800_000_000_000).toISOString()) =>
   ({
@@ -36,6 +36,23 @@ test('root notice dedupe survives route renders and isolates logged-in users', (
   assert.equal(getUnseenDocumentBatchNotices('user-a', pending, local).length, 0);
   assert.equal(getUnseenDocumentBatchNotices('user-b', pending, local).length, 1);
   assert.deepEqual(getUnseenDocumentBatchNotices('', pending, local), []);
+});
+
+test('notice tracker waits for fresh data, baselines on sign-in and deduplicates without storage', () => {
+  const tracker = createDocumentBatchNoticeTracker({
+    getItem: () => {
+      throw new Error();
+    },
+    setItem: () => {
+      throw new Error();
+    },
+  });
+  const now = 1_800_000_000_000;
+  assert.deepEqual(tracker('user-a', [batch('completed')], false, now), []);
+  assert.deepEqual(tracker('user-a', [batch('submission_unknown')], true, now), []);
+  assert.equal(tracker('user-a', [batch('completed')], true, now).length, 1);
+  assert.deepEqual(tracker('user-a', [batch('completed')], true, now), []);
+  assert.deepEqual(tracker('user-b', [batch('completed')], true, now), []);
 });
 
 test('a newly observed terminal transition notifies after an earlier unknown status', () => {

@@ -51,18 +51,46 @@ export const combineTrackerInstruction = (
     .filter(Boolean)
     .join('\n\n');
 
-export const recoverPersonaNarrativeAfterTrackerFailure = <T extends { response: string; emotion: string }>(
+export function recoverPersonaNarrativeAfterTrackerFailure<
+  T extends { response: string; emotion: string; groundingDecision: PersonaGroundingDecision },
+>(
   rawOutput: string,
   baseSchema: ZodType<T>,
-): { response: string; emotion: T['emotion']; trackerUnavailable: true } | undefined => {
+):
+  | {
+      response: string;
+      emotion: T['emotion'];
+      groundingDecision: T['groundingDecision'];
+      trackerUnavailable: true;
+    }
+  | undefined;
+export function recoverPersonaNarrativeAfterTrackerFailure<T extends { response: string; emotion: string }>(
+  rawOutput: string,
+  baseSchema: ZodType<T>,
+): { response: string; emotion: T['emotion']; trackerUnavailable: true } | undefined;
+export function recoverPersonaNarrativeAfterTrackerFailure<
+  T extends { response: string; emotion: string; groundingDecision?: unknown },
+>(
+  rawOutput: string,
+  baseSchema: ZodType<T>,
+):
+  | { response: string; emotion: string; groundingDecision?: PersonaGroundingDecision; trackerUnavailable: true }
+  | undefined {
   try {
     const narrative = parseStructuredLlmOutput(rawOutput, baseSchema);
     if (!narrative.response.trim()) return undefined;
-    return { response: narrative.response, emotion: narrative.emotion, trackerUnavailable: true };
+    return {
+      response: narrative.response,
+      emotion: narrative.emotion,
+      ...(typeof narrative.groundingDecision === 'string' && isPersonaGroundingDecision(narrative.groundingDecision)
+        ? { groundingDecision: narrative.groundingDecision }
+        : {}),
+      trackerUnavailable: true,
+    };
   } catch {
     return undefined;
   }
-};
+}
 
 /** Recover only when the narrative fields were complete before a truncated tracker began. */
 export const recoverPersonaOutputBeforeTracker = <T>(rawOutput: string, baseSchema: ZodType<T>): T | undefined => {
@@ -154,10 +182,19 @@ export const personaEngine = {
       hasRelationshipRecap: Boolean(recalledMemories.relationshipRecapSummary),
     });
 
-    // --- 2. LLM Call and one structured-output repair attempt ---
+    // --- 2. LLM call and recoverable structured-output handling ---
     timing?.mark('persona.invoke.start');
+    type PersonaStructuredResult = {
+      response: string;
+      emotion: PersonaResponse['emotion'];
+      groundingDecision: PersonaGroundingDecision;
+      tracker?: Record<string, string>;
+    };
+    let response: PersonaStructuredResult | undefined;
+    let trackerUnavailable = false;
+    let generationStatus: PersonaResponse['generationStatus'];
     try {
-      let response = options?.onDelta
+      response = options?.onDelta
         ? await (() => {
             const responseDecoder = new PartialJsonStringDecoder('response');
             const groundingDecoder = new PartialJsonStringDecoder('groundingDecision');
@@ -172,7 +209,6 @@ export const personaEngine = {
                   if (rawDelta) firstDelta.markProviderFirstChunk();
                   streamedDecision += groundingDecoder.push(rawDelta);
                   bufferedResponse += responseDecoder.push(rawDelta);
-
                   if (!isPersonaGroundingDecision(streamedDecision)) return;
                   if (streamedDecision === 'contradicted') {
                     bufferedResponse = '';
@@ -193,128 +229,136 @@ export const personaEngine = {
                   : options,
               )
               .then((streamedResponse) => {
-                if (streamedResponse.groundingDecision !== 'contradicted' && bufferedResponse) {
+                if (streamedResponse.groundingDecision !== 'contradicted' && bufferedResponse)
                   firstDelta.forwardPublicDelta(bufferedResponse);
-                }
-                return streamedResponse;
+                return streamedResponse as PersonaStructuredResult;
               });
           })()
-        : await llmService.invokeStructuredLlm(messages, aiModelInfo, profileInfo.userId, personaSchema, options);
-
-      if (response.groundingDecision === 'contradicted') {
-        flowLogger.warn('personaEngine', 'groundingRevision.start', {
-          ...logContext,
-          rejectedResponseLength: response.response.length,
-        });
-        response = await reviseContradictedResponse(
-          messages,
-          response.response,
-          charName,
-          userName,
-          langCode,
-          aiModelInfo,
-          profileInfo.userId,
-          personaSchema,
-          options?.onDelta ? { ...options, onDelta: (delta) => firstDelta.forwardPublicDelta(delta) } : options,
-        );
-        flowLogger.info('personaEngine', 'groundingRevision.complete', {
-          ...logContext,
-          groundingDecision: response.groundingDecision,
-          responseLength: response.response.length,
-        });
-      }
-      flowLogger.info('personaEngine', 'generateResponse.complete', {
-        ...logContext,
-        groundingDecision: response.groundingDecision,
-        emotion: response.emotion,
-        responseLength: response.response.length,
-      });
-      timing?.mark('persona.complete', { responseLength: response.response.length });
-      options?.onGroundingDecision?.(response.groundingDecision);
-      return {
-        response: response.response,
-        emotion: response.emotion,
-        ...(options?.trackerDefinition
-          ? {
-              trackerValues: (response as typeof response & { tracker?: Record<string, string> }).tracker,
-              ...(!('tracker' in response) ? { trackerUnavailable: true } : {}),
-            }
-          : {}),
-      };
+        : ((await llmService.invokeStructuredLlm(
+            messages,
+            aiModelInfo,
+            profileInfo.userId,
+            personaSchema,
+            options,
+          )) as PersonaStructuredResult);
     } catch (parsingError: unknown) {
       if (parsingError instanceof OutputLengthLimitError) {
         const partialResponse = extractPartialJsonString(parsingError.rawOutput, 'response');
         if (partialResponse) {
+          const rawDecision = extractPartialJsonString(parsingError.rawOutput, 'groundingDecision');
+          if (!isPersonaGroundingDecision(rawDecision))
+            throw new Error('Length-limited persona output has no complete grounding decision; refusing recovery.');
           flowLogger.warn('personaEngine', 'outputLengthLimit.partialPreserved', {
             ...logContext,
             rawOutputLength: parsingError.rawOutput.length,
             responseLength: partialResponse.length,
           });
-          return {
-            response: partialResponse,
-            emotion: 'neutral',
-            generationStatus: 'length_limited',
-            ...(options?.trackerDefinition ? { trackerUnavailable: true } : {}),
-          };
+          response = { response: partialResponse, emotion: 'neutral', groundingDecision: rawDecision };
+          generationStatus = 'length_limited';
+          trackerUnavailable = Boolean(options?.trackerDefinition);
         }
       }
-      if (!(parsingError instanceof StructuredOutputValidationError)) {
-        throw parsingError;
-      }
+      if (!response && !(parsingError instanceof StructuredOutputValidationError)) throw parsingError;
 
-      if (options?.trackerDefinition) {
+      if (!response && options?.trackerDefinition && parsingError instanceof StructuredOutputValidationError) {
         const narrativeOnly = recoverPersonaNarrativeAfterTrackerFailure(parsingError.rawOutput, basePersonaSchema);
         if (narrativeOnly) {
           flowLogger.warn('personaEngine', 'trackerOutput.unavailable', {
             ...logContext,
             reason: parsingError.message,
           });
-          return narrativeOnly;
+          response = narrativeOnly;
+          trackerUnavailable = true;
         }
-        // The narrative itself failed validation; continue through the existing repair path.
       }
 
-      flowLogger.warn('personaEngine', 'structuredOutput.repairStart', {
-        ...logContext,
-        reason: parsingError.message,
-        rawOutputLength: parsingError.rawOutput.length,
-      });
-
-      try {
-        const repairedResponse = await llmService.repairStructuredLlmOutput(
-          parsingError,
-          profileInfo.userId,
-          options?.trackerDefinition ? basePersonaSchema : personaSchema,
-          {
-            requiredSchema:
-              '{"groundingDecision": "not_applicable | supported | contradicted | uncertain", "response": "string", "emotion": "string"}',
-            // Without this the repair ran on DEFAULT_EXTRACTION_MODEL, so a user chatting on
-            // Google or OpenRouter had a repair attempt demand an OpenAI key they never had.
-            sourceModelInfo: aiModelInfo,
-            signal: options?.signal,
-          },
-        );
-        flowLogger.info('personaEngine', 'structuredOutput.repairComplete', {
+      if (!response) {
+        if (!(parsingError instanceof StructuredOutputValidationError)) throw parsingError;
+        flowLogger.warn('personaEngine', 'structuredOutput.repairStart', {
           ...logContext,
-          groundingDecision: repairedResponse.groundingDecision,
-          emotion: repairedResponse.emotion,
-          responseLength: repairedResponse.response.length,
+          reason: parsingError.message,
+          rawOutputLength: parsingError.rawOutput.length,
         });
-        options?.onGroundingDecision?.(repairedResponse.groundingDecision);
-        return {
-          response: repairedResponse.response,
-          emotion: repairedResponse.emotion,
-          ...(options?.trackerDefinition ? { trackerUnavailable: true } : {}),
-        };
-      } catch (correctionError: unknown) {
-        flowLogger.error('personaEngine', 'structuredOutput.repairFailed', {
-          ...logContext,
-          originalError: parsingError.message,
-          correctionError: correctionError instanceof Error ? correctionError.message : 'Unknown correction error',
-        });
-        throw new Error('Persona structured-output repair failed.', { cause: correctionError });
+        try {
+          response = (await llmService.repairStructuredLlmOutput(
+            parsingError,
+            profileInfo.userId,
+            options?.trackerDefinition ? basePersonaSchema : personaSchema,
+            {
+              requiredSchema:
+                '{"groundingDecision": "not_applicable | supported | contradicted | uncertain", "response": "string", "emotion": "string"}',
+              sourceModelInfo: aiModelInfo,
+              signal: options?.signal,
+            },
+          )) as PersonaStructuredResult;
+          flowLogger.info('personaEngine', 'structuredOutput.repairComplete', {
+            ...logContext,
+            groundingDecision: response.groundingDecision,
+            emotion: response.emotion,
+            responseLength: response.response.length,
+          });
+          trackerUnavailable = Boolean(options?.trackerDefinition);
+        } catch (correctionError: unknown) {
+          flowLogger.error('personaEngine', 'structuredOutput.repairFailed', {
+            ...logContext,
+            originalError: parsingError.message,
+            correctionError: correctionError instanceof Error ? correctionError.message : 'Unknown correction error',
+          });
+          throw new Error('Persona structured-output repair failed.', { cause: correctionError });
+        }
       }
     }
+
+    if (!response) throw new Error('Persona output recovery produced no result.');
+    // All normal and recovered output passes through this single grounding boundary. Only one
+    // contradicted-response revision is allowed; a second contradiction is rejected.
+    if (response.groundingDecision === 'contradicted') {
+      flowLogger.warn('personaEngine', 'groundingRevision.start', {
+        ...logContext,
+        rejectedResponseLength: response.response.length,
+      });
+      response = (await reviseContradictedResponse(
+        messages,
+        response.response,
+        charName,
+        userName,
+        langCode,
+        aiModelInfo,
+        profileInfo.userId,
+        trackerUnavailable ? basePersonaSchema : personaSchema,
+        options?.onDelta ? { ...options, onDelta: (delta) => firstDelta.forwardPublicDelta(delta) } : options,
+      )) as PersonaStructuredResult;
+      flowLogger.info('personaEngine', 'groundingRevision.complete', {
+        ...logContext,
+        groundingDecision: response.groundingDecision,
+        responseLength: response.response.length,
+      });
+      if (response.groundingDecision === 'contradicted') {
+        options?.onGroundingDecision?.('contradicted');
+        throw new Error('Persona revision remained contradicted after the single allowed revision.');
+      }
+      // A complete revision replaces any partial length-limited draft.
+      generationStatus = undefined;
+    }
+    flowLogger.info('personaEngine', 'generateResponse.complete', {
+      ...logContext,
+      groundingDecision: response.groundingDecision,
+      emotion: response.emotion,
+      responseLength: response.response.length,
+    });
+    timing?.mark('persona.complete', { responseLength: response.response.length });
+    options?.onGroundingDecision?.(response.groundingDecision);
+    return {
+      response: response.response,
+      emotion: response.emotion,
+      ...(generationStatus ? { generationStatus } : {}),
+      ...(options?.trackerDefinition
+        ? {
+            ...(response.tracker ? { trackerValues: response.tracker } : {}),
+            ...(!response.tracker || trackerUnavailable ? { trackerUnavailable: true } : {}),
+          }
+        : {}),
+    };
   },
 
   async continueResponse(

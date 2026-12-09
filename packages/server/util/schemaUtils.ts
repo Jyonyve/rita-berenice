@@ -3,6 +3,7 @@ import { ReceiveBotResponseRequestSchema } from '@rita-berenice/shared/api';
 import { convertArrayToString } from '@rita-berenice/shared/util';
 import { isValidTrackerPercent } from '@rita-berenice/shared/util';
 import type { TrackerDefinition } from '@rita-berenice/shared/domain';
+import type { ConversationTracker } from '@rita-berenice/shared/domain';
 import z from 'zod';
 
 const metadataTypeSchema = z.string().optional();
@@ -33,7 +34,7 @@ const chatTurnInputMessageSchema = z
     (message) =>
       message.actionKind === 'continue'
         ? message.entries?.length === 0 && message.messageType === 'request' && message.role === 'system'
-        : (message.entries?.length ?? 0) > 0,
+        : (message.entries?.length ?? 0) > 0 || (message.sequence === 0 && message.messageType === 'request'),
     {
       message: 'Messages require entries unless they carry the continue action marker.',
     },
@@ -44,7 +45,8 @@ export const SaveTempChatTurnBodySchema = z
   .object({
     sessionId: z.string().min(1),
     sequence: z.number().int().nonnegative(),
-    updatedAt: z.iso.datetime({ offset: true }),
+    updatedAt: z.iso.datetime({ offset: true }).optional(),
+    createOnly: z.boolean().optional(),
     chatTurnSets: z.array(
       z
         .object({
@@ -57,6 +59,23 @@ export const SaveTempChatTurnBodySchema = z
   })
   .passthrough()
   .superRefine((turn, context) => {
+    if (!turn.createOnly && !turn.updatedAt)
+      context.addIssue({ code: 'custom', path: ['updatedAt'], message: 'Existing temporary edits require a version.' });
+    if (turn.createOnly && (turn.sequence !== 0 || turn.updatedAt || turn.chatTurnSets.length !== 1))
+      context.addIssue({ code: 'custom', message: 'Create-only is reserved for a new sequence-zero turn.' });
+    if (
+      !turn.createOnly &&
+      turn.chatTurnSets.some(
+        (set) =>
+          set.request.entries.length === 0 &&
+          set.request.actionKind !== 'continue' &&
+          !(turn.sequence === 0 && !!turn.updatedAt && set.setNo === 0),
+      )
+    )
+      context.addIssue({
+        code: 'custom',
+        message: 'Empty requests are reserved for initial or explicit continuation turns.',
+      });
     const seen = new Set<number>();
     for (const set of turn.chatTurnSets) {
       if (
@@ -133,6 +152,8 @@ export const ContinueTempResponseBodySchema = z
     sessionId: z.string().min(1),
     sequence: z.number().int().nonnegative(),
     setNo: z.number().int().nonnegative(),
+    continuationId: z.string().uuid(),
+    expectedUpdatedAt: z.iso.datetime({ offset: true }),
   })
   .strict();
 
@@ -175,10 +196,18 @@ export const ChatTurnCdoSchema = z
     }
   });
 
+const updateChatTurnMessageSchema = chatTurnInputMessageSchema.safeExtend({
+  emotion: z.enum(curatedEmotionKeywords),
+  type: z.literal('message'),
+  model: z.string(),
+});
+
 export const UpdateChatTurnBodySchema = z
   .object({
-    request: chatTurnInputMessageSchema.optional(),
-    response: chatTurnInputMessageSchema.optional(),
+    request: updateChatTurnMessageSchema.optional(),
+    response: updateChatTurnMessageSchema.optional(),
+    expectedUpdatedAt: z.string().datetime({ offset: true }),
+    expectedTracker: z.custom<ConversationTracker>().optional(),
   })
   .strict()
   .refine((body) => body.request !== undefined || body.response !== undefined, {

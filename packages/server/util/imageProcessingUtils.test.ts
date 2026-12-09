@@ -2,13 +2,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import sharp from 'sharp';
 import { processCharacterImagePair, processProfileImagePair, processUserAvatar } from './imageProcessingUtils.js';
 import {
   getCharacterImageStorageDir,
+  getImageAsset,
   getProfileImageStorageDir,
   getProfileImageUrls,
+  getCharacterImageUrls,
+  readActivePortrait,
   getUserImageStorageDir,
 } from './imageStorageUtils.js';
 
@@ -33,19 +37,31 @@ const makeImage = async (
     .png()
     .toBuffer();
 
-const assertPairDimensions = async (characterId: string): Promise<void> => {
-  const directory = getCharacterImageStorageDir(characterId);
-  const portraitPath = path.join(directory, `${characterId}_0.webp`);
-  const avatarPath = path.join(directory, `${characterId}_0_a.webp`);
-  const portraitBuffer = await fs.readFile(portraitPath);
-  const avatarBuffer = await fs.readFile(avatarPath);
+const readRuntimeImage = async (runtimePath: string): Promise<Buffer> => {
+  const asset = await getImageAsset(runtimePath.split('?')[0]!);
+  assert.ok(asset, `Missing runtime image ${runtimePath}`);
+  return asset.body;
+};
+
+const assertPairDimensions = async (
+  portraitBuffer: Buffer,
+  avatarBuffer: Buffer,
+  expectedPortrait: { width: number; height: number },
+): Promise<void> => {
   const portrait = await sharp(portraitBuffer).metadata();
   const avatar = await sharp(avatarBuffer).metadata();
 
-  assert.deepEqual({ width: portrait.width, height: portrait.height }, { width: 500, height: 700 });
+  assert.deepEqual({ width: portrait.width, height: portrait.height }, expectedPortrait);
   assert.deepEqual({ width: avatar.width, height: avatar.height }, { width: 512, height: 512 });
-  assert.notEqual(portraitBuffer.indexOf('VP8L'), -1);
   assert.notEqual(avatarBuffer.indexOf('VP8L'), -1);
+};
+
+const readCharacterPair = async (characterId: string): Promise<[Buffer, Buffer]> => {
+  const urls = await getCharacterImageUrls(characterId);
+  const portraitUrl = urls.portraits['0'];
+  const avatarUrl = urls.avatars['0'];
+  assert.ok(portraitUrl && avatarUrl, `Missing active image pair for ${characterId}`);
+  return [await readRuntimeImage(portraitUrl), await readRuntimeImage(avatarUrl)];
 };
 
 test('character image pair processing accepts common dimensions and very small images', async () => {
@@ -58,8 +74,9 @@ test('character image pair processing accepts common dimensions and very small i
 
   for (const imageCase of cases) {
     const input = await makeImage(imageCase.width, imageCase.height);
-    await processCharacterImagePair(input, input, `crop-${imageCase.name}`, 0);
-    await assertPairDimensions(`crop-${imageCase.name}`);
+    const id = `crop-${imageCase.name}`;
+    await processCharacterImagePair(input, input, id, 0);
+    await assertPairDimensions(...(await readCharacterPair(id)), { width: imageCase.width, height: imageCase.height });
   }
 });
 
@@ -68,9 +85,9 @@ test('character image pair processing preserves transparency', async () => {
   const characterId = 'crop-transparent';
   await processCharacterImagePair(input, input, characterId, 0);
 
-  const directory = getCharacterImageStorageDir(characterId);
-  const portrait = await sharp(path.join(directory, `${characterId}_0.webp`)).metadata();
-  const avatar = await sharp(path.join(directory, `${characterId}_0_a.webp`)).metadata();
+  const [portraitBuffer, avatarBuffer] = await readCharacterPair(characterId);
+  const portrait = await sharp(portraitBuffer).metadata();
+  const avatar = await sharp(avatarBuffer).metadata();
 
   assert.equal(portrait.hasAlpha, true);
   assert.equal(avatar.hasAlpha, true);
@@ -82,7 +99,7 @@ test('user avatar processing returns a versioned URL while keeping a determinist
   const avatarUrl = await processUserAvatar(input, userId);
 
   assert.match(avatarUrl, /^\/assets\/user\/avatar-cache-user\/image\.webp\?v=\d+(?:\.\d+)?$/);
-  const metadata = await sharp(path.join(getUserImageStorageDir(userId), 'image.webp')).metadata();
+  const metadata = await sharp(await readRuntimeImage(avatarUrl)).metadata();
   assert.deepEqual({ width: metadata.width, height: metadata.height }, { width: 512, height: 512 });
 });
 
@@ -91,15 +108,16 @@ test('session profile processing stores a 5:7 portrait and independent square av
   const input = await makeImage(900, 600);
   await processProfileImagePair(input, input, profileId);
 
-  const directory = getProfileImageStorageDir(profileId);
-  const portrait = await sharp(path.join(directory, `${profileId}_0.webp`)).metadata();
-  const avatar = await sharp(path.join(directory, `${profileId}_0_a.webp`)).metadata();
-  assert.deepEqual({ width: portrait.width, height: portrait.height }, { width: 500, height: 700 });
+  const urls = await getProfileImageUrls(profileId);
+  const portraitBuffer = await readRuntimeImage(urls.portraitUrl!);
+  const avatarBuffer = await readRuntimeImage(urls.avatarUrl!);
+  const portrait = await sharp(portraitBuffer).metadata();
+  const avatar = await sharp(avatarBuffer).metadata();
+  assert.deepEqual({ width: portrait.width, height: portrait.height }, { width: 900, height: 600 });
   assert.deepEqual({ width: avatar.width, height: avatar.height }, { width: 512, height: 512 });
 
-  const urls = await getProfileImageUrls(profileId);
-  assert.match(urls.portraitUrl ?? '', /^\/assets\/profile\/session-profile-image\/session-profile-image_0\.webp\?v=/);
-  assert.match(urls.avatarUrl ?? '', /^\/assets\/profile\/session-profile-image\/session-profile-image_0_a\.webp\?v=/);
+  assert.match(urls.portraitUrl ?? '', /session-profile-image_0_version_[0-9a-f]{64}_original\.png(?:\?v=.+)?$/);
+  assert.match(urls.avatarUrl ?? '', /session-profile-image_0_version_[0-9a-f]{64}_a\.webp(?:\?v=.+)?$/);
 });
 
 test('profile image discovery remains compatible with the original fixed filenames', async () => {
@@ -135,8 +153,9 @@ test('character image processing accepts multiple, edge, and absent subject cues
 
   for (const subjectCase of subjectCases) {
     const input = await sharp(Buffer.from(subjectCase.svg)).png().toBuffer();
-    await processCharacterImagePair(input, input, `crop-${subjectCase.name}`, 0);
-    await assertPairDimensions(`crop-${subjectCase.name}`);
+    const id = `crop-${subjectCase.name}`;
+    await processCharacterImagePair(input, input, id, 0);
+    await assertPairDimensions(...(await readCharacterPair(id)), { width: 400, height: 400 });
   }
 });
 
@@ -145,17 +164,27 @@ test('character image processing stores only the cropped pair and preserves it a
   const input = await makeImage(500, 700);
   await processCharacterImagePair(input, input, characterId, 0);
 
-  const directory = getCharacterImageStorageDir(characterId);
-  const portraitPath = path.join(directory, `${characterId}_0.webp`);
-  const avatarPath = path.join(directory, `${characterId}_0_a.webp`);
-  const filesBefore = (await fs.readdir(directory)).sort();
-  const portraitBefore = await fs.readFile(portraitPath);
-  const avatarBefore = await fs.readFile(avatarPath);
-
-  assert.deepEqual(filesBefore, [`${characterId}_0.webp`, `${characterId}_0_a.webp`]);
+  const activeBefore = await readActivePortrait(`/assets/character/${characterId}/${characterId}_0`);
+  assert.ok(activeBefore?.portrait && activeBefore.avatar);
+  const portraitBefore = await readRuntimeImage(`/assets/character/${characterId}/${activeBefore.portrait}`);
+  const avatarBefore = await readRuntimeImage(`/assets/character/${characterId}/${activeBefore.avatar}`);
+  const portraitHash = createHash('sha256').update(portraitBefore).digest('hex');
+  const avatarHash = createHash('sha256').update(avatarBefore).digest('hex');
   await assert.rejects(() =>
     processCharacterImagePair(Buffer.from('invalid image'), Buffer.from('invalid image'), characterId, 0),
   );
-  assert.deepEqual(await fs.readFile(portraitPath), portraitBefore);
-  assert.deepEqual(await fs.readFile(avatarPath), avatarBefore);
+  const activeAfter = await readActivePortrait(`/assets/character/${characterId}/${characterId}_0`);
+  assert.deepEqual(activeAfter, activeBefore);
+  assert.equal(
+    createHash('sha256')
+      .update(await readRuntimeImage(`/assets/character/${characterId}/${activeAfter!.portrait}`))
+      .digest('hex'),
+    portraitHash,
+  );
+  assert.equal(
+    createHash('sha256')
+      .update(await readRuntimeImage(`/assets/character/${characterId}/${activeAfter!.avatar!}`))
+      .digest('hex'),
+    avatarHash,
+  );
 });

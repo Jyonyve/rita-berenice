@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port 3000 --mode development",
-    "test": "tsx --test util/clientApiHelpers.test.ts util/streamTimingUtils.test.ts util/conversationMarkupUtils.test.ts util/retriableQueue.test.ts util/translateUtils.test.ts util/documentBatchNoticeUtils.test.ts page/chat/actionTurnDisplay.test.ts page/chat/rerollDisplay.test.ts page/chat/ConversationEntry.test.tsx page/chat/ConversationTracker.test.tsx page/chat/chatDisplayMode.test.ts page/chat/conversationAvatarUtils.test.ts page/character/characterImageCrop.test.ts page/document/documentDiffUtils.test.ts page/lore/loreScope.test.ts page/term/termPreviewView.test.ts page/term/termDeleteView.test.ts page/term/termDeleteRequestCoordinator.test.ts style/globalStyle.test.ts page/chat/StreamingChatText.test.tsx page/chat/responseDisplay.test.ts",
+    "test": "tsx --test authTranslations.test.ts util/clientApiHelpers.test.ts util/streamTimingUtils.test.ts util/conversationMarkupUtils.test.ts util/retriableQueue.test.ts util/translateUtils.test.ts util/documentBatchNoticeUtils.test.ts page/chat/actionTurnDisplay.test.ts page/chat/rerollDisplay.test.ts page/chat/ConversationEntry.test.tsx page/chat/ConversationTracker.test.tsx page/chat/chatDisplayMode.test.ts page/chat/conversationAvatarUtils.test.ts page/character/characterImageCrop.test.ts page/document/documentDiffUtils.test.ts page/lore/loreScope.test.ts page/term/termPreviewView.test.ts page/term/termDeleteView.test.ts page/term/termDeleteRequestCoordinator.test.ts style/globalStyle.test.ts page/chat/StreamingChatText.test.tsx page/chat/responseDisplay.test.ts",
     "build": "vite build",
     "build:static": "vite build --mode static --outDir ../../dist/static",
     "preview": "vite preview",
@@ -27,7 +27,7 @@
     "react-easy-crop": "^6.2.3",
     "react-hook-form": "^7.88.0",
     "react-markdown": "^10.1.0",
-    "react-router": "^8.4.0",
+    "react-router": "^8.5.1",
     "react-virtuoso": "^4.18.14",
     "rehype-raw": "^7.0.0",
     "rehype-sanitize": "^6.0.0",
@@ -38,11 +38,12 @@
     "swiper": "^14.2.0"
   },
   "devDependencies": {
+    "@emotion/babel-plugin": "11.13.5",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "esbuild": "^0.28.2",
-    "vite": "^8.3.0",
-    "tsx": "4.23.15"
+    "tsx": "4.23.15",
+    "vite": "^8.4.2"
   },
   "peerDependencies": {
     "react": "^17.0.0 || ^18.0.0 || ^19.0.0",

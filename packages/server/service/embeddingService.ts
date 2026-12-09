@@ -10,6 +10,13 @@ import { RagTraceContext, traceRagEvent } from '../util/ragTraceUtils.js';
 import { utf8ByteLength } from '../util/tokenEstimateUtils.js';
 import {
   createProviderEvidenceFetch,
+  getProviderAttemptRecorder,
+  recordProviderAttemptFailure,
+  recordProviderAttemptMetadata,
+  recordProviderAttemptRequest,
+  recordProviderAttemptResponse,
+  recordProviderAttemptStart,
+  requireCapturedAttempt,
   getProviderEvidence,
   recordProviderRequest,
   recordProviderResponse,
@@ -118,6 +125,10 @@ export interface ReplaceMemoryEmbeddingInput {
   metadata?: Metadata;
 }
 
+/** Apply the shared provider-input contract to every searchable source, not only chat turns. */
+export const splitMemoryEmbeddingSource = (_sourceType: MemorySourceType, content: string): string[] =>
+  splitEmbeddingContent(content);
+
 export type QueryEmbeddingCache = Map<string, Promise<number[]>>;
 type QueryEmbedder = (input: string) => Promise<number[]>;
 
@@ -131,6 +142,12 @@ let openai: OpenAI | undefined;
 let evidenceOpenai: OpenAI | undefined;
 
 const getOpenAI = (capture?: ProviderTransportCapture) => {
+  if (capture && getProviderAttemptRecorder())
+    return new OpenAI({
+      apiKey: getEmbeddingEnv().OPENAI_API_KEY,
+      maxRetries: 0,
+      fetch: createProviderEvidenceFetch(capture),
+    });
   if (getProviderEvidence()) {
     if (capture)
       return new OpenAI({
@@ -164,6 +181,7 @@ export const createEmbeddingVectors = async (
     encoding_format: 'float' as const,
   };
   let response: Awaited<ReturnType<OpenAI['embeddings']['create']>>;
+  const attemptRecorder = getProviderAttemptRecorder();
   const endpoint = `${(process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1').replace(/\/+$/u, '')}/embeddings`;
   const routeMetadata = providerRouteEvidenceSchema.parse({
     requestedPlatform: 'direct',
@@ -191,10 +209,30 @@ export const createEmbeddingVectors = async (
     const evidenceCallId = getProviderEvidence() ? await recordProviderRequest(requestEvidence) : undefined;
     if (getProviderEvidence() && !evidenceCallId)
       throw new Error('Embedding provider request was not durably recorded; refusing provider dispatch.');
-    const transportCapture = getProviderEvidence() ? { callId: evidenceCallId } : undefined;
+    const transportCapture: ProviderTransportCapture | undefined =
+      getProviderEvidence() || attemptRecorder ? { callId: evidenceCallId } : undefined;
+    if (attemptRecorder && transportCapture) {
+      transportCapture.persistRequest = async (capture) => {
+        const attemptId = await recordProviderAttemptStart({
+          provider: 'openai',
+          model: EMBEDDING_MODEL,
+          url: capture.requestUrl,
+          method: capture.requestMethod,
+          contentType: capture.requestContentType,
+        });
+        capture.attemptId = attemptId;
+        await recordProviderAttemptRequest(attemptId, capture);
+      };
+      transportCapture.persistResponse = async (capture) => {
+        if (!capture.attemptId) throw new Error('Embedding response has no durable provider attempt id.');
+        await recordProviderAttemptResponse(capture.attemptId, capture);
+      };
+    }
     try {
       response = await getOpenAI(transportCapture).embeddings.create(request);
     } catch (error) {
+      if (attemptRecorder && transportCapture?.attemptId)
+        await recordProviderAttemptFailure(transportCapture.attemptId, error);
       if (getProviderEvidence())
         await recordProviderResponse(
           {
@@ -212,6 +250,11 @@ export const createEmbeddingVectors = async (
           evidenceCallId,
         );
       throw error;
+    }
+    if (attemptRecorder) {
+      const attemptId = requireCapturedAttempt(transportCapture);
+      if (attemptId)
+        await recordProviderAttemptMetadata(attemptId, { requestId: response._request_id, usage: response.usage });
     }
     if (getProviderEvidence())
       await recordProviderResponse(
@@ -392,7 +435,7 @@ export const resolveQueryEmbedding = (
   return pending;
 };
 
-type EmbeddingTransaction = Parameters<Parameters<ReturnType<typeof getDatabase>['transaction']>[0]>[0];
+export type EmbeddingTransaction = Parameters<Parameters<ReturnType<typeof getDatabase>['transaction']>[0]>[0];
 const sourceTables = {
   chat: ['chat_turns', 'chat_turn_id'],
   lore: ['lores', 'lore_id'],
@@ -426,54 +469,77 @@ export const replaceMemoryEmbedding = async (
   options?: { onEmbeddingUsage?: (usage: EmbeddingUsage) => void },
 ): Promise<void> => {
   const db = getDatabase();
-  if (!(await db.transaction((tx) => lockCurrentEmbeddingSource(tx, input)))) return;
   const contentHash = createHash('sha256').update(input.content).digest('hex');
   const embeddingModel = getConfiguredEmbeddingModel();
-  const chunks = input.sourceType === 'chat' ? splitEmbeddingContent(input.content) : [input.content];
-  const existing = await db.query.memoryEmbeddings.findMany({
-    where: and(
-      eq(memoryEmbeddings.sourceType, input.sourceType),
-      eq(memoryEmbeddings.sourceId, input.sourceId),
-      eq(memoryEmbeddings.contentHash, contentHash),
-      eq(memoryEmbeddings.embeddingModel, embeddingModel),
-      eq(memoryEmbeddings.active, true),
-    ),
-    columns: { embeddingId: true, metadata: true },
-  });
-  if (existing.length === chunks.length) {
-    const rowsByChunkIndex = [...existing].sort(
-      (left, right) =>
-        Number((left.metadata as Record<string, unknown>).embeddingChunkIndex ?? 0) -
-        Number((right.metadata as Record<string, unknown>).embeddingChunkIndex ?? 0),
-    );
-    const now = new Date().toISOString();
-    await db.transaction(async (tx) => {
-      if (!(await lockCurrentEmbeddingSource(tx, input))) return;
-      await Promise.all(
-        rowsByChunkIndex.map((row, chunkIndex) =>
-          tx
-            .update(memoryEmbeddings)
-            .set({
-              contentType:
-                chunks.length > 1 ? `${input.contentType ?? 'primary'}-chunk` : (input.contentType ?? 'primary'),
-              userId: input.userId,
-              characterId: input.characterId,
-              sessionId: input.sessionId,
-              content: chunks[chunkIndex],
-              metadata: {
-                ...(input.metadata ?? {}),
-                embeddingChunkIndex: chunkIndex,
-                embeddingChunkCount: chunks.length,
-                authoritativeContentLength: input.content.length,
-              },
-              updatedAt: now,
-            })
-            .where(eq(memoryEmbeddings.embeddingId, row.embeddingId)),
-        ),
-      );
+  // Every searchable source shares the same provider input ceiling. Keeping the source row
+  // authoritative while deriving bounded chunks also preserves the common metadata/version path.
+  const chunks = splitMemoryEmbeddingSource(input.sourceType, input.content);
+  const reuseState = await db.transaction(async (tx) => {
+    if (!(await lockCurrentEmbeddingSource(tx, input))) return 'skipped' as const;
+    const existing = await tx.query.memoryEmbeddings.findMany({
+      where: and(
+        eq(memoryEmbeddings.sourceType, input.sourceType),
+        eq(memoryEmbeddings.sourceId, input.sourceId),
+        eq(memoryEmbeddings.active, true),
+      ),
+      columns: {
+        embeddingId: true,
+        metadata: true,
+        content: true,
+        contentHash: true,
+        embeddingModel: true,
+        embeddingVersion: true,
+      },
     });
-    return;
-  }
+    const indexed = new Map<number, (typeof existing)[number]>();
+    const valid =
+      existing.length === chunks.length &&
+      existing.every((row) => {
+        const metadata = (row.metadata ?? {}) as Record<string, unknown>;
+        const index = metadata?.embeddingChunkIndex;
+        if (
+          typeof index !== 'number' ||
+          !Number.isInteger(index) ||
+          index < 0 ||
+          index >= chunks.length ||
+          indexed.has(index) ||
+          metadata.embeddingChunkCount !== chunks.length ||
+          row.content !== chunks[index] ||
+          row.contentHash !== contentHash ||
+          row.embeddingModel !== embeddingModel ||
+          row.embeddingVersion !== EMBEDDING_VERSION
+        )
+          return false;
+        indexed.set(index, row);
+        return true;
+      });
+    if (!valid) return 'regenerate' as const;
+    const rowsByChunkIndex = [...indexed.entries()].sort(([a], [b]) => a - b).map(([, row]) => row);
+    const now = new Date().toISOString();
+    await Promise.all(
+      rowsByChunkIndex.map((row, chunkIndex) =>
+        tx
+          .update(memoryEmbeddings)
+          .set({
+            contentType:
+              chunks.length > 1 ? `${input.contentType ?? 'primary'}-chunk` : (input.contentType ?? 'primary'),
+            userId: input.userId,
+            characterId: input.characterId,
+            sessionId: input.sessionId,
+            metadata: {
+              ...(input.metadata ?? {}),
+              embeddingChunkIndex: chunkIndex,
+              embeddingChunkCount: chunks.length,
+              authoritativeContentLength: input.content.length,
+            },
+            updatedAt: now,
+          })
+          .where(eq(memoryEmbeddings.embeddingId, row.embeddingId)),
+      ),
+    );
+    return 'reused' as const;
+  });
+  if (reuseState !== 'regenerate') return;
 
   const vectors = await createEmbeddingVectors(chunks, options?.onEmbeddingUsage);
   const now = new Date().toISOString();
@@ -519,6 +585,25 @@ export const replaceMemoryEmbedding = async (
       // alongside the legacy one and the backfill treats any remaining NULL as pending work.
       // `embedding_native` is absent pre-0015 and gone post-0016, which is why this is raw SQL
       // behind a phase check rather than a Drizzle column on every write path.
+      const dualRows = rows.map((row, index) => ({
+        embedding_id: row.embeddingId,
+        source_type: row.sourceType,
+        source_id: row.sourceId,
+        content_type: row.contentType,
+        user_id: row.userId,
+        character_id: row.characterId,
+        session_id: row.sessionId ?? null,
+        content: row.content,
+        content_hash: row.contentHash,
+        embedding_model: row.embeddingModel,
+        embedding_version: row.embeddingVersion,
+        embedding: `[${stored[index]!.join(',')}]`,
+        native: `[${vectors[index]!.join(',')}]`,
+        metadata: row.metadata ?? null,
+        active: row.active,
+        created_at: row.createdAt,
+        updated_at: row.updatedAt,
+      }));
       await tx.execute(sql`
         insert into memory_embeddings (
           embedding_id, source_type, source_id, content_type, user_id, character_id, session_id,
@@ -530,13 +615,7 @@ export const replaceMemoryEmbedding = async (
           v.session_id, v.content, v.content_hash, v.embedding_model, v.embedding_version,
           v.embedding::${LEGACY_VECTOR_TYPE}, v.native::${NATIVE_VECTOR_TYPE},
           v.metadata, v.active, v.created_at, v.updated_at
-        from jsonb_to_recordset(${JSON.stringify(
-          rows.map((row, index) => ({
-            ...row,
-            embedding: `[${stored[index]!.join(',')}]`,
-            native: `[${vectors[index]!.join(',')}]`,
-          })),
-        )}::jsonb) as v(
+        from jsonb_to_recordset(${JSON.stringify(dualRows)}::jsonb) as v(
           embedding_id text, source_type text, source_id text, content_type text, user_id text,
           character_id text, session_id text, content text, content_hash text, embedding_model text,
           embedding_version integer, embedding text, native text, metadata jsonb, active boolean,
@@ -549,8 +628,13 @@ export const replaceMemoryEmbedding = async (
   });
 };
 
-export const deleteMemoryEmbeddings = async (sourceType: MemorySourceType, sourceId: string): Promise<void> => {
-  await getDatabase()
+export const deleteMemoryEmbeddings = async (
+  sourceType: MemorySourceType,
+  sourceId: string,
+  tx?: EmbeddingTransaction,
+): Promise<void> => {
+  const db = tx ?? getDatabase();
+  await db
     .delete(memoryEmbeddings)
     .where(and(eq(memoryEmbeddings.sourceType, sourceType), eq(memoryEmbeddings.sourceId, sourceId)));
 };

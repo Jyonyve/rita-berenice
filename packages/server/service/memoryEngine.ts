@@ -14,6 +14,7 @@ import {
 import { parseSessionId, convertArrayToString, resolveUtilityModelInfo } from '@rita-berenice/shared/util';
 import { ChatCompletionMessageParam } from 'openai/resources/index.mjs';
 import { characterStore } from '../store/characterStore.js';
+import { sessionStore } from '../store/sessionStore.js';
 import { chatStore } from '../store/chatStore.js';
 import { historyStore } from '../store/historyStore.js';
 import { loreStore } from '../store/loreStore.js';
@@ -91,6 +92,13 @@ export const KEYWORD_PREFETCH_LIMITS = {
   recap: KEYWORD_CANDIDATE_POOL + RECALL_SEMANTIC_LIMITS.recap,
 } as const;
 
+const throwIfRecallAborted = (signal?: AbortSignal): void => {
+  if (!signal?.aborted) return;
+  const error = new Error('Memory recall was aborted.');
+  error.name = 'AbortError';
+  throw error;
+};
+
 /**
  * Removes the semantic IDs from an ordered keyword pool and truncates back to the original pool
  * size.
@@ -137,6 +145,20 @@ export const buildRecentTurnsOnlyMemoryResponse = (
   relationshipRecapSummary: '',
 });
 
+export const assertChatTurnVisibility = async (turn: ChatTurn) => {
+  const { characterId } = parseSessionId(turn.sessionId);
+  const storedSession = (await sessionStore.getSession(turn.sessionId)).sessionInfo;
+  if (
+    !storedSession ||
+    storedSession.userId !== turn.userId ||
+    storedSession.characterId !== characterId ||
+    turn.characterId !== characterId
+  ) {
+    throw new ApiError(403, `Chat turn '${turn.chatTurnId}' does not match its stored session.`);
+  }
+  return characterStore.getVisibleCharacter(storedSession.characterId, storedSession.userId);
+};
+
 export const memoryEngine = {
   /**
    * Gathers all relevant context (memories) needed to generate a coherent, in-character response.
@@ -158,6 +180,8 @@ export const memoryEngine = {
     timing?: TtftTimer,
     // Test seam: production uses the default Jev-only router gate (`resolveChatRecallRoute`).
     recallRouter?: RecallRouterGateRunner,
+    signal?: AbortSignal,
+    purpose: 'chat' | 'document' = 'chat',
   ): Promise<MemoryResponse> {
     const { characterId, characterOwnerUserId, characterName, userName } = resolveTrustedRecallIdentity(
       sessionId,
@@ -181,20 +205,26 @@ export const memoryEngine = {
     });
 
     try {
+      throwIfRecallAborted(signal);
       // Jev-only recall router gate. Fast skips query transform, semantic/keyword search,
       // critical-term fallback, and Jev rerank, returning the recent-turns-only context. Any
       // operational failure (disabled, no key, term lookup error, timeout/API/malformed) or a
       // hybrid decision continues with the existing recall path unchanged.
       const routeRecall = recallRouter ?? resolveChatRecallRoute;
-      const route = await routeRecall({
-        sessionId,
-        userConversation,
-        recentChatTurns,
-        userName,
-        characterName,
-        timing,
-      });
-      if (route.outcome === 'fast') {
+      const route =
+        purpose === 'document'
+          ? undefined
+          : await routeRecall({
+              sessionId,
+              userConversation,
+              recentChatTurns,
+              userName,
+              characterName,
+              timing,
+              signal,
+            });
+      throwIfRecallAborted(signal);
+      if (route?.outcome === 'fast') {
         flowLogger.info('memoryEngine', 'recallRouter.fast', {
           sessionId,
           userId,
@@ -236,7 +266,9 @@ export const memoryEngine = {
         // to a different provider.
         resolveUtilityModelInfo(chatModelName),
         timing,
+        signal,
       );
+      throwIfRecallAborted(signal);
       timing?.mark('queryTransform.complete', {
         queryCount: transformedQuery.queryTexts.length,
         hasCriticalTerm: Boolean(transformedQuery.criticalTerm),
@@ -254,6 +286,7 @@ export const memoryEngine = {
         filterCriteria: transformedQuery.filterCriteria,
       });
       const queryEmbeddingCache = createQueryEmbeddingCache();
+      throwIfRecallAborted(signal);
 
       // Keyword ranking depends only on the query transform, not on semantic recall, so the
       // boost terms and the pre-semantic exclusion IDs can be computed now.
@@ -512,6 +545,7 @@ export const memoryEngine = {
       });
       const continuationCandidates = (await chatStore.getChatTurnsBySequences(sessionId, continuationSequences))
         .chatTurns;
+      throwIfRecallAborted(signal);
       timing?.mark('continuationFetch.complete', { candidateCount: continuationCandidates.length });
       let jevRequestCount = 0;
       let jevSuccessCount = 0;
@@ -638,6 +672,7 @@ export const memoryEngine = {
           : '',
       };
     } catch (error) {
+      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
       traceRagEvent(ragTraceContext, 'retrieval.failed', {
         errorName: error instanceof Error ? error.name : 'UnknownError',
         errorMessage: error instanceof Error ? error.message : String(error),
@@ -660,38 +695,54 @@ export const memoryEngine = {
     // Enrichment must run on the same provider that generated the turn. Pinning it to
     // DEFAULT_EXTRACTION_MODEL made every finalization fail for accounts with no OpenAI key.
     const utilityModelInfo = resolveUtilityModelInfo(turn.response.model);
+    const beforeProviderDispatch = async () => {
+      await assertChatTurnVisibility(turn);
+    };
+    // Let the job retry the whole operation so every new attempt must pass the access check.
+    const invocationOptions = { beforeProviderDispatch, singleAttempt: true };
 
     try {
+      const visibleCharacter = await assertChatTurnVisibility(turn);
+
       // 1. Extract named entities to ensure they have a canonical term.
       const textForNer = `${parseEntriesToConversation(
         turn.request.entries,
       )}\n${parseEntriesToConversation(turn.response.entries)}`;
+      const existingTermMap = options.skipTermNormalization
+        ? undefined
+        : await termStore.getExistingTermsForPrompt(sessionId);
       const extractedKpns = options.skipTermNormalization
         ? []
-        : await llmService.extractProperNouns(textForNer, userId, utilityModelInfo);
+        : await llmService.extractProperNouns(textForNer, userId, utilityModelInfo, existingTermMap, invocationOptions);
 
       // 2. Fetch all necessary context for the enrichment prompt.
-      const characterPromise = characterStore.getCharacter(characterId);
-      const [profileInfo, charInfo, loreRes, historyRes, termGuidanceMap] = await Promise.all([
+      const { characterInfo } = options.skipTermNormalization ? visibleCharacter : await assertChatTurnVisibility(turn);
+      const [profileInfo, loreRes, historyRes, termGuidanceMap] = await Promise.all([
         profileStore.getProfileBySessionId(sessionId),
-        characterPromise,
-        characterPromise.then((response) =>
-          loreStore.getActiveLoresForSession(sessionId, characterId, userId, response.characterInfo.userId),
-        ),
-        characterPromise.then((response) => historyStore.getHistories(characterId, response.characterInfo.userId)),
-        termStore.ensureAndGetTermsForPrompt(sessionId, userId, extractedKpns, utilityModelInfo, textForNer),
+        loreStore.getActiveLoresForSession(sessionId, characterId, userId, characterInfo.userId),
+        historyStore.getHistoriesText(characterId, characterInfo.userId),
+        options.skipTermNormalization
+          ? Promise.resolve(new Map<string, string>())
+          : termStore.ensureAndGetTermsForPrompt(
+              sessionId,
+              userId,
+              extractedKpns,
+              utilityModelInfo,
+              textForNer,
+              invocationOptions,
+            ),
       ]);
 
       const loreContexts = mapLoreContexts(loreRes.loreInfos);
       const historyContexts = mapHistoryContexts(historyRes.historyInfos);
 
-      const zodSchema = createChatTurnMetadataSchema(profileInfo.profileInfo.name, charInfo.characterInfo.name);
+      const zodSchema = createChatTurnMetadataSchema(profileInfo.profileInfo.name, characterInfo.name);
 
       // 3. Build the prompt and invoke the LLM with a defined schema.
       const prompt = buildChatTurnMetadataPrompt(
         profileInfo.profileInfo,
         turn.request,
-        charInfo.characterInfo,
+        characterInfo,
         turn.response,
         loreContexts,
         historyContexts,
@@ -723,7 +774,14 @@ export const memoryEngine = {
         termCount: termGuidanceMap.size,
       });
 
-      const enrichment = await llmService.invokeStructuredLlm(messages, utilityModelInfo, userId, zodSchema);
+      await assertChatTurnVisibility(turn);
+      const enrichment = await llmService.invokeStructuredLlm(
+        messages,
+        utilityModelInfo,
+        userId,
+        zodSchema,
+        invocationOptions,
+      );
 
       flowLogger.info('memoryEngine', 'enrichChatTurn.complete', {
         sessionId,

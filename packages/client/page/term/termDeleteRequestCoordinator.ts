@@ -5,6 +5,7 @@ export type RequestKind = 'preview' | 'apply';
  * Node test runner can exercise the race cases that matter without pretending to render MUI.
  */
 export class TermDeleteRequestCoordinator {
+  isApplying = false;
   private generation = 0;
   private latestApply = 0;
   private mounted = true;

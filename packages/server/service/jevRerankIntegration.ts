@@ -2,6 +2,7 @@ import type { ChatTurn } from '@rita-berenice/shared/domain';
 import { createJevRerankService } from './jevRerankService.js';
 import { sortByJevResults, type BaselineCandidate } from './jevRerankQuestions.js';
 import { flowLogger } from '../util/jsonlLogger.js';
+import { createDocumentProviderAttemptFetch } from './providerEvidence.js';
 
 const JEV_TIMEOUT_MS = 3_000;
 const hasKorean = (value: string): boolean => /[\uAC00-\uD7A3]/u.test(value);
@@ -72,7 +73,9 @@ export const rerankChatTurnsWithJev = async (
   try {
     const service = createJevRerankService(
       { apiKey, timeoutMs: JEV_TIMEOUT_MS },
-      fetchFn as Parameters<typeof createJevRerankService>[1],
+      createDocumentProviderAttemptFetch(fetchFn, 'typesafe-jev-rerank') as Parameters<
+        typeof createJevRerankService
+      >[1],
     );
     const { results, stats } = await service.scoreCandidatesBatched(query, candidates);
     const fallbackCount = results.filter((result) => result.fallback).length;

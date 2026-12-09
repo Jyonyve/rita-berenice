@@ -109,7 +109,7 @@ export function ApiKeyDialog({ open, userId, onClose, initialKeyType }: ApiKeyDi
           autoFocus
           fullWidth
           size="small"
-          label={`${config.label} API Key`}
+          label={`${config.label} ${getLangText(LANG_KEYS.I18N_API_KEY)}`}
           placeholder={config.placeholder}
           type={showKey ? 'text' : 'password'}
           value={keyValue}

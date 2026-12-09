@@ -1,4 +1,6 @@
 import React, { FC } from 'react';
+import { LANG_KEYS } from '@rita-berenice/shared/config';
+import { getLangText } from '../../../util/translateUtils.js';
 import { Box, CircularProgress, CircularProgressProps, Typography, useTheme } from '@mui/material';
 import { ColorVariant, getColor } from '../../../style/colors.js';
 
@@ -37,7 +39,8 @@ export const GlassCircularProgress: FC<GlassCircularProgressProps> = ({
         }}
       >
         <Typography variant="caption" component="div" color="text.secondary">
-          {Math.round(seconds)}s
+          {Math.round(seconds)}
+          {getLangText(LANG_KEYS.SECONDS_SHORT)}
         </Typography>
       </Box>
     </Box>

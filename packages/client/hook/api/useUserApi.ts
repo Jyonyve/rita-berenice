@@ -3,6 +3,7 @@ import { apiClient, genApiUrl, type ApiRequestConfig } from '../../util/clientAp
 import { UserResponse } from '@rita-berenice/shared/api';
 import { MODULE_NAMES } from '@rita-berenice/shared/config';
 import { ApiError, UserCdo, UserInfo } from '@rita-berenice/shared/domain';
+import { viewerQueryKey } from '../../util/viewerQueryKey.js';
 
 export const useUserApi = () => {
   const MODULE_NAME = MODULE_NAMES.USER;
@@ -10,9 +11,12 @@ export const useUserApi = () => {
 
   // === QUERIES ===
 
-  const getMe = (enabled = true) =>
+  const getMe = (enabled = true, sessionUserId?: string) =>
     useQuery<UserResponse | null, Error>({
-      queryKey: ['users', 'detail', 'me'],
+      queryKey:
+        sessionUserId === undefined
+          ? ['users', 'detail', 'me']
+          : viewerQueryKey(['users', 'detail', 'me'], sessionUserId),
       queryFn: async () => {
         const url = genApiUrl(MODULE_NAME, 'getMe');
         const response = await apiClient.get<UserResponse | null>(url, {

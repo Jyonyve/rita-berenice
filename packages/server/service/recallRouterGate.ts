@@ -3,6 +3,7 @@ import type { ChatTurn } from '@rita-berenice/shared/domain';
 import { getServerEnv } from '../config/env.js';
 import { termStore } from '../store/termStore.js';
 import { parseEntriesToConversation } from '../util/chatParseUtils.js';
+import { normalizeKoreanTermKey } from '../util/termAdmissionUtils.js';
 import { flowLogger } from '../util/jsonlLogger.js';
 import type { TtftTimer } from '../util/ttftTimingUtils.js';
 import {
@@ -12,6 +13,7 @@ import {
 } from './jevRecallRouterQuestions.js';
 import { createJevRecallRouterService, resolveTypesafeApiKey } from './jevRecallRouterService.js';
 import type { JevHttpFetch } from './jevRerankService.js';
+import { createDocumentProviderAttemptFetch } from './providerEvidence.js';
 
 const MAX_RECENT_TURNS = JEV_RECALL_ROUTER_STATE_LIMITS.recentTurns;
 const MAX_TERM_ENTRIES = JEV_RECALL_ROUTER_STATE_LIMITS.termEntries;
@@ -35,6 +37,7 @@ export interface RecallRouterGateInput {
   userName: string;
   characterName: string;
   timing?: TtftTimer;
+  signal?: AbortSignal;
 }
 
 export type RecallRouterGateRunner = (input: RecallRouterGateInput) => Promise<RecallRouterGateResult>;
@@ -63,11 +66,11 @@ export const selectPresentTermEntries = (
   contextText: string,
   limit = MAX_TERM_ENTRIES,
 ): JevRecallRouterTermEntry[] => {
-  const haystack = contextText.toLowerCase();
+  const haystack = normalizeKoreanTermKey(contextText.toLowerCase());
   const entries: JevRecallRouterTermEntry[] = [];
   for (const [koreanTerm, englishTerm] of terms) {
     const term = koreanTerm.trim();
-    if (!term || !haystack.includes(term.toLowerCase())) continue;
+    if (!term || !haystack.includes(normalizeKoreanTermKey(term.toLowerCase()))) continue;
     const definition = englishTerm?.trim();
     entries.push(definition ? { term, definition } : { term });
     if (entries.length >= limit) break;
@@ -84,7 +87,7 @@ const defaultDeps = (): RecallRouterGateDeps => ({
     }
   },
   getApiKey: () => resolveTypesafeApiKey(),
-  fetch: ((url: string, init: Parameters<JevHttpFetch>[1]) => fetch(url, init)) as JevHttpFetch,
+  fetch: globalThis.fetch,
   lookupTerms: (sessionId) => termStore.getExistingTermsForPrompt(sessionId),
 });
 
@@ -135,12 +138,16 @@ export const resolveChatRecallRoute = async (
     });
 
   if (!deps.isEnabled()) return hybrid('disabled');
+  if (input.signal?.aborted)
+    throw input.signal.reason ?? Object.assign(new Error('Recall was aborted.'), { name: 'AbortError' });
   const apiKey = deps.getApiKey();
   if (!apiKey) return hybrid('no_key');
 
   let termEntries: JevRecallRouterTermEntry[] = [];
   try {
     const terms = await deps.lookupTerms(input.sessionId);
+    if (input.signal?.aborted)
+      throw input.signal.reason ?? Object.assign(new Error('Recall was aborted.'), { name: 'AbortError' });
     termEntries = selectPresentTermEntries(terms, [input.userConversation, ...recentTurns].join('\n'));
   } catch (error) {
     flowLogger.warn('memoryEngine', 'recallRouter.termLookupFailed', {
@@ -151,7 +158,13 @@ export const resolveChatRecallRoute = async (
   }
 
   try {
-    const service = createJevRecallRouterService({ apiKey, timeoutMs: deps.timeoutMs }, deps.fetch);
+    const service = createJevRecallRouterService(
+      { apiKey, timeoutMs: deps.timeoutMs },
+      createDocumentProviderAttemptFetch(
+        deps.fetch as unknown as typeof fetch,
+        'typesafe-jev-recall',
+      ) as unknown as JevHttpFetch,
+    );
     const decision = await service.routeRecall(
       {
         currentTurn: input.userConversation,
@@ -160,6 +173,7 @@ export const resolveChatRecallRoute = async (
         termEntries,
       },
       ceiling,
+      input.signal,
     );
     return finish({
       outcome: decision.mode,
@@ -172,6 +186,7 @@ export const resolveChatRecallRoute = async (
       source: decision.source,
     });
   } catch (error) {
+    if (input.signal?.aborted) throw error;
     flowLogger.warn('memoryEngine', 'recallRouter.failed', {
       sessionId: input.sessionId,
       errorName: error instanceof Error ? error.name : 'UnknownError',

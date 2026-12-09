@@ -1,19 +1,34 @@
+import { LANG_KEYS } from '@rita-berenice/shared/config';
+import { getLangText } from '../../util/translateUtils.js';
 import { useState, useCallback, useEffect, useRef } from 'react';
 import {
-  clearSessionCache,
-  loadAllCachedMessagesForSession,
   saveMessagesToCache,
-  replaceSessionCache,
+  deleteCachedTail,
+  loadAllCachedMessagesForSession,
+  syncRecentCache,
 } from '../../util/idbUtils.js';
+import { useQueryClient } from '@tanstack/react-query';
+import { fetchDisplayTurnsBefore } from '../api/useChatApi.js';
 import { useAuth } from '../../provider/AuthProvider.js';
 import { useChatApi } from '../api/index.js';
 import { DisplayTurn, TempChatTurn } from '@rita-berenice/shared/domain';
-import { RECENT_CHAT_TURN } from '@rita-berenice/shared/config';
+import type { ChatResponse } from '@rita-berenice/shared/api';
+import { DEFAULT_LOADING_BATCH_TURN_COUNT, RECENT_CHAT_TURN } from '@rita-berenice/shared/config';
 import { getClientErrorMessage } from '../../util/clientApiHelpers.js';
+import { applyServerConfirmedChange } from './chatCacheBoundary.js';
+import { mergeRecentPage } from './chatHistoryMerge.js';
+import { retryChatHistory } from './chatHistoryRetry.js';
 
 export const useChatState = (sessionId: string) => {
   const { userId = '' } = useAuth();
+  const queryClient = useQueryClient();
   const snapshotVersion = useRef(0);
+  const serverSeen = useRef(false);
+  const activeOwner = useRef(`${userId}:${sessionId}`);
+  activeOwner.current = `${userId}:${sessionId}`;
+  const loadingOlder = useRef(false);
+  const [hasOlder, setHasOlder] = useState(false);
+  const [historySyncFailed, setHistorySyncFailed] = useState(false);
   // --- STATE MANAGEMENT ---
   const [chatTurns, setChatTurns] = useState<DisplayTurn[]>([]);
   const [isCacheLoading, setIsCacheLoading] = useState(true);
@@ -26,9 +41,10 @@ export const useChatState = (sessionId: string) => {
   const {
     data: apiResponse,
     isLoading: isApiLoading,
+    isFetching: isApiFetching,
     isError: isApiError,
     error: apiError,
-  } = useChatApi().getAllDisplayTurns(sessionId);
+  } = useChatApi().getRecentDisplayTurns(sessionId, userId);
 
   // --- UTILITY FUNCTIONS ---
   // Copies before sorting: the API turns handed in here belong to react-query's cache, and
@@ -66,32 +82,34 @@ export const useChatState = (sessionId: string) => {
   // --- DATA FLOW & LIFECYCLE ---
 
   useEffect(() => {
-    let cancelled = false;
+    snapshotVersion.current += 1;
     const version = snapshotVersion.current;
+    serverSeen.current = false;
     clearChatState();
+    setHasOlder(false);
+    setHistorySyncFailed(false);
     if (!sessionId || !userId) {
       setIsCacheLoading(false);
       return;
     }
     void loadAllCachedMessagesForSession(userId, sessionId)
-      .then((cachedTurns) => {
-        if (!cancelled && snapshotVersion.current === version) setChatTurns(_sortTurns(cachedTurns));
+      .then((turns) => {
+        if (snapshotVersion.current === version) setChatTurns(_sortTurns(turns));
       })
       .catch(() => {})
       .finally(() => {
-        if (!cancelled) setIsCacheLoading(false);
+        if (snapshotVersion.current === version) setIsCacheLoading(false);
       });
     return () => {
-      cancelled = true;
+      snapshotVersion.current += 1;
     };
   }, [sessionId, userId, _sortTurns, clearChatState]);
 
   useEffect(() => {
     if (isApiError) {
       snapshotVersion.current += 1;
-      setChatTurns([]);
-      void clearSessionCache(userId, sessionId).catch(() => {});
-      setClientError(getClientErrorMessage(apiError, 'Unable to sync chat history. Please try again.'));
+      setClientError(getClientErrorMessage(apiError, getLangText(LANG_KEYS.CHAT_SYNC_FAILED)));
+      setHistorySyncFailed(true);
       return;
     }
     if (apiResponse?.displayTurns) {
@@ -99,33 +117,91 @@ export const useChatState = (sessionId: string) => {
       const sortedApiTurns = _sortTurns(
         apiResponse.displayTurns.filter((turn) => turn.sessionId === sessionId && turn.userId === userId),
       );
-      setChatTurns((currentTurns) => _mergeTurns(currentTurns, sortedApiTurns));
+      setHasOlder(sortedApiTurns.length === DEFAULT_LOADING_BATCH_TURN_COUNT);
+      const preserveOlder = serverSeen.current && sortedApiTurns.length === DEFAULT_LOADING_BATCH_TURN_COUNT;
+      serverSeen.current = true;
+      setChatTurns((currentTurns) =>
+        _mergeTurns(
+          currentTurns,
+          preserveOlder
+            ? mergeRecentPage(currentTurns, sortedApiTurns, DEFAULT_LOADING_BATCH_TURN_COUNT)
+            : sortedApiTurns,
+        ),
+      );
       setClientError(undefined);
-      void replaceSessionCache(userId, sessionId, sortedApiTurns).catch(() => {});
+      setHistorySyncFailed(false);
+      setIsCacheLoading(false);
+      void syncRecentCache(userId, sessionId, sortedApiTurns).catch(() => {});
     }
   }, [apiResponse, isApiError, apiError, sessionId, userId, _sortTurns, _mergeTurns]);
+
+  const loadOlder = useCallback(async () => {
+    if (!hasOlder || loadingOlder.current || !chatTurns.length) return;
+    const version = snapshotVersion.current;
+    const owner = `${userId}:${sessionId}`;
+    loadingOlder.current = true;
+    try {
+      const response = await fetchDisplayTurnsBefore(sessionId, chatTurns[0].sequence);
+      if (version !== snapshotVersion.current) {
+        if (owner === activeOwner.current) setClientError(getLangText(LANG_KEYS.CHAT_HISTORY_LOAD_FAILED));
+        return;
+      }
+      const page = _sortTurns(
+        response.displayTurns.filter((turn) => turn.sessionId === sessionId && turn.userId === userId),
+      );
+      setHasOlder(page.length === DEFAULT_LOADING_BATCH_TURN_COUNT);
+      setClientError(undefined);
+      setChatTurns((current) =>
+        _sortTurns([...page.filter((turn) => !current.some((row) => row.sequence === turn.sequence)), ...current]),
+      );
+      void saveMessagesToCache(userId, page).catch(() => {});
+    } catch (error) {
+      setClientError(getClientErrorMessage(error, getLangText(LANG_KEYS.CHAT_HISTORY_LOAD_FAILED)));
+    } finally {
+      loadingOlder.current = false;
+    }
+  }, [hasOlder, chatTurns, sessionId, userId, _sortTurns]);
 
   // --- STATE UPDATERS & GETTERS ---
 
   const addChatTurn = useCallback(
-    async (turn: DisplayTurn) => {
-      setChatTurns((previousTurns) =>
-        _sortTurns([...previousTurns.filter((existingTurn) => existingTurn.sequence !== turn.sequence), turn]),
+    (turn: DisplayTurn) => {
+      snapshotVersion.current += 1;
+      void queryClient.cancelQueries({ queryKey: ['chat', 'list', 'getAllDisplayTurns', sessionId] });
+      queryClient.setQueryData<ChatResponse>(['chat', 'list', 'getAllDisplayTurns', sessionId, userId], (previous) =>
+        previous
+          ? {
+              ...previous,
+              displayTurns: _sortTurns([
+                ...previous.displayTurns.filter((item) => item.sequence !== turn.sequence),
+                turn,
+              ]).slice(-DEFAULT_LOADING_BATCH_TURN_COUNT),
+            }
+          : previous,
       );
-      await saveMessagesToCache(userId, [turn]);
+      return applyServerConfirmedChange(
+        () =>
+          setChatTurns((previousTurns) =>
+            _sortTurns([...previousTurns.filter((existingTurn) => existingTurn.sequence !== turn.sequence), turn]),
+          ),
+        () => saveMessagesToCache(userId, [turn]),
+      );
     },
-    [_sortTurns, userId],
+    [_sortTurns, userId, sessionId, queryClient],
   );
 
   const addChatTurns = useCallback(
-    async (newTurns: DisplayTurn[]) => {
-      if (newTurns.length === 0) return;
-      setChatTurns((prevTurns) => {
-        const existingSequences = new Set(prevTurns.map((t) => t.sequence));
-        const uniqueNewTurns = newTurns.filter((nt) => !existingSequences.has(nt.sequence));
-        return _sortTurns([...prevTurns, ...uniqueNewTurns]);
-      });
-      await saveMessagesToCache(userId, newTurns);
+    (newTurns: DisplayTurn[]) => {
+      if (newTurns.length === 0) return Promise.resolve();
+      return applyServerConfirmedChange(
+        () =>
+          setChatTurns((prevTurns) => {
+            const existingSequences = new Set(prevTurns.map((t) => t.sequence));
+            const uniqueNewTurns = newTurns.filter((nt) => !existingSequences.has(nt.sequence));
+            return _sortTurns([...prevTurns, ...uniqueNewTurns]);
+          }),
+        () => saveMessagesToCache(userId, newTurns),
+      );
     },
     [_sortTurns, userId],
   );
@@ -134,16 +210,71 @@ export const useChatState = (sessionId: string) => {
     setTempChatTurn(temp);
   }, []);
 
-  // Deleting a turn hard-deletes it and everything after it (tail truncation, not
-  // renumbering). The IndexedDB cache has no per-row delete, so the whole session's local
-  // cache is cleared here to avoid resurrecting deleted turns on next load; it gets
-  // re-populated from the server response as usual.
+  // Refresh the recent page after truncation, including when every loaded row was removed.
   const removeChatTurnsFromSequence = useCallback(
     async (fromSequence: number) => {
-      setChatTurns((previousTurns) => previousTurns.filter((turn) => turn.sequence < fromSequence));
-      await clearSessionCache(userId, sessionId);
+      snapshotVersion.current += 1;
+      const version = snapshotVersion.current;
+      await queryClient.cancelQueries({ queryKey: ['chat', 'list', 'getAllDisplayTurns', sessionId] });
+      setIsCacheLoading(true);
+      await applyServerConfirmedChange(
+        () => setChatTurns((previousTurns) => previousTurns.filter((turn) => turn.sequence < fromSequence)),
+        () => deleteCachedTail(userId, sessionId, fromSequence),
+      );
+      try {
+        const response = await fetchDisplayTurnsBefore(sessionId);
+        if (version !== snapshotVersion.current) return;
+        const page = _sortTurns(
+          response.displayTurns.filter((turn) => turn.sessionId === sessionId && turn.userId === userId),
+        );
+        queryClient.setQueryData<ChatResponse>(['chat', 'list', 'getAllDisplayTurns', sessionId, userId], response);
+        setChatTurns((current) =>
+          _mergeTurns(current, [
+            ...current.filter((turn) => page.length > 0 && turn.sequence < page[0].sequence),
+            ...page,
+          ]),
+        );
+        setHasOlder(page.length === DEFAULT_LOADING_BATCH_TURN_COUNT);
+        void syncRecentCache(userId, sessionId, page).catch(() => {});
+        setClientError(undefined);
+        setIsCacheLoading(false);
+      } catch (error) {
+        if (version === snapshotVersion.current) {
+          setClientError(getClientErrorMessage(error, getLangText(LANG_KEYS.CHAT_SYNC_FAILED)));
+          setHistorySyncFailed(true);
+          setIsCacheLoading(false);
+        }
+      }
     },
-    [sessionId, userId],
+    [sessionId, userId, queryClient, _sortTurns, _mergeTurns],
+  );
+
+  const reloadRecent = useCallback(async () => {
+    const version = ++snapshotVersion.current;
+    setIsCacheLoading(true);
+    try {
+      const response = await fetchDisplayTurnsBefore(sessionId);
+      if (version !== snapshotVersion.current) return;
+      const page = _sortTurns(
+        response.displayTurns.filter((turn) => turn.sessionId === sessionId && turn.userId === userId),
+      );
+      queryClient.setQueryData(['chat', 'list', 'getAllDisplayTurns', sessionId, userId], response);
+      setChatTurns((current) => _mergeTurns(current, mergeRecentPage(current, page, DEFAULT_LOADING_BATCH_TURN_COUNT)));
+      setHasOlder(page.length === DEFAULT_LOADING_BATCH_TURN_COUNT);
+      setHistorySyncFailed(false);
+      setClientError(undefined);
+      void syncRecentCache(userId, sessionId, page).catch(() => {});
+    } catch (error) {
+      if (version === snapshotVersion.current)
+        setClientError(getClientErrorMessage(error, getLangText(LANG_KEYS.CHAT_SYNC_FAILED)));
+    } finally {
+      if (version === snapshotVersion.current) setIsCacheLoading(false);
+    }
+  }, [sessionId, userId, _sortTurns, _mergeTurns, queryClient]);
+
+  const retryHistory = useCallback(
+    () => retryChatHistory(historySyncFailed, reloadRecent, loadOlder),
+    [historySyncFailed, reloadRecent, loadOlder],
   );
 
   const getCurrentSequence = useCallback((): number => {
@@ -164,7 +295,7 @@ export const useChatState = (sessionId: string) => {
   return {
     chatTurns,
     tempChatTurn,
-    isLoadingHistory: isCacheLoading || isApiLoading,
+    isLoadingHistory: isCacheLoading || isApiLoading || isApiFetching,
     clientError,
     addChatTurn,
     addChatTurns,
@@ -174,5 +305,8 @@ export const useChatState = (sessionId: string) => {
     getCurrentSequence,
     getNextSequence,
     getRecentTurnsForMemory,
+    loadOlder,
+    retryHistory,
+    historySyncFailed,
   };
 };

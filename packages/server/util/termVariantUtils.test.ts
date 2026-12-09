@@ -12,23 +12,23 @@ const index = (entries: Array<[string, string]>) => buildCanonicalTermIndex(entr
 
 describe('normalizeTermForComparison', () => {
   it('is exposed through the index and strips punctuation and case', () => {
-    const built = index([['샘플 마법', 'Anti-Magia']]);
-    assert.equal(built.entries[0]?.normalized, 'sample_lore');
+    const built = index([['샘플 마법', 'Moon-Stone']]);
+    assert.equal(built.entries[0]?.normalized, 'moonstone');
   });
 });
 
 describe('findNoncanonicalVariants', () => {
   it('reports nothing without a term map, because nothing can say a spelling is wrong', () => {
-    assert.deepEqual(findNoncanonicalVariants('The SampleTermOld realm', index([])), []);
+    assert.deepEqual(findNoncanonicalVariants('The SampleTern realm', index([])), []);
   });
 
   it('detects a one-edit misspelling of a canonical term', () => {
-    const detected = findNoncanonicalVariants('The SampleTermOld realm', index([['샘플용어', 'SampleTerm']]));
-    assert.deepEqual(detected, [{ variant: 'SampleTermOld', canonical: 'SampleTerm' }]);
+    const detected = findNoncanonicalVariants('The SampleTern realm', index([['샘플용어', 'SampleTerm']]));
+    assert.deepEqual(detected, [{ variant: 'SampleTern', canonical: 'SampleTerm' }]);
   });
 
   it('is case-insensitive in both directions', () => {
-    for (const text of ['SAMPLETERMOLD burns', 'sampletermold burns', 'SampleTermOld burns']) {
+    for (const text of ['SAMPLETERN burns', 'sampletern burns', 'SampleTern burns']) {
       assert.equal(findNoncanonicalVariants(text, index([['샘플용어', 'SampleTerm']])).length, 1, text);
     }
   });
@@ -48,21 +48,21 @@ describe('findNoncanonicalVariants', () => {
 
   it('finds a misspelling embedded in a snake_case flag', () => {
     const detected = findNoncanonicalVariants(
-      'sample_character_cares_for_sampletermold',
+      'sample_character_cares_for_sampletern',
       index([['샘플용어', 'SampleTerm']]),
     );
-    assert.deepEqual(detected, [{ variant: 'sampletermold', canonical: 'SampleTerm' }]);
+    assert.deepEqual(detected, [{ variant: 'sampletern', canonical: 'SampleTerm' }]);
   });
 
   it('finds a misspelling embedded in a type:name entity', () => {
-    const detected = findNoncanonicalVariants('character:SampleTermOld', index([['샘플용어', 'SampleTerm']]));
-    assert.deepEqual(detected, [{ variant: 'SampleTermOld', canonical: 'SampleTerm' }]);
+    const detected = findNoncanonicalVariants('character:SampleTern', index([['샘플용어', 'SampleTerm']]));
+    assert.deepEqual(detected, [{ variant: 'SampleTern', canonical: 'SampleTerm' }]);
   });
 
   it('only judges terms whose Korean spelling occurs in the source when asked to', () => {
     const gated = buildCanonicalTermIndex([['샘플용어', 'SampleTerm']], { requireKoreanPresence: true });
-    assert.deepEqual(findNoncanonicalVariants('SampleTermOld burns', gated), []);
-    assert.deepEqual(findNoncanonicalVariants('샘플용어 burns and SampleTermOld answers', gated).length, 1);
+    assert.deepEqual(findNoncanonicalVariants('SampleTern burns', gated), []);
+    assert.deepEqual(findNoncanonicalVariants('샘플용어 burns and SampleTern answers', gated).length, 1);
   });
 
   it('does not fuzzy-match a short canonical name into a different name', () => {
@@ -72,39 +72,39 @@ describe('findNoncanonicalVariants', () => {
 
   it('does not flag a token that is itself a canonical term', () => {
     const both = index([
-      ['샘플용어', 'SampleTermOld'],
+      ['샘플용어', 'SampleTern'],
       ['샘플용어 표기', 'SampleTerm'],
     ]);
-    assert.deepEqual(findNoncanonicalVariants('SampleTerm and SampleTermOld coexist', both), []);
+    assert.deepEqual(findNoncanonicalVariants('SampleTerm and SampleTern coexist', both), []);
   });
 });
 
 describe('createTermReplacer prose mode', () => {
-  const replacer = createTermReplacer([{ from: 'SampleTermOld', to: 'SampleTerm' }], 'prose');
+  const replacer = createTermReplacer([{ from: 'SampleTern', to: 'SampleTerm' }], 'prose');
 
   it('replaces a whole word only', () => {
-    assert.equal(replacer('The SampleTermOld realm').text, 'The SampleTerm realm');
+    assert.equal(replacer('The SampleTern realm').text, 'The SampleTerm realm');
   });
 
   it('preserves a possessive suffix', () => {
-    assert.equal(replacer("SampleTermOld's realm").text, "SampleTerm's realm");
+    assert.equal(replacer("SampleTern's realm").text, "SampleTerm's realm");
   });
 
   it('preserves a plural suffix', () => {
-    assert.equal(replacer('the SampleTermOlds gather').text, 'the SampleTerms gather');
+    assert.equal(replacer('the SampleTerns gather').text, 'the SampleTerms gather');
   });
 
   it('leaves a word that merely starts the same way alone', () => {
-    assert.equal(replacer('SampleTermOldite stone').changed, false);
+    assert.equal(replacer('SampleTernite stone').changed, false);
   });
 
   it('keeps the casing of the text it replaced', () => {
-    assert.equal(replacer('the sampletermold core').text, 'the sampleterm core');
-    assert.equal(replacer('SAMPLETERMOLD CORE').text, 'SAMPLETERM CORE');
+    assert.equal(replacer('the sampletern core').text, 'the sampleterm core');
+    assert.equal(replacer('SAMPLETERN CORE').text, 'SAMPLETERM CORE');
   });
 
   it('reports which spelling it replaced', () => {
-    assert.deepEqual(replacer('SampleTermOld and sampletermold').matched, ['SampleTermOld', 'sampletermold']);
+    assert.deepEqual(replacer('SampleTern and sampletern').matched, ['SampleTern', 'sampletern']);
   });
 
   it('replaces a multi-word canonical term', () => {
@@ -125,39 +125,39 @@ describe('createTermReplacer prose mode', () => {
   });
 
   it('is a no-op for an empty rule set', () => {
-    assert.equal(createTermReplacer([], 'prose')('SampleTermOld').changed, false);
+    assert.equal(createTermReplacer([], 'prose')('SampleTern').changed, false);
   });
 });
 
 describe('createTermReplacer token mode', () => {
-  const replacer = createTermReplacer([{ from: 'SampleTermOld', to: 'SampleTerm' }], 'token');
+  const replacer = createTermReplacer([{ from: 'SampleTern', to: 'SampleTerm' }], 'token');
 
   it('rewrites a name embedded in a snake_case flag', () => {
-    assert.equal(replacer('sample_character_cares_for_sampletermold').text, 'sample_character_cares_for_sampleterm');
+    assert.equal(replacer('sample_character_cares_for_sampletern').text, 'sample_character_cares_for_sampleterm');
   });
 
   it('rewrites a name embedded in a type:name entity', () => {
-    assert.equal(replacer('character:SampleTermOld').text, 'character:SampleTerm');
+    assert.equal(replacer('character:SampleTern').text, 'character:SampleTerm');
   });
 
   it('treats an underscore as a separator, so every segment is replaceable', () => {
-    assert.equal(replacer('princess_sampletermold_s_word').text, 'princess_sampleterm_s_word');
+    assert.equal(replacer('princess_sampletern_s_word').text, 'princess_sampleterm_s_word');
   });
 
   it('still refuses to replace inside a longer alphanumeric segment', () => {
-    assert.equal(replacer('princess_sampletermoldite').text, 'princess_sampletermoldite');
+    assert.equal(replacer('princess_sampleternite').text, 'princess_sampleternite');
   });
 
   it('lowercases the canonical form inside a lowercase token', () => {
-    assert.equal(replacer('princess_sampletermold').text, 'princess_sampleterm');
+    assert.equal(replacer('princess_sampletern').text, 'princess_sampleterm');
   });
 });
 
 describe('replaceInStringList', () => {
-  const replacer = createTermReplacer([{ from: 'SampleTermOld', to: 'SampleTerm' }], 'token');
+  const replacer = createTermReplacer([{ from: 'SampleTern', to: 'SampleTerm' }], 'token');
 
   it('changes only the affected elements and reports their indexes', () => {
-    const result = replaceInStringList(['sample_character_meets_princess_sampletermold', 'unrelated'], replacer);
+    const result = replaceInStringList(['sample_character_meets_princess_sampletern', 'unrelated'], replacer);
     assert.deepEqual(result.values, ['sample_character_meets_princess_sampleterm', 'unrelated']);
     assert.equal(result.changes.length, 1);
     assert.equal(result.changes[0]?.index, 0);

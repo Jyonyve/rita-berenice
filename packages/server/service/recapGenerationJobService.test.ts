@@ -1024,7 +1024,7 @@ test('relationship prompt makes original turns authoritative over the previous s
   assert.match(prompt, /A pending external process is not an unresolved relationship tension/i);
   assert.match(
     prompt,
-    /Conflict with an NPC, institution, sample_word, or other outside party is not an unresolvedTension/i,
+    /Conflict with an NPC, institution, government, or other outside party is not an unresolvedTension/i,
   );
   assert.match(prompt, /preserve that interpretation even if the other person is unaware/i);
   assert.match(prompt, /FinalOutputAudit/);

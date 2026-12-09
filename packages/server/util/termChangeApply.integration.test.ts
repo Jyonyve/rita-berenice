@@ -50,9 +50,9 @@ const RECAP_ID = `${SCOPE}_recap`;
 const EMBEDDING_ID = `${SCOPE}_emb_chat`;
 
 /** Written with escapes so the fixture cannot be corrupted by a shell or editor encoding round trip. */
-const KOREAN_TERM = '\ud55c\uc11c';
-const RAW_KOREAN_PROMPT = '\ud55c\uc11c \ucf54\uc5b4\ub294 \ube5b\ub0a8\ub2e4.';
-const RAW_ENGLISH_PROMPT = 'The Sample Character core answered.';
+const KOREAN_TERM = '\uc740\ube5b\uace8';
+const RAW_KOREAN_PROMPT = `${KOREAN_TERM} 코어가 빛났다.`;
+const RAW_ENGLISH_PROMPT = 'The Silvervale core answered.';
 /** The exact text `chatTurnToDocument` embeds for this turn, which a term change must not alter. */
 const RAW_CONVERSATION = `User (U): "${RAW_KOREAN_PROMPT}"\nCharacter (T): "${RAW_ENGLISH_PROMPT}"`;
 
@@ -64,15 +64,15 @@ const turnFixture = (now: string) => ({
   userId: USER_ID,
   profileId: PROFILE_ID,
   sequence: 0,
-  summary: 'Sample Character stayed quiet while Sample Character waited.',
-  memoryChunk: 'The hanso_drives flag and sample_character core.',
+  summary: 'Silvervale stayed quiet and waited.',
+  memoryChunk: 'The silvervale_drives flag and silvervale core.',
   dialogueAct: 'reflect',
-  keywordList: ['hanso_core', 'sampletermold'],
+  keywordList: ['silvervale_core', 'sampletermold'],
   topicList: ['core_activation'],
-  entityList: ['character:Sample Character'],
-  actionList: ['sample_character_waits'],
-  flagList: ['hanso_apologized'],
-  relationshipShiftList: ['sample_character-sample_character:trust_increased'],
+  entityList: ['character:Silvervale'],
+  actionList: ['silvervale_waits'],
+  flagList: ['silvervale_apologized'],
+  relationshipShiftList: ['silvervale:trust_increased'],
   userEmotion: { primary: 'neutral', intensity: 0, nuanceList: [] },
   characterEmotion: { primary: 'neutral', intensity: 0, nuanceList: [] },
   loreReferenceList: [],
@@ -115,8 +115,8 @@ const recapFixture = (now: string) => ({
   turnStart: 0,
   turnEnd: 3,
   model: 'test',
-  content: 'Sample Character hesitated and said nothing.',
-  flagList: ['hanso_protective_commitment', 'hansoo_stabilized'],
+  content: 'The visitor hesitated and said nothing.',
+  flagList: ['silvervale_protective_commitment', 'silvervale_stabilized'],
   loreReferenceList: [],
   historyReferenceList: [],
 });
@@ -141,14 +141,14 @@ const insertFixture = async () => {
   );
   await db.execute(
     sql`insert into terms (term_id, term_type, scope_id, character_id, session_id, korean_term, english_term, data, created_at, updated_at)
-        values (${TERM_ID}, 'character', ${CHARACTER_ID}, ${CHARACTER_ID}, null, ${KOREAN_TERM}, 'Sample Character',
+        values (${TERM_ID}, 'character', ${CHARACTER_ID}, ${CHARACTER_ID}, null, ${KOREAN_TERM}, 'Silvervale',
                 ${JSON.stringify({
                   termId: TERM_ID,
                   type: 'character',
                   characterId: CHARACTER_ID,
                   koreanTerm: KOREAN_TERM,
-                  initialTerm: 'Sample Character',
-                  englishTerm: 'Sample Character',
+                  initialTerm: 'Silvervale',
+                  englishTerm: 'Silvervale',
                   createdAt: now,
                   updatedAt: now,
                 })}::jsonb,
@@ -170,7 +170,7 @@ const insertFixture = async () => {
            embedding_model, embedding, metadata, created_at, updated_at)
         values (${EMBEDDING_ID}, 'chat', ${TURN_ID}, 'primary', ${USER_ID}, ${CHARACTER_ID}, ${SESSION_ID}, ${RAW_CONVERSATION},
                 'fixture-hash', 'text-embedding-3-large', ${`[0.001,${new Array(3071).fill(0).join(',')}]`}::vector,
-                ${JSON.stringify({ type: 'turn', summary: 'Sample Character stayed quiet while Sample Character waited.', memoryChunk: 'x', dialogueAct: 'reflect' })}::jsonb,
+                ${JSON.stringify({ type: 'turn', summary: turnFixture(now).summary, memoryChunk: 'x', dialogueAct: 'reflect' })}::jsonb,
                 ${now}::timestamptz, ${now}::timestamptz)`,
   );
 };
@@ -224,12 +224,14 @@ const request = (overrides: Record<string, unknown> = {}) =>
     operation: 'correct',
     characterId: CHARACTER_ID,
     koreanTerm: KOREAN_TERM,
-    canonicalEnglishTerm: 'Sample Character',
+    canonicalEnglishTerm: 'Silverglade',
     maxFieldUpdates: 1000,
     ...overrides,
   });
 
 describeIfDatabase('canonical term change apply', () => {
+  let completedPlanId: string | undefined;
+
   before(async () => {
     process.env.DATABASE_URL = testUrl;
     const db = getDatabase();
@@ -247,8 +249,11 @@ describeIfDatabase('canonical term change apply', () => {
     const preview = await previewTermChange(request());
     assert.ok(preview.planId.length >= 16);
     assert.equal(preview.blocked.length, 0);
-    const rows = await getDatabase().select({ englishTerm: terms.englishTerm }).from(terms);
-    assert.equal(rows[0]?.englishTerm, 'Sample Character', 'a preview must not write');
+    const rows = await getDatabase()
+      .select({ englishTerm: terms.englishTerm })
+      .from(terms)
+      .where(eq(terms.termId, TERM_ID));
+    assert.equal(rows[0]?.englishTerm, 'Silvervale', 'a preview must not write');
   });
 
   it('applies the reviewed plan, propagates field-aware, and verifies zero stale values', async () => {
@@ -257,23 +262,24 @@ describeIfDatabase('canonical term change apply', () => {
       { ...request(), apply: true, planId: preview.planId, canonicalEnglishTerm: preview.toEnglishTerm },
       'integration-test',
     );
+    completedPlanId = preview.planId;
     const db = getDatabase();
 
-    const [termRow] = await db.select().from(terms);
-    assert.equal(termRow?.englishTerm, 'Sample Character', 'the canonical row carries the new spelling');
+    const [termRow] = await db.select().from(terms).where(eq(terms.termId, TERM_ID));
+    assert.equal(termRow?.englishTerm, 'Silverglade', 'the canonical row carries the new spelling');
     assert.equal(
       (termRow?.data as { initialTerm?: string }).initialTerm,
-      'Sample Character',
+      'Silvervale',
       'the superseded spelling stays as history and never becomes an alias',
     );
 
-    const [turn] = await db.select().from(chatTurns);
+    const [turn] = await db.select().from(chatTurns).where(eq(chatTurns.chatTurnId, TURN_ID));
     const data = turn?.data as unknown as Record<string, unknown>;
-    assert.equal(data.summary, 'Sample Character stayed quiet while Sample Character waited.');
-    assert.equal(data.memoryChunk, 'The sample_character_drives flag and sample_character core.');
-    assert.deepEqual(data.keywordList, ['sample_character_core', 'sampletermold'], 'an unrelated term is untouched');
-    assert.deepEqual(data.flagList, ['sample_character_apologized']);
-    assert.deepEqual(data.relationshipShiftList, ['sample_character-sample_character:trust_increased']);
+    assert.equal(data.summary, 'Silverglade stayed quiet and waited.');
+    assert.equal(data.memoryChunk, 'The silverglade_drives flag and silverglade core.');
+    assert.deepEqual(data.keywordList, ['silverglade_core', 'sampletermold'], 'an unrelated term is untouched');
+    assert.deepEqual(data.flagList, ['silverglade_apologized']);
+    assert.deepEqual(data.relationshipShiftList, ['silverglade:trust_increased']);
     assert.equal(
       (data.request as { entries: Array<{ prompt: string }> }).entries[0]?.prompt,
       RAW_KOREAN_PROMPT,
@@ -285,15 +291,15 @@ describeIfDatabase('canonical term change apply', () => {
       'the raw English transcript is left alone too, even though it still spells the old name',
     );
 
-    const [recap] = await db.select().from(recaps);
+    const [recap] = await db.select().from(recaps).where(eq(recaps.recapId, RECAP_ID));
     const recapData = recap?.data as unknown as { flagList: string[]; content: string };
-    assert.deepEqual(recapData.flagList, ['sample_character_protective_commitment', 'sample_character_stabilized']);
-    assert.equal(recapData.content, 'Sample Character hesitated and said nothing.');
+    assert.deepEqual(recapData.flagList, ['silverglade_protective_commitment', 'silverglade_stabilized']);
+    assert.equal(recapData.content, 'The visitor hesitated and said nothing.');
 
-    const [embedding] = await db.select().from(memoryEmbeddings);
+    const [embedding] = await db.select().from(memoryEmbeddings).where(eq(memoryEmbeddings.embeddingId, EMBEDDING_ID));
     assert.equal(
       (embedding?.metadata as { summary?: string }).summary,
-      'Sample Character stayed quiet while Sample Character waited.',
+      'Silverglade stayed quiet and waited.',
       'retrieval metadata follows the corrected turn without a provider call',
     );
     assert.equal(
@@ -307,27 +313,25 @@ describeIfDatabase('canonical term change apply', () => {
   });
 
   it('records one durable run and marks it completed', async () => {
-    const rows = await getDatabase().select().from(backgroundJobs).where(eq(backgroundJobs.kind, 'term-change'));
+    assert.ok(completedPlanId);
+    const rows = await getDatabase()
+      .select()
+      .from(backgroundJobs)
+      .where(eq(backgroundJobs.jobId, `term-change:${completedPlanId}`));
     assert.equal(rows.length, 1);
     assert.equal(rows[0]?.status, 'completed');
   });
 
   it('refuses an apply whose plan digest no longer matches, and writes nothing', async () => {
     await assert.rejects(
-      applyTermChange(
-        { ...request(), apply: true, planId: 'f'.repeat(64), canonicalEnglishTerm: 'Sample Character' },
-        'integration-test',
-      ),
+      applyTermChange({ ...request(), apply: true, planId: 'f'.repeat(64) }, 'integration-test'),
       (error: unknown) => (error as { status?: number }).status === 409,
     );
   });
 
   it('refuses a replayed plan because there is nothing left to change', async () => {
     await assert.rejects(
-      applyTermChange(
-        { ...request(), apply: true, planId: 'a'.repeat(64), canonicalEnglishTerm: 'Sample Character' },
-        'integration-test',
-      ),
+      applyTermChange({ ...request(), apply: true, planId: 'a'.repeat(64) }, 'integration-test'),
       (error: unknown) => (error as { status?: number }).status === 409,
     );
   });
@@ -1179,10 +1183,13 @@ describeIfDatabase('canonical term change apply', () => {
       // stored field, so this case's expected tokens follow from the baseline the `beforeEach` restored
       // rather than from whatever an earlier case left in the shared fixture. Without this, a leaked
       // correction would surface only as a puzzling projection mismatch two steps later.
-      const [parent] = await getDatabase().select({ data: chatTurns.data }).from(chatTurns);
+      const [parent] = await getDatabase()
+        .select({ data: chatTurns.data })
+        .from(chatTurns)
+        .where(eq(chatTurns.chatTurnId, TURN_ID));
       assert.deepEqual(
         (parent?.data as { keywordList?: string[] }).keywordList,
-        ['hanso_core', 'sampletermold'],
+        ['silvervale_core', 'sampletermold'],
         'the parent keywordList must be the restored fixture baseline, not a value an earlier case corrected',
       );
 
@@ -1199,7 +1206,7 @@ describeIfDatabase('canonical term change apply', () => {
       assert.equal(requests.length, 1);
       assert.deepEqual(
         [...requests[0]!].sort(),
-        ['core_activation', 'hanso_core', 'sampletermold'],
+        ['core_activation', 'sampletermold', 'silvervale_core'],
         "the projection is the parent's own keywordList and topicList, read fresh and never matched",
       );
       assert.equal(outcome.written, 3);

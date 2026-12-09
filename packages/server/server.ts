@@ -40,11 +40,14 @@ import userRoutes from './route/user.routes.js';
 import credentialRoutes from './route/credential.routes.js';
 import historyRoutes from './route/history.routes.js';
 import documentRoutes from './route/document.routes.js';
+import { createDocumentBatchWakeHandler } from './route/documentBatchWake.js';
+import { runDocumentBatchRecoveryWake } from './service/documentBatchService.js';
 import { buildRitaAccessTokenPayload } from './service/authIdentityService.js';
 import { ensureProvisionedUser } from './service/userProvisioningService.js';
 import { finalizationJobService } from './service/finalizationJobService.js';
 import { relationshipRecapJobService } from './service/relationshipRecapGenerationService.js';
 import { ApiErrorResponse } from '@rita-berenice/shared/api';
+import { toApiErrorResponse } from './util/apiErrorResponse.js';
 import { APPNAME, DEFAULT_CHARACTER_AVATAR, DEFAULT_USER_AVATAR, MODULE_NAMES } from '@rita-berenice/shared/config';
 import { ApiError } from '@rita-berenice/shared/domain';
 import { getServerEnv } from './config/env.js';
@@ -54,7 +57,13 @@ import { apiRequestLogger, asyncHandler } from './util/routeHelpers.js';
 import { getSessionUserId } from './util/authUtils.js';
 import { assertImageAccess } from './util/imageAccessUtils.js';
 import { getImageAsset, isObjectImageStorageConfigured } from './util/imageStorageUtils.js';
-import { shouldServeSpaFallback } from './util/spaFallbackUtils.js';
+import { explicitlyAcceptsHtml, shouldServeNotFoundPage, shouldServeSpaFallback } from './util/spaFallbackUtils.js';
+import {
+  logSpaShellServeFailed,
+  logSpaShellServed,
+  logUnhandledRequestError,
+  requestPathForLog,
+} from './util/requestLogSafety.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url)); // src/server
 const serverEnv = getServerEnv();
@@ -173,6 +182,12 @@ async function createServer() {
 
   const app = express();
   const httpServer = createHttpServer(app);
+
+  // Mount before request logging and authentication middleware: this endpoint has its own secret.
+  app.post(
+    '/internal/document-batch/wake',
+    createDocumentBatchWakeHandler(runDocumentBatchRecoveryWake, () => process.env.DOCUMENT_BATCH_WAKE_SECRET),
+  );
 
   supertokens.init({
     framework: 'express',
@@ -391,11 +406,18 @@ async function createServer() {
   // static assets never reach here (see shouldServeSpaFallback).
   // ✅ Express v5 catch-all syntax.
   app.get('/{*splat}', async (req: Request, res: Response, next: NextFunction) => {
-    if (!shouldServeSpaFallback(req.path)) {
+    // Wildcard-only API clients retain JSON; negotiate only when HTML is explicit.
+    const notFound = shouldServeNotFoundPage(
+      req.method,
+      explicitlyAcceptsHtml(req.headers.accept, req.accepts(['html', 'json'])),
+      req.path,
+    );
+    res.vary('Accept');
+    if (!notFound && !shouldServeSpaFallback(req.path)) {
       return next();
     }
 
-    flowLogger.info('server', 'spa.shell.serve', { path: req.originalUrl });
+    logSpaShellServed(requestPathForLog(req));
 
     try {
       let template: string;
@@ -411,12 +433,12 @@ async function createServer() {
 
       // The shell itself is never cached: it references hashed assets that
       // carry their own immutable cache headers.
-      res.status(200).set({ 'Content-Type': 'text/html', 'Cache-Control': 'no-store' }).end(template);
+      res
+        .status(notFound ? 404 : 200)
+        .set({ 'Content-Type': 'text/html', 'Cache-Control': 'no-store' })
+        .end(template);
     } catch (error) {
-      flowLogger.error('server', 'spa.shell.serve.failed', {
-        path: req.originalUrl,
-        ...serializeError(error),
-      });
+      logSpaShellServeFailed(requestPathForLog(req), error);
       res.status(500).send('Internal Server Error');
     }
   });
@@ -431,21 +453,12 @@ async function createServer() {
     let apiErrorResponse: ApiErrorResponse;
 
     if (err instanceof ApiError) {
-      apiErrorResponse = {
-        status: 'error',
-        code: err.status,
-        message: err.clientMessage || err.message,
-        details: err.details,
-      };
+      apiErrorResponse = toApiErrorResponse(err);
       if (serverEnv.NODE_ENV === 'development' && !err.clientMessage) {
         apiErrorResponse.debug = err.message;
       }
     } else {
-      flowLogger.error('server', 'request.unhandledError', {
-        path: req.originalUrl,
-        method: req.method,
-        ...serializeError(err),
-      });
+      logUnhandledRequestError(requestPathForLog(req), req.method, err);
       apiErrorResponse = { status: 'error', code: 500, message: 'Internal Server Error' };
       if (serverEnv.NODE_ENV === 'development') {
         apiErrorResponse.debug = err.message;

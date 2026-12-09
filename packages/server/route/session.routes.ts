@@ -7,11 +7,50 @@ import { asyncHandler, genRoutePattern, validateRequestData } from '../util/rout
 import { assertOwnedProfile, assertOwnedSession, assertSessionUser } from '../util/authUtils.js';
 import { sessionStore } from '../store/sessionStore.js';
 import { characterStore } from '../store/characterStore.js';
-import { ApiError, SessionContentPolicy, SessionInfo } from '@rita-berenice/shared/domain';
-import { getTrackerPreset } from '@rita-berenice/shared/config';
+import { ApiError, SessionContentPolicy } from '@rita-berenice/shared/domain';
+import { getTrackerPreset, GENDER_OPTIONS } from '@rita-berenice/shared/config';
+import { parseSessionId } from '@rita-berenice/shared/util';
 
 const router: Router = express.Router();
 router.use(verifySession());
+
+router.post(
+  genRoutePattern('initializeNewSession'),
+  asyncHandler(async (req: Request, res: Response) => {
+    const parsed = z
+      .object({
+        sessionId: z.string().trim().min(1),
+        characterId: z.string().trim().min(1),
+        title: z.string().optional().default(''),
+        contentPolicy: z.enum(['general', 'adult']).default('general'),
+        profileData: z.object({
+          description: z.string(),
+          gender: z.enum(GENDER_OPTIONS),
+          name: z.string(),
+          showName: z.string(),
+          title: z.string(),
+        }),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) throw new ApiError(400, 'Invalid new session initialization request.');
+    const userId = assertSessionUser(req, req.body.userId);
+    const { sessionId, characterId, contentPolicy, profileData } = parsed.data;
+    if (parseSessionId(sessionId).characterId !== characterId)
+      throw new ApiError(400, 'Session and character IDs do not match.');
+    const character = await characterStore.getVisibleCharacter(characterId, userId);
+    const result = await sessionStore.initializeNewSession({
+      sessionId,
+      userId,
+      characterId,
+      characterName: character.characterInfo.showName,
+      firstCharMessage: character.characterInfo.firstMessage,
+      title: parsed.data.title,
+      contentPolicy,
+      profileData,
+    });
+    res.status(201).json(result);
+  }),
+);
 
 /**
  * POST /api/session/create-session
@@ -60,17 +99,15 @@ router.put(
         userId: z.string().min(1).optional(),
         title: z.string().optional(),
         userNote: z.string().optional(),
-        lastCharMessage: z.string().optional(),
         status: z.enum(['active', 'archived']).optional(),
         contentPolicy: z.enum(['general', 'adult']).optional(),
       })
       .safeParse(req.body);
     if (!parsed.success) throw new ApiError(400, 'Invalid session update.', undefined, parsed.error.flatten());
-    const storedSession = await assertOwnedSession(req, parsed.data.sessionId);
-    assertSessionUser(req, parsed.data.userId);
-    const sessionInfo: SessionInfo = { ...storedSession, ...parsed.data, userId: storedSession.userId };
-
-    await sessionStore.updateSession(sessionInfo);
+    const { sessionId, userId, ...fields } = parsed.data;
+    await assertOwnedSession(req, sessionId);
+    assertSessionUser(req, userId);
+    await sessionStore.updateSession(sessionId, fields);
 
     res.status(204).send();
   }),
@@ -137,7 +174,7 @@ router.get(
 
 /**
  * PUT /api/session/update-session-on-new-message
- * Updates a session's metadata after a new message is added.
+ * Acknowledges notifications from clients predating transactional response saves.
  * @body {string} sessionId - The ID of the session to update.
  * @body {string} latestCharMessage - The new last message from the character.
  * @returns {204} No content on success.
@@ -148,10 +185,7 @@ router.put(
   genRoutePattern('updateSessionOnNewMessage'),
   asyncHandler(async (req: Request, res: Response): Promise<void> => {
     validateRequestData(req.body, 'body', ['sessionId', 'latestCharMessage']);
-    const { sessionId, latestCharMessage } = req.body;
-    await assertOwnedSession(req, sessionId);
-
-    await sessionStore.updateSessionOnNewMessage(sessionId, latestCharMessage);
+    await assertOwnedSession(req, req.body.sessionId);
 
     res.status(204).send(); // 204 No Content is appropriate for successful updates with no body
   }),

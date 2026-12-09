@@ -11,6 +11,8 @@ import { historyStore } from '../store/historyStore.js';
 import { loreStore } from '../store/loreStore.js';
 import { recapStore } from '../store/recapStore.js';
 import { tempStore } from '../store/tempStore.js';
+import { sessionStore } from '../store/sessionStore.js';
+import { characterStore } from '../store/characterStore.js';
 import { memoryEngine } from './memoryEngine.js';
 import { personaEngine } from './personaEngine.js';
 import { ragQueryService } from './ragQueryService.js';
@@ -193,6 +195,8 @@ test('initial and continuation orchestration both route through the shared recal
   const originalRecall = memoryEngine.recallRelevantMemories;
   const originalGenerate = personaEngine.generateResponse;
   const originalContinue = personaEngine.continueResponse;
+  const originalGetSession = sessionStore.getSession;
+  const originalGetVisibleCharacter = characterStore.getVisibleCharacter;
   const originalGetTemp = tempStore.getTempChatTurn;
   const originalSaveTemp = tempStore.saveTempChatTurn;
   let recallCalls = 0;
@@ -217,6 +221,27 @@ test('initial and continuation orchestration both route through the shared recal
       ],
     }) as unknown as TempChatTurn;
 
+  const sessionInfo = {
+    sessionId: 'demo_char_1',
+    userId: 'user-1',
+    characterId: 'demo_char',
+    profileId: 'profile-1',
+    title: 'Fixture',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    messageCount: 0,
+    status: 'active' as const,
+    type: 'session' as const,
+    lastCharMessage: '',
+    userNote: '',
+  };
+  sessionStore.getSession = async () => ({ sessionInfo, sessionInfos: [sessionInfo] });
+  characterStore.getVisibleCharacter = async () => ({
+    characterInfo: CHARACTER,
+    characterInfos: [CHARACTER],
+    characterPortraits: {},
+    characterAvatars: {},
+  });
   memoryEngine.recallRelevantMemories = (async () => {
     recallCalls += 1;
     return {
@@ -265,6 +290,8 @@ test('initial and continuation orchestration both route through the shared recal
     memoryEngine.recallRelevantMemories = originalRecall;
     personaEngine.generateResponse = originalGenerate;
     personaEngine.continueResponse = originalContinue;
+    sessionStore.getSession = originalGetSession;
+    characterStore.getVisibleCharacter = originalGetVisibleCharacter;
     tempStore.getTempChatTurn = originalGetTemp;
     tempStore.saveTempChatTurn = originalSaveTemp;
   }

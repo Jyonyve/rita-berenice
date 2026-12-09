@@ -6,10 +6,10 @@ import { hydrateTermRow, mergeTermScopes, termStore } from './termStore.js';
 
 const storedTermRow = (overrides: Record<string, unknown> = {}) =>
   ({
-    termId: 'sample_character_original_term-a_character_term',
+    termId: 'sample_character_abcd5678_term-a_character_term',
     termType: METADATA_TYPES.CHARACTER,
-    scopeId: 'sample_character_original',
-    characterId: 'sample_character_original',
+    scopeId: 'sample_character_abcd5678',
+    characterId: 'sample_character_abcd5678',
     sessionId: null,
     koreanTerm: '브리앙',
     englishTerm: 'Briand',
@@ -33,8 +33,8 @@ test('term reads carry authoritative relational IDs into every character-term ed
   // canonical column, but its historical JSON copy still said `Sample Character_original`.
   // Returning that payload made Save post the stale ID and fail authorization.
   const term = hydrateTermRow(storedTermRow() as never);
-  assert.equal(term.characterId, 'sample_character_original');
-  assert.equal(term.termId, 'sample_character_original_term-a_character_term');
+  assert.equal(term.characterId, 'sample_character_abcd5678');
+  assert.equal(term.termId, 'sample_character_abcd5678_term-a_character_term');
   assert.equal(term.updatedAt, '2026-01-02T00:00:00.000Z');
 });
 
@@ -57,7 +57,7 @@ test('session term reads preserve the authoritative session and character scopes
       termId: 'Sample Character_original_ABC_session_term',
       termType: METADATA_TYPES.SESSION,
       scopeId: 'Sample Character_original_ABC',
-      characterId: 'sample_character_original',
+      characterId: 'sample_character_abcd5678',
       sessionId: 'Sample Character_original_ABC',
       data: {
         ...storedTermRow().data,
@@ -68,14 +68,14 @@ test('session term reads preserve the authoritative session and character scopes
     }) as never,
   );
   assert.equal(term.type, METADATA_TYPES.SESSION);
-  assert.equal(term.characterId, 'sample_character_original');
+  assert.equal(term.characterId, 'sample_character_abcd5678');
   assert.equal((term as SessionTermInfo).sessionId, 'Sample Character_original_ABC');
 });
 
 const characterTerm = (koreanTerm: string, englishTerm: string): CharacterTermInfo => ({
   termId: `character_${koreanTerm}`,
   type: METADATA_TYPES.CHARACTER,
-  characterId: 'sample_character_spinoff',
+  characterId: 'sample_character_abcd1234',
   koreanTerm,
   englishTerm,
   initialTerm: englishTerm,
@@ -86,8 +86,8 @@ const characterTerm = (koreanTerm: string, englishTerm: string): CharacterTermIn
 const sessionTerm = (koreanTerm: string, englishTerm: string): SessionTermInfo => ({
   termId: `session_${koreanTerm}`,
   type: METADATA_TYPES.SESSION,
-  characterId: 'sample_character_spinoff',
-  sessionId: 'sample_character_spinoff_session',
+  characterId: 'sample_character_abcd1234',
+  sessionId: 'sample_character_abcd1234_session',
   koreanTerm,
   englishTerm,
   initialTerm: englishTerm,
@@ -138,7 +138,7 @@ test('bundled recap term candidates reuse known mappings and store only missing 
     return { termId: 'stored-term' };
   });
   const result = await termStore.storeMissingSessionTermMappings(
-    'sample_character_spinoff_session',
+    'sample_character_abcd1234_session',
     [
       { koreanTerm: '기존 캐릭터 용어', englishTerm: 'Wrong Override' },
       { koreanTerm: '기존 세션 용어', englishTerm: 'Wrong Override' },
@@ -156,7 +156,7 @@ test('bundled recap term candidates reuse known mappings and store only missing 
     ],
   );
   assert.deepEqual(stored, [
-    { sessionId: 'sample_character_spinoff_session', koreanTerm: '새 용어', initialTerm: 'New Term' },
+    { sessionId: 'sample_character_abcd1234_session', koreanTerm: '새 용어', initialTerm: 'New Term' },
   ]);
 });
 /**
@@ -171,7 +171,7 @@ test('the store refuses an ungrounded automatic candidate', async () => {
   await assert.rejects(
     () =>
       termStore.storeSessionTerm(
-        { sessionId: 'sample_character_spinoff_session', koreanTerm: '흔한말', initialTerm: 'Common Word' },
+        { sessionId: 'sample_character_abcd1234_session', koreanTerm: '흔한말', initialTerm: 'Common Word' },
         { origin: 'automatic', sourceText: '샘플캐릭터가 생각을 정리했다.' },
       ),
     /does not occur in the text it was extracted from/,
@@ -184,7 +184,7 @@ test('the store refuses an ungrounded automatic candidate', async () => {
   await assert.rejects(
     () =>
       termStore.storeSessionTerm(
-        { sessionId: 'sample_character_spinoff_session', koreanTerm: '흔한말', initialTerm: 'Common Word' },
+        { sessionId: 'sample_character_abcd1234_session', koreanTerm: '흔한말', initialTerm: 'Common Word' },
         { origin: 'automatic', sourceText: '흔한말이 다 되어 가는군.' },
       ),
     (error: unknown) => !/does not occur|contains no Hangul|cannot be stored/.test(String(error)),
@@ -199,7 +199,7 @@ test('a manual term is exempt from grounding but not from structural validation'
     await assert.rejects(
       () =>
         termStore.storeSessionTerm(
-          { sessionId: 'sample_character_spinoff_session', koreanTerm: 'TEST-01', initialTerm: 'TEST-01' },
+          { sessionId: 'sample_character_abcd1234_session', koreanTerm: 'TEST-01', initialTerm: 'TEST-01' },
           { origin, sourceText: 'TEST-01이 대기했다.' },
         ),
       /contains no Hangul/,
@@ -220,9 +220,9 @@ test('a manual term is exempt from grounding but not from structural validation'
  * (`getTermsByCharacterId` / `getTermsBySessionId`), so the cache is populated and consulted exactly
  * as it is in production, with no database and no process restart.
  */
-const CHARACTER_ID = 'sample_character_spinoff';
-const TARGET_SESSION = 'sample_character_spinoff_11111111';
-const UNRELATED_SESSION = 'sample_character_original_22222222';
+const CHARACTER_ID = 'sample_character_abcd1234';
+const TARGET_SESSION = 'sample_character_abcd1234_11111111';
+const UNRELATED_SESSION = 'sample_character_abcd5678_22222222';
 
 /** Builds the `TermResponse` shape the read methods return. */
 const termResponse = (

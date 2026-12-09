@@ -6,9 +6,9 @@ import { toJsonSchema } from '@langchain/core/utils/json_schema';
 // This suite is only run by scripts/test-document-batch-lifecycle.ps1. It refuses any database
 // outside the unique review_test_<uuid> database on the designated disposable PostgreSQL port.
 const databaseUrl = new URL(process.env.DATABASE_URL ?? '');
-assert.equal(databaseUrl.hostname, 'localhost');
+assert.ok(['localhost', '127.0.0.1'].includes(databaseUrl.hostname));
 assert.equal(databaseUrl.port, process.env.REVIEW_TEST_PORT ?? '');
-assert.equal(databaseUrl.port, '55432');
+assert.ok(['55432', '25432'].includes(databaseUrl.port));
 assert.match(databaseUrl.pathname.slice(1), /^review_test_[a-f0-9]{32}$/u);
 
 process.env.SECRET_ENCRYPTION_KEY = 'document-batch-lifecycle-disposable-test-key';
@@ -16,7 +16,15 @@ process.env.SECRET_ENCRYPTION_KEY = 'document-batch-lifecycle-disposable-test-ke
 import { eq } from 'drizzle-orm';
 import type { AiModelInfo, DocumentInfo, DocumentSourceRefs, SessionInfo } from '@rita-berenice/shared/domain';
 import { closeDatabase, getDatabase } from '../db/postgresClient.js';
-import { characters, documentBatchItems, documentBatchJobs, documents, sessions, users } from '../db/schema.js';
+import {
+  characters,
+  documentBatchItems,
+  documentBatchJobs,
+  documents,
+  profiles,
+  sessions,
+  users,
+} from '../db/schema.js';
 import { credentialStore } from '../store/credentialStore.js';
 import { buildDocumentDraft } from '../store/documentStore.js';
 import { stopDurableBackgroundWorkers } from '../util/durableBackgroundQueue.js';
@@ -71,6 +79,15 @@ const fixture = async (): Promise<Fixture> => {
     profileId: '',
     status: 'active',
     data: session,
+    createdAt: stamp,
+    updatedAt: stamp,
+  });
+  await db.insert(profiles).values({
+    profileId: `profile-${sessionId}`,
+    sessionId,
+    userId,
+    showName: 'Synthetic profile',
+    data: {} as never,
     createdAt: stamp,
     updatedAt: stamp,
   });
@@ -142,6 +159,7 @@ const providerHarness = (options: {
   const deps: DocumentBatchWorkerDependencies = {
     providerFactory: async () => provider,
     withEvidence: async (_input, operation) => operation(),
+    withWireEvidence: async (_input, operation) => operation(),
     recordRequest: async () => undefined,
     recordResponse: async () => undefined,
   };
@@ -224,12 +242,17 @@ describe('document batch service lifecycle against disposable PostgreSQL', { con
     assert.equal(storedParent?.platform, intent.aiModelInfo.platform);
     assert.equal(storedParent?.provider, intent.aiModelInfo.provider);
     assert.equal(storedParent?.model, intent.aiModelInfo.model);
-    assert.deepEqual(storedItem?.inputSnapshot, {
-      ...intent.inputSnapshot,
-      characterId: intent.session.characterId,
-      retrievalEnabled: intent.retrievalEnabled,
-      temperature: intent.aiModelInfo.temperature,
-    });
+    assert.deepEqual(
+      { ...(storedItem?.inputSnapshot as object), sourceFence: undefined, sessionInputFingerprint: undefined },
+      {
+        ...intent.inputSnapshot,
+        characterId: intent.session.characterId,
+        retrievalEnabled: intent.retrievalEnabled,
+        temperature: intent.aiModelInfo.temperature,
+        sourceFence: undefined,
+        sessionInputFingerprint: undefined,
+      },
+    );
     assert.deepEqual(storedItem?.promptSnapshot, intent.promptMessages);
     assert.deepEqual(storedItem?.sourceRefsSnapshot, intent.sourceRefs);
     assert.deepEqual(storedItem?.schemaSnapshot, toJsonSchema(generatedDocumentSchema as any));
@@ -390,7 +413,7 @@ describe('document batch service lifecycle against disposable PostgreSQL', { con
       .where(eq(documentBatchJobs.batchId, accepted.batchId));
     assert.equal(parent?.status, 'submission_unknown');
     assert.equal(parent?.failureKind, 'submission_unknown');
-    await runDocumentBatchWorkerTick({ batchId: accepted.batchId, sequence: 0 }, harness.deps);
+    await runDocumentBatchWorkerTick({ batchId: accepted.batchId, sequence: parent!.workerSequence }, harness.deps);
     [parent] = await getDatabase()
       .select()
       .from(documentBatchJobs)
@@ -445,7 +468,13 @@ describe('document batch service lifecycle against disposable PostgreSQL', { con
       },
     });
     await runDocumentBatchWorkerTick({ batchId: accepted.batchId, sequence: 0 }, harness.deps);
-    await runDocumentBatchWorkerTick({ batchId: accepted.batchId, sequence: 0 }, harness.deps);
+    const afterSubmit = await getDatabase().query.documentBatchJobs.findFirst({
+      where: eq(documentBatchJobs.batchId, accepted.batchId),
+    });
+    await runDocumentBatchWorkerTick(
+      { batchId: accepted.batchId, sequence: afterSubmit!.workerSequence },
+      harness.deps,
+    );
     let [parent] = await getDatabase()
       .select()
       .from(documentBatchJobs)

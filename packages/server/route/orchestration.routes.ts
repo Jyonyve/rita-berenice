@@ -13,7 +13,13 @@ import {
   ApiError,
   ApiKeyError,
 } from '@rita-berenice/shared/domain';
-import { continueTempResponse, receiveBotResponse, finalizeChatTurn } from '../service/orchestrationService.js';
+import {
+  continueTempResponse,
+  continueTempResponseIdempotently,
+  createContinuationReceiptStore,
+  receiveBotResponse,
+  finalizeChatTurn,
+} from '../service/orchestrationService.js';
 import { createTtftTimer, resolveCorrelationId, type TtftTimer } from '../util/ttftTimingUtils.js';
 import { RITA_CORRELATION_HEADER, getTrackerPreset } from '@rita-berenice/shared/config';
 import {
@@ -334,32 +340,7 @@ router.post(
       }
 
       const { characterInfo } = await characterStore.getVisibleCharacter(sessionInfo.characterId, userId);
-      const tempTurn = (await tempStore.getTempChatTurn(body.sessionId, body.sequence)).tempChatTurn;
-      if (!tempTurn || tempTurn.userId !== userId) {
-        throw new ApiError(404, 'Temporary chat turn not found.');
-      }
-      const selectedSet = tempTurn.chatTurnSets.find((candidate) => candidate.setNo === body.setNo);
-      if (!selectedSet) throw new ApiError(404, 'Temporary response option not found.');
-      if (selectedSet.response.generationStatus !== 'length_limited') {
-        throw new ApiError(409, 'Only a length-limited temporary response can be continued.');
-      }
-      if (!selectedSet.response.model) {
-        throw new ApiError(409, 'The original response model is unavailable.');
-      }
-      const trackerRef = selectedSet.response.tracker?.preset;
-      const continuationTracker = trackerRef ? getTrackerPreset(trackerRef.id, trackerRef.version) : undefined;
-
-      const [profileResponse, chatResponse, aiModelInfo] = await Promise.all([
-        profileStore.getProfile(sessionInfo.profileId),
-        chatStore.getRecentChatTurns(body.sessionId),
-        modelCatalogService.resolveAiModelInfo(selectedSet.response.model),
-      ]);
-      const profileInfo = profileResponse.profileInfo;
-      if (!characterInfo || !profileInfo) throw new ApiError(404, 'Chat context not found.');
-      if (profileInfo.userId !== userId || profileInfo.sessionId !== body.sessionId) {
-        throw new ApiError(403, 'Profile access denied.');
-      }
-      timing.mark('auth.prelookup.complete', { recentTurnCount: chatResponse.chatTurns.length });
+      if (!characterInfo) throw new ApiError(404, 'Chat context not found.');
 
       res.status(200);
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -376,22 +357,65 @@ router.post(
 
       try {
         timedWrite({ type: 'status', stage: 'preparing' });
-        const continuedTurn = await continueTempResponse(
-          tempTurn,
-          body.setNo,
-          characterInfo,
-          profileInfo,
-          aiModelInfo,
-          chatResponse.chatTurns,
+        const continuedTurn = await continueTempResponseIdempotently(
+          { ...body, userId },
           {
-            adultContentEnabled: sessionInfo.contentPolicy === 'adult',
-            signal: disconnectController.signal,
-            onStatus: (stage) => timedWrite({ type: 'status', stage }),
-            onDelta: (text) => timedWrite({ type: 'delta', text }),
-            correlationId,
-            timing,
-            trackerDefinition: continuationTracker,
-            trackerUnavailable: Boolean(trackerRef && !continuationTracker),
+            runExclusive: withDatabaseJobLock,
+            receipt: createContinuationReceiptStore({ ...body, userId }),
+            load: async () => {
+              const turn = (await tempStore.getTempChatTurn(body.sessionId, body.sequence)).tempChatTurn;
+              if (!turn || turn.userId !== userId) throw new ApiError(404, 'Temporary chat turn not found.');
+              return turn;
+            },
+            prepare: async (tempTurn) => {
+              const selectedSet = tempTurn.chatTurnSets.find((candidate) => candidate.setNo === body.setNo);
+              if (!selectedSet?.response.model) throw new ApiError(409, 'The original response model is unavailable.');
+              const trackerRef = selectedSet.response.tracker?.preset;
+              const continuationTracker = trackerRef ? getTrackerPreset(trackerRef.id, trackerRef.version) : undefined;
+              const [profileResponse, chatResponse, aiModelInfo] = await Promise.all([
+                profileStore.getProfile(sessionInfo.profileId),
+                chatStore.getRecentChatTurns(body.sessionId),
+                modelCatalogService.resolveAiModelInfo(selectedSet.response.model),
+              ]);
+              const profileInfo = profileResponse.profileInfo;
+              if (!profileInfo) throw new ApiError(404, 'Chat context not found.');
+              if (profileInfo.userId !== userId || profileInfo.sessionId !== body.sessionId) {
+                throw new ApiError(403, 'Profile access denied.');
+              }
+              timing.mark('auth.prelookup.complete', { recentTurnCount: chatResponse.chatTurns.length });
+              return {
+                profileInfo,
+                recentChatTurns: chatResponse.chatTurns,
+                aiModelInfo,
+                continuationTracker,
+                trackerUnavailable: Boolean(trackerRef && !continuationTracker),
+              };
+            },
+            execute: async (tempTurn, replayResult, persistResult, prepared) => {
+              if (!prepared) throw new ApiError(500, 'Continuation preparation context is missing.');
+              return continueTempResponse(
+                tempTurn,
+                body.setNo,
+                characterInfo,
+                prepared.profileInfo,
+                prepared.aiModelInfo,
+                prepared.recentChatTurns,
+                {
+                  adultContentEnabled: sessionInfo.contentPolicy === 'adult',
+                  signal: disconnectController.signal,
+                  onStatus: (stage) => timedWrite({ type: 'status', stage }),
+                  onDelta: (text) => timedWrite({ type: 'delta', text }),
+                  correlationId,
+                  timing,
+                  trackerDefinition: prepared.continuationTracker,
+                  trackerUnavailable: prepared.trackerUnavailable,
+                  continuationId: body.continuationId,
+                  expectedUpdatedAt: body.expectedUpdatedAt,
+                  ...(replayResult ? { replayResult } : {}),
+                  ...(persistResult ? { persistGeneratedResult: persistResult } : {}),
+                },
+              );
+            },
           },
         );
         timedWrite({ type: 'complete', data: continuedTurn });

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -97,6 +98,8 @@ const inferImageContentType = (runtimePath: string): string => {
       return 'image/jpeg';
     case '.png':
       return 'image/png';
+    case '.gif':
+      return 'image/gif';
     case '.webp':
       return 'image/webp';
     default:
@@ -140,7 +143,14 @@ export const putImageAsset = async (
   if (!config) {
     const filePath = getLocalImageAssetPath(runtimePath);
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    await fs.promises.writeFile(filePath, body);
+    const temporaryPath = `${filePath}.${randomUUID()}.tmp`;
+    try {
+      await fs.promises.writeFile(temporaryPath, body);
+      await fs.promises.rename(temporaryPath, filePath);
+    } catch (error) {
+      await fs.promises.rm(temporaryPath, { force: true });
+      throw error;
+    }
     return String((await fs.promises.stat(filePath)).mtimeMs);
   }
 
@@ -284,18 +294,23 @@ export const buildCharacterPortraitUrls = (
   for (const fileName of [...fileNames].sort()) {
     if (!fileName.startsWith(characterPrefix)) continue;
 
-    const match = fileName.slice(characterPrefix.length).match(/^(\d+)(\.[^.]+)$/);
+    const match = fileName.slice(characterPrefix.length).match(/^(\d+)(_original)?(\.[^.]+)$/);
     if (!match) continue;
 
     const parsedEmotionKey = Number(match[1]);
-    const extension = match[2].toLowerCase();
+    const extension = match[3].toLowerCase();
     if (!validEmotionKeys.has(parsedEmotionKey as EmotionKey) || !SUPPORTED_IMAGE_EXTENSIONS.includes(extension)) {
       continue;
     }
     const emotionKey = parsedEmotionKey as EmotionKey;
 
     const existingUrl = portraitUrls[emotionKey];
-    if (existingUrl && assetUrlEndsWithExtension(existingUrl, preferredExtension) && extension !== preferredExtension) {
+    if (
+      !match[2] &&
+      existingUrl &&
+      assetUrlEndsWithExtension(existingUrl, preferredExtension) &&
+      extension !== preferredExtension
+    ) {
       continue;
     }
 
@@ -335,6 +350,40 @@ export const buildCharacterAvatarUrls = (
   return avatarUrls;
 };
 
+export interface ActivePortrait {
+  portrait: string;
+  avatar?: string;
+}
+
+export const portraitManifestPath = (assetBase: string): string => `${assetBase}_active.json`;
+
+export const readActivePortrait = async (assetBase: string): Promise<ActivePortrait | undefined> => {
+  const manifest = await getImageAsset(portraitManifestPath(assetBase));
+  if (!manifest) return undefined;
+
+  const value = JSON.parse(manifest.body.toString()) as Partial<ActivePortrait>;
+  const base = path.posix.basename(assetBase);
+  const isVersion = (file: unknown, suffix: string): file is string =>
+    typeof file === 'string' &&
+    file.startsWith(`${base}_version_`) &&
+    file.slice(`${base}_version_`.length).match(/^[0-9a-f]{64}(_original|_a)\.[a-z]+$/) !== null &&
+    path.posix.parse(file).name.endsWith(suffix) &&
+    SUPPORTED_IMAGE_EXTENSIONS.includes(path.posix.extname(file));
+
+  if (!isVersion(value.portrait, '_original') || (value.avatar !== undefined && !isVersion(value.avatar, '_a'))) {
+    throw new Error('Invalid active portrait manifest');
+  }
+  return { portrait: value.portrait, avatar: value.avatar };
+};
+
+export const listPortraitVersions = async (assetBase: string): Promise<string[]> => {
+  const directory = path.posix.dirname(assetBase);
+  const prefix = `${path.posix.basename(assetBase)}_version_`;
+  return (await listImageAssetEntries(directory))
+    .filter(({ fileName }) => fileName.startsWith(prefix))
+    .map(({ fileName }) => `${directory}/${fileName}`);
+};
+
 export const getCharacterImageUrls = async (
   characterId: string,
 ): Promise<{
@@ -344,10 +393,18 @@ export const getCharacterImageUrls = async (
   const entries = await listImageAssetEntries(`${RUNTIME_CHARACTER_IMAGE_DIR}/${characterId}`);
   const names = entries.map((entry) => entry.fileName);
   const versions = Object.fromEntries(entries.map((entry) => [entry.fileName, entry.version || '']));
-  return {
-    portraits: buildCharacterPortraitUrls(characterId, names, versions),
-    avatars: buildCharacterAvatarUrls(characterId, names, versions),
-  };
+  const portraits = buildCharacterPortraitUrls(characterId, names, versions);
+  const avatars = buildCharacterAvatarUrls(characterId, names, versions);
+  const manifestKeys = [...validEmotionKeys].filter((key) => names.includes(`${characterId}_${key}_active.json`));
+  await Promise.all(
+    manifestKeys.map(async (key) => {
+      const active = await readActivePortrait(`${RUNTIME_CHARACTER_IMAGE_DIR}/${characterId}/${characterId}_${key}`);
+      if (!active) return;
+      portraits[key] = toAssetUrl(characterId, active.portrait);
+      if (active.avatar) avatars[key] = toAssetUrl(characterId, active.avatar);
+    }),
+  );
+  return { portraits, avatars };
 };
 
 export const getCharacterPortraitUrls = (characterId: string): Promise<PortraitUrlMap> =>
@@ -358,8 +415,13 @@ export const getCharacterAvatarUrls = (characterId: string): Promise<PortraitUrl
 
 export const getProfileImageUrls = async (profileId: string): Promise<{ portraitUrl?: string; avatarUrl?: string }> => {
   const entries = await listImageAssetEntries(`${RUNTIME_PROFILE_IMAGE_DIR}/${profileId}`);
-  const buildUrl = (preferredFileName: string, legacyFileName: string) => {
+  const buildUrl = (preferredFileName: string, legacyFileName: string, originalBase?: string) => {
     const entry =
+      entries.find(
+        (candidate) =>
+          originalBase &&
+          SUPPORTED_IMAGE_EXTENSIONS.some((extension) => candidate.fileName === `${originalBase}_original${extension}`),
+      ) ??
       entries.find((candidate) => candidate.fileName === preferredFileName) ??
       entries.find((candidate) => candidate.fileName === legacyFileName);
     return entry
@@ -369,9 +431,14 @@ export const getProfileImageUrls = async (profileId: string): Promise<{ portrait
         )
       : undefined;
   };
+  const active = await readActivePortrait(`${RUNTIME_PROFILE_IMAGE_DIR}/${profileId}/${profileId}_0`);
+  const activeUrl = (file: string) =>
+    `${RUNTIME_PROFILE_IMAGE_DIR}/${encodeURIComponent(profileId)}/${encodeURIComponent(file)}`;
   return {
-    portraitUrl: buildUrl(`${profileId}_0.webp`, 'portrait.webp'),
-    avatarUrl: buildUrl(`${profileId}_0_a.webp`, 'avatar.webp'),
+    portraitUrl: active
+      ? activeUrl(active.portrait)
+      : buildUrl(`${profileId}_0.webp`, 'portrait.webp', `${profileId}_0`),
+    avatarUrl: active?.avatar ? activeUrl(active.avatar) : buildUrl(`${profileId}_0_a.webp`, 'avatar.webp'),
   };
 };
 
@@ -382,12 +449,22 @@ export const getProfileAvatarUrl = (profileId: string): Promise<string | undefin
   getProfileImageUrls(profileId).then(({ avatarUrl }) => avatarUrl);
 
 export const getHistoryImageUrl = async (characterId: string, historyId: string): Promise<string | undefined> => {
+  return (await getHistoryImageUrls(characterId, [historyId]))[historyId];
+};
+
+export const getHistoryImageUrls = async (
+  characterId: string,
+  historyIds: readonly string[],
+): Promise<Record<string, string>> => {
+  if (!historyIds.length) return {};
   const entries = await listImageAssetEntries(`${RUNTIME_CHARACTER_IMAGE_DIR}/${characterId}/lore`);
-  return buildHistoryImageUrl(
-    characterId,
-    historyId,
-    entries.map((entry) => entry.fileName),
-    Object.fromEntries(entries.map((entry) => [entry.fileName, entry.version || ''])),
+  const fileNames = entries.map((entry) => entry.fileName);
+  const versions = Object.fromEntries(entries.map((entry) => [entry.fileName, entry.version || '']));
+  return Object.fromEntries(
+    historyIds.flatMap((historyId) => {
+      const url = buildHistoryImageUrl(characterId, historyId, fileNames, versions);
+      return url ? [[historyId, url]] : [];
+    }),
   );
 };
 

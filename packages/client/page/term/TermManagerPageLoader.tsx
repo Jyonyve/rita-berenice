@@ -1,14 +1,18 @@
 import { useEffect } from 'react';
 import { useNavigate, useParams, useOutletContext } from 'react-router';
 import { useAuth } from '../../provider/index.js';
+import { useLanguage } from '../../provider/LanguageProvider.js';
 import { useCharacterApi, useProfileApi, useSessionApi, useTermApi } from '../../hook/index.js';
 import { HeaderContextType } from '../../layout/RootLayout.jsx';
 import { getConversationAvatar } from '../chat/conversationAvatarUtils.js';
-import { DEFAULT_EMOTION } from '@rita-berenice/shared/config';
+import { DEFAULT_EMOTION, LANG_KEYS } from '@rita-berenice/shared/config';
 import { PageQueryState } from '../../layout/component/PageQueryState.js';
 import { SessionTermPage } from './SessionTermPage.jsx';
+import { resolveSessionQueryView } from './termManagerPageUtils.js';
+import { getLangText } from '../../util/translateUtils.js';
 
 export function TermManagerPageLoader() {
+  const { lang } = useLanguage();
   const navigate = useNavigate();
   const { userId } = useAuth();
   const { setHeaderInfo } = useOutletContext<HeaderContextType>();
@@ -44,21 +48,37 @@ export function TermManagerPageLoader() {
     if (!sessionId) navigate('/not-found-sessionId', { replace: true });
   }, [navigate, sessionId]);
   if (!sessionId) return null;
+  const sessionView = resolveSessionQueryView({
+    isLoading: sessionQuery.isLoading,
+    isError: sessionQuery.isError,
+    hasSession: Boolean(session),
+  });
+  if (sessionView === 'error') {
+    return (
+      <PageQueryState
+        mode="error"
+        message={getLangText(LANG_KEYS.SESSION_LOAD_FAILED, lang)}
+        onRetry={() => void sessionQuery.refetch()}
+        isRetrying={sessionQuery.isFetching}
+      />
+    );
+  }
+  if (sessionView === 'loading') {
+    return <PageQueryState mode="loading" message={getLangText(LANG_KEYS.TERM_LOADING, lang)} />;
+  }
   if (
-    sessionQuery.isLoading ||
-    !session ||
     characterQuery.isLoading ||
     profileQuery.isLoading ||
     characterTermsQuery.isLoading ||
     sessionTermsQuery.isLoading
   ) {
-    return <PageQueryState mode="loading" message="고유명사를 불러오는 중입니다." />;
+    return <PageQueryState mode="loading" message={getLangText(LANG_KEYS.TERM_LOADING, lang)} />;
   }
-  if (sessionQuery.isError || characterQuery.isError || !characterQuery.data) {
+  if (characterQuery.isError || !characterQuery.data || !session) {
     return (
       <PageQueryState
         mode="error"
-        message="세션 또는 캐릭터를 불러오지 못했습니다."
+        message={getLangText(LANG_KEYS.TERM_LOAD_SESSION_CHARACTER_FAILED, lang)}
         onRetry={() => void sessionQuery.refetch()}
         isRetrying={sessionQuery.isFetching}
       />
@@ -68,9 +88,22 @@ export function TermManagerPageLoader() {
     return (
       <PageQueryState
         mode="error"
-        message="프로필을 불러오지 못했습니다."
+        message={getLangText(LANG_KEYS.TERM_LOAD_PROFILE_FAILED, lang)}
         onRetry={() => void profileQuery.refetch()}
         isRetrying={profileQuery.isFetching}
+      />
+    );
+  }
+  if (characterTermsQuery.isError || sessionTermsQuery.isError) {
+    return (
+      <PageQueryState
+        mode="error"
+        message={getLangText(LANG_KEYS.TERM_LOAD_FAILED, lang)}
+        onRetry={() => {
+          void characterTermsQuery.refetch();
+          void sessionTermsQuery.refetch();
+        }}
+        isRetrying={characterTermsQuery.isFetching || sessionTermsQuery.isFetching}
       />
     );
   }

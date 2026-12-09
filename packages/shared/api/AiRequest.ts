@@ -157,6 +157,13 @@ export type ReceiveBotResponseRequest =
       expectedUpdatedAt?: string;
     };
 
+export interface UpdateChatTurnRequest {
+  request?: ChatTurn['request'];
+  response?: ChatTurn['response'];
+  expectedUpdatedAt: string;
+  expectedTracker?: ChatTurn['response']['tracker'];
+}
+
 export type EditRerollRequest = {
   sessionId: string;
   sequence: number;
@@ -174,6 +181,8 @@ export interface ContinueTempResponseRequest {
   sessionId: string;
   sequence: number;
   setNo: number;
+  continuationId: string;
+  expectedUpdatedAt: string;
 }
 
 export type ChatGenerationStage = 'preparing' | 'retrieving' | 'generating' | 'saving';

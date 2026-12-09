@@ -388,7 +388,7 @@ export const buildDeleteRefusal = (
   if (!preview || preview.blocked.length === 0) return undefined;
   return {
     headline: formatLang(LANG_KEYS.TERM_DELETE_BLOCKED_HEADLINE, undefined, lang),
-    reasons: presentServerNotices(preview.blocked, lang).filter((notice) => notice.kind !== 'covered'),
+    reasons: presentServerNotices(preview.blocked, lang),
   };
 };
 
@@ -576,7 +576,7 @@ export const buildDeleteReview = (preview: TermChangePreview, lang?: LangCode): 
     retainedProse,
     derivedArtifacts,
     paidWork: summary.paidCallNotice,
-    warnings: presentServerNotices(preview.warnings, lang),
+    warnings: presentServerNotices(preview.warnings, lang, summary.deletionNotices),
     blockers: presentServerNotices(preview.blocked, lang),
   };
 };

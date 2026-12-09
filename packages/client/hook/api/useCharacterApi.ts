@@ -3,6 +3,7 @@ import { apiClient, genApiUrl, type ApiRequestConfig } from '../../util/clientAp
 import { MODULE_NAMES } from '@rita-berenice/shared/config';
 import { CharacterResponse } from '@rita-berenice/shared/api';
 import { CharacterCdo, CharacterInfo } from '@rita-berenice/shared/domain';
+import { viewerQueryKey } from '../../util/viewerQueryKey.js';
 
 export const useCharacterApi = () => {
   const MODULE_NAME = MODULE_NAMES.CHARACTER;
@@ -18,15 +19,18 @@ export const useCharacterApi = () => {
       },
     });
 
-  const getCharacter = (characterId: string) =>
+  const getCharacter = (characterId: string, viewerId?: string) =>
     useQuery<CharacterResponse, Error>({
-      queryKey: ['characters', 'detail', 'getCharacter', characterId], // Hierarchical structure
+      queryKey:
+        viewerId === undefined
+          ? ['characters', 'detail', 'getCharacter', characterId]
+          : viewerQueryKey(['characters', 'detail', 'getCharacter', characterId], viewerId),
       queryFn: async () => {
         const url = genApiUrl(MODULE_NAME, 'getCharacter', [characterId]);
         const response = await apiClient.get<CharacterResponse>(url);
         return response.data;
       },
-      enabled: !!characterId,
+      enabled: !!characterId && (viewerId === undefined || !!viewerId),
     });
 
   const getCharactersByShowName = (showName: string) =>
@@ -53,13 +57,13 @@ export const useCharacterApi = () => {
 
   /**
    * Creates or updates a character.
-   * REFACTORED: Now expects an object { characterId: string } from the server.
+   * REFACTORED: Now expects an object { characterId: string; updatedAt: string } from the server.
    */
-  const storeCharacter = useMutation<{ characterId: string }, Error, CharacterCdo | CharacterInfo>({
+  const storeCharacter = useMutation<{ characterId: string; updatedAt: string }, Error, CharacterCdo | CharacterInfo>({
     mutationFn: async (character) => {
       const url = genApiUrl(MODULE_NAME, 'storeCharacter');
       const requestConfig: ApiRequestConfig = { _suppressToast: true };
-      const response = await apiClient.post<{ characterId: string }>(url, character, requestConfig);
+      const response = await apiClient.post<{ characterId: string; updatedAt: string }>(url, character, requestConfig);
       return response.data;
     },
     onSuccess: (data, variables) => {

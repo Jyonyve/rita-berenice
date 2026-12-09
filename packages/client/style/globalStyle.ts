@@ -61,6 +61,10 @@ export const getGlobalScrollbarStyles = (theme: Theme) => ({
   },
 });
 
+const mobileEditingInputStyle = {
+  '@media (pointer: coarse)': { fontSize: 'max(16px, 1em, 1rem)' },
+};
+
 export const getTheme = (mode: 'light' | 'dark') => {
   const theme = createTheme({
     palette: { mode, ...(mode === 'dark' ? darkPalette : lightPalette) },
@@ -85,7 +89,8 @@ export const getTheme = (mode: 'light' | 'dark') => {
         styleOverrides: {
           root: {
             '& .MuiInputBase-input': {
-              fontSize: theme.typography.body2.fontSize, // Uses body2 from your theme
+              fontSize: theme.typography.body2.fontSize,
+              ...mobileEditingInputStyle,
             },
             '& .MuiInputBase-input::placeholder': {
               fontSize: theme.typography.body2.fontSize,
@@ -103,12 +108,13 @@ export const getTheme = (mode: 'light' | 'dark') => {
           },
         },
       },
+      MuiInputBase: { styleOverrides: { input: mobileEditingInputStyle } },
       MuiFormControl: { defaultProps: { size: 'small' } },
       MuiSelect: { styleOverrides: { select: { fontSize: theme.typography.body2.fontSize } } },
       MuiMenuItem: { styleOverrides: { root: { fontSize: theme.typography.body2.fontSize } } },
       MuiAutocomplete: {
         styleOverrides: {
-          input: { fontSize: theme.typography.body2.fontSize },
+          input: { fontSize: theme.typography.body2.fontSize, ...mobileEditingInputStyle },
           option: { fontSize: theme.typography.body2.fontSize },
         },
       },
@@ -151,6 +157,12 @@ export const getTheme = (mode: 'light' | 'dark') => {
               scrollBehavior: 'auto !important',
             },
           },
+          '@media (pointer: coarse)': {
+            ':where(input:not([type]):not(:disabled):not([readonly]), input:is([type="text"], [type="search"], [type="tel"], [type="url"], [type="email"], [type="number"], [type="password"]):not(:disabled):not([readonly]), textarea:not(:disabled):not([readonly]), select:not(:disabled), [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"])':
+              {
+                fontSize: 'max(16px, 1em, 1rem)',
+              },
+          },
           html: { height: '100%', margin: 0, padding: 0 },
           body: {
             height: '100%',
@@ -176,6 +188,7 @@ export const getTheme = (mode: 'light' | 'dark') => {
             // will always be visible around the scrolling .paper.
             padding: theme.spacing(2),
             [theme.breakpoints.down('md')]: { padding: 0 },
+            '@media (orientation: landscape) and (min-width: 900px)': { padding: theme.spacing(1) },
 
             // Hide the scrollbar visuals on the main element itself
             '&::-webkit-scrollbar': { display: 'none' },
@@ -188,6 +201,7 @@ export const getTheme = (mode: 'light' | 'dark') => {
             width: '100%',
             minHeight: '100%',
             padding: theme.spacing(2),
+            '@media (orientation: landscape)': { padding: theme.spacing(1) },
             overflow: 'visible',
             display: 'flex',
             flexDirection: 'column',

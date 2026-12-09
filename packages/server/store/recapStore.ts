@@ -12,7 +12,12 @@ import {
 } from '@rita-berenice/shared/domain';
 import { recapToMetadata } from '@rita-berenice/shared/util';
 import { getDatabase } from '../db/postgresClient.js';
-import { canonicalHash, hashRecapAssessmentSourceTurns, hashRecapPredecessor } from '../util/canonicalHash.js';
+import {
+  canonicalHash,
+  hashRecapAssessmentNarrativeSourceTurns,
+  hashRecapAssessmentSourceTurns,
+  hashRecapPredecessor,
+} from '../util/canonicalHash.js';
 import {
   memoryEmbeddings,
   recaps,
@@ -86,6 +91,8 @@ export interface RelationshipRecapStoreGuard {
 export interface RelationshipAssessmentPublication {
   assessment: RelationshipRecapAssessment;
   sourceTurns: ChatTurn[];
+  /** Trusted online queue identity; migration and reviewed pending callers omit this and retain exact full hashes. */
+  expectedNarrativeSourceHash?: string;
   previous?: RecapInfo;
   recap?: RecapInfo;
   expectedRevision: number;
@@ -295,7 +302,16 @@ export const recapStore = {
   },
   /** Shared online/backfill commit boundary. No model or embedding requests run in this transaction. */
   async publishRelationshipAssessment(input: RelationshipAssessmentPublication): Promise<void> {
-    const { assessment, sourceTurns, previous, recap, expectedRevision, localEdit, editRevision } = input;
+    const {
+      assessment,
+      sourceTurns,
+      previous,
+      recap,
+      expectedRevision,
+      localEdit,
+      editRevision,
+      expectedNarrativeSourceHash,
+    } = input;
     const enqueueEmbeddingJob = input.enqueueEmbeddingJob ?? true;
     relationshipAssessmentSchema.parse(assessment);
     if (
@@ -314,7 +330,9 @@ export const recapStore = {
           turn.sessionId !== assessment.sessionId ||
           turn.userId !== assessment.userId,
       ) ||
-      hashRecapAssessmentSourceTurns(orderedSources) !== assessment.sourceHash
+      hashRecapAssessmentSourceTurns(orderedSources) !== assessment.sourceHash ||
+      (expectedNarrativeSourceHash !== undefined &&
+        hashRecapAssessmentNarrativeSourceTurns(orderedSources) !== expectedNarrativeSourceHash)
     ) {
       throw new ApiError(409, 'Relationship assessment actual input range/hash does not match its contract.');
     }
@@ -351,14 +369,22 @@ export const recapStore = {
         .for('share');
       if (
         rows.length !== sourceTurns.length ||
-        sourceTurns.some(
-          (source) =>
-            canonicalHash(rows.find((row) => row.data.chatTurnId === source.chatTurnId)?.data) !==
-            canonicalHash(source),
-        )
+        sourceTurns.some((source) => {
+          const locked = rows.find((row) => row.data.chatTurnId === source.chatTurnId)?.data;
+          return expectedNarrativeSourceHash !== undefined
+            ? !locked ||
+                hashRecapAssessmentNarrativeSourceTurns([locked]) !== hashRecapAssessmentNarrativeSourceTurns([source])
+            : canonicalHash(locked) !== canonicalHash(source);
+        }) ||
+        (expectedNarrativeSourceHash !== undefined &&
+          hashRecapAssessmentNarrativeSourceTurns(rows.map((row) => row.data)) !== expectedNarrativeSourceHash)
       ) {
         throw new ApiError(409, 'Relationship assessment source changed before commit.');
       }
+      const effectiveSourceHash =
+        expectedNarrativeSourceHash === undefined
+          ? assessment.sourceHash
+          : hashRecapAssessmentSourceTurns(rows.map((row) => row.data));
       if (editRevision !== undefined) {
         const [intent] = await tx
           .select()
@@ -387,7 +413,7 @@ export const recapStore = {
       if (
         existing &&
         !existing.invalidatedAt &&
-        existing.sourceHash === assessment.sourceHash &&
+        existing.sourceHash === effectiveSourceHash &&
         existing.assessmentVersion === assessment.assessmentVersion &&
         existing.revision === expectedRevision + 1 &&
         existing.outcome === assessment.outcome &&
@@ -534,6 +560,7 @@ export const recapStore = {
       const { semanticGateProvenance, ...assessmentColumns } = assessment;
       const values = {
         ...assessmentColumns,
+        sourceHash: effectiveSourceHash,
         legacyContract: semanticGateProvenance ?? null,
         revision: expectedRevision + 1,
         recapId: assessment.recapId ?? null,

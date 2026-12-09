@@ -27,7 +27,7 @@ const surfaceKeys = ['backgroundColor', 'backgroundImage', 'backdropFilter', 'We
 const resolveMobileDialogSx = (mode: 'light' | 'dark') => {
   const theme = getTheme(mode);
   const mobile = (mobileVisualViewportDialogSx as unknown as (theme: Theme) => Record<string, unknown>)(theme);
-  return mobile[theme.breakpoints.down('md')] as Record<string, unknown>;
+  return mobile[`${theme.breakpoints.down('md')}, (pointer: coarse)`] as Record<string, unknown>;
 };
 
 const imageViewerPaper = (mode: 'light' | 'dark') =>
@@ -169,6 +169,10 @@ test('dialog paper surface is not breakpoint-specific', () => {
 
 test('mobile dialog sx stays sizing/viewport-only with no separate surface', () => {
   for (const mode of ['light', 'dark'] as const) {
+    const theme = getTheme(mode);
+    const sx = (mobileVisualViewportDialogSx as unknown as (theme: Theme) => Record<string, unknown>)(theme);
+    const condition = `${theme.breakpoints.down('md')}, (pointer: coarse)`;
+    assert.deepEqual(Object.keys(sx), [condition], `${mode}: viewport sizing must apply at md and on coarse pointers`);
     const mobile = resolveMobileDialogSx(mode);
 
     assert.ok(mobile, `${mode}: expected a mobile breakpoint block`);
@@ -227,4 +231,22 @@ test('image viewer adds no paper fill while common dialog alphas stay unchanged'
       `${mode}: image viewer paper must not add a visible fill`,
     );
   }
+});
+
+test('coarse pointer editing inputs have a 16px minimum without changing desktop defaults', () => {
+  const components = getTheme('light').components!;
+  const textField = components.MuiTextField!.styleOverrides!.root as Record<string, any>;
+  const input = textField['& .MuiInputBase-input'];
+  assert.equal(input['@media (pointer: coarse)'].fontSize, 'max(16px, 1em, 1rem)');
+  assert.equal(input.fontSize, getTheme('light').typography.body2.fontSize);
+  const base = components.MuiInputBase!.styleOverrides!.input as Record<string, any>;
+  assert.equal(base['@media (pointer: coarse)'].fontSize, 'max(16px, 1em, 1rem)');
+});
+
+test('landscape layout reduces main and paper padding', () => {
+  const theme = getTheme('light');
+  const styles = theme.components!.MuiCssBaseline!.styleOverrides as Record<string, any>;
+  assert.equal(styles.main['@media (orientation: landscape) and (min-width: 900px)'].padding, theme.spacing(1));
+  assert.equal(styles['.paper']['@media (orientation: landscape)'].padding, theme.spacing(1));
+  assert.equal(styles.main.padding, theme.spacing(2));
 });

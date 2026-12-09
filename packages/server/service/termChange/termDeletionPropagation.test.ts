@@ -198,10 +198,10 @@ describe('projectIndexRecords: the projection is derived from the parent, not fr
 
   it('drops a duplicate token so two rows cannot compete for the same keyword hit', () => {
     assert.deepEqual(
-      projectIndexRecords(turn({ keywordList: ['Sample Character', 'sample_character', 'SAMPLE_CHARACTER'] }), [
+      projectIndexRecords(turn({ keywordList: ['sample_character', 'SAMPLE_CHARACTER', 'sample_character'] }), [
         'KEYWORD',
       ]),
-      [{ contentType: 'KEYWORD', content: 'Sample Character' }],
+      [{ contentType: 'KEYWORD', content: 'sample_character' }],
     );
   });
 

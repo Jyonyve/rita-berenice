@@ -16,7 +16,7 @@ import {
   ChatMessageSet,
 } from '@rita-berenice/shared/domain';
 import type { TrackerDefinition } from '@rita-berenice/shared/domain';
-import { createBasicChatTurn, buildTempChatTurnId } from '@rita-berenice/shared/util';
+import { createBasicChatTurn, buildTempChatTurnId, validateTrackerValues } from '@rita-berenice/shared/util';
 import { chatStore } from '../store/chatStore.js';
 import { tempStore } from '../store/tempStore.js';
 import { parseEntriesToConversation, buildChatMessage } from '../util/chatParseUtils.js';
@@ -25,11 +25,204 @@ import { sanitizeLlmResponse } from '../util/llmUtils.js';
 import { createOperationLogger, flowLogger, OperationLogger, serializeError } from '../util/jsonlLogger.js';
 import { createTtftTimer, type TtftTimer } from '../util/ttftTimingUtils.js';
 import { handleServiceError } from '../util/serviceHelpers.js';
-import { memoryEngine } from './memoryEngine.js';
+import { assertChatTurnVisibility, memoryEngine } from './memoryEngine.js';
 import { personaEngine } from './personaEngine.js';
 import { enqueueRecapGenerationAfterFinalization } from './recapGenerationJobService.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { and, eq, sql } from 'drizzle-orm';
+import { backgroundJobs } from '../db/schema.js';
+import { getDatabase } from '../db/postgresClient.js';
+import { isEnrichedChatTurn, matchesInput } from '../util/finalizationIdentity.js';
+
+export interface ContinuationReceiptResult {
+  response: ChatMessage;
+}
+
+export const buildGeneratedTracker = (
+  definition: TrackerDefinition | undefined,
+  characterName: string,
+  userName: string,
+  rawValues: unknown,
+) => {
+  if (!definition) return undefined;
+  const values = validateTrackerValues(definition, rawValues) ? rawValues : undefined;
+  return {
+    preset: { id: definition.id, name: definition.name, version: definition.version },
+    characterName,
+    userName,
+    status: values ? ('complete' as const) : ('unavailable' as const),
+    ...(values ? { values } : {}),
+  };
+};
+
+export const preserveUnavailableTrackerSeeds = (
+  unavailableTracker: ReturnType<typeof buildGeneratedTracker>,
+  previousTracker: ChatMessage['tracker'],
+) => {
+  if (!unavailableTracker || unavailableTracker.status !== 'unavailable' || !previousTracker || !previousTracker.values)
+    return unavailableTracker;
+  const samePreset =
+    previousTracker.preset.id === unavailableTracker.preset.id &&
+    previousTracker.preset.version === unavailableTracker.preset.version;
+  return samePreset ? { ...unavailableTracker, values: previousTracker.values } : unavailableTracker;
+};
+
+interface ContinuationReceiptInput {
+  userId: string;
+  sessionId: string;
+  sequence: number;
+  setNo: number;
+  expectedUpdatedAt: string;
+  continuationId: string;
+}
+
+const CONTINUATION_RECEIPT_KIND = 'temp-continuation-receipt';
+
+const continuationReceiptKey = (input: ContinuationReceiptInput): string =>
+  `continuation-receipt:${createHash('sha256')
+    .update(
+      JSON.stringify([
+        input.userId,
+        input.sessionId,
+        input.sequence,
+        input.setNo,
+        input.expectedUpdatedAt,
+        input.continuationId,
+      ]),
+    )
+    .digest('hex')}`;
+
+export const createContinuationReceiptStore = (input: ContinuationReceiptInput) => {
+  const jobId = continuationReceiptKey(input);
+  return {
+    load: async (): Promise<
+      { state: 'in_flight' } | { state: 'completed'; result: ContinuationReceiptResult } | undefined
+    > => {
+      const rows = await getDatabase()
+        .select({ input: backgroundJobs.input, result: backgroundJobs.result, status: backgroundJobs.status })
+        .from(backgroundJobs)
+        .where(
+          and(
+            eq(backgroundJobs.kind, CONTINUATION_RECEIPT_KIND),
+            sql`${backgroundJobs.input}->>'userId' = ${input.userId}`,
+            sql`${backgroundJobs.input}->>'sessionId' = ${input.sessionId}`,
+            sql`${backgroundJobs.input}->>'sequence' = ${String(input.sequence)}`,
+            sql`${backgroundJobs.input}->>'setNo' = ${String(input.setNo)}`,
+            sql`${backgroundJobs.input}->>'expectedUpdatedAt' = ${input.expectedUpdatedAt}`,
+          ),
+        )
+        .limit(2);
+      if (!rows.length) return undefined;
+      if (rows.length > 1)
+        throw new ApiError(
+          409,
+          'Multiple continuation receipts exist for this source version; refusing to choose a result.',
+        );
+      const [row] = rows;
+      if (
+        !row ||
+        !isRecord(row.input) ||
+        row.input.userId !== input.userId ||
+        row.input.sessionId !== input.sessionId ||
+        row.input.sequence !== input.sequence ||
+        row.input.setNo !== input.setNo ||
+        row.input.expectedUpdatedAt !== input.expectedUpdatedAt ||
+        typeof row.input.continuationId !== 'string'
+      ) {
+        throw new ApiError(409, 'Continuation receipt identity does not match this request.');
+      }
+      if (row.status !== 'completed') return { state: 'in_flight' };
+      if (
+        !isContinuationReceiptResult(row.result) ||
+        row.result.response.sessionId !== input.sessionId ||
+        row.result.response.sequence !== input.sequence ||
+        row.result.response.messageType !== 'response' ||
+        row.result.response.role !== 'assistant' ||
+        row.result.response.continuedFromUpdatedAt !== input.expectedUpdatedAt
+      ) {
+        throw new ApiError(
+          409,
+          'Saved continuation result does not match this source scope; refusing to regenerate it.',
+        );
+      }
+      return { state: 'completed', result: row.result };
+    },
+    begin: async (): Promise<boolean> => {
+      const now = new Date().toISOString();
+      const inserted = await getDatabase()
+        .insert(backgroundJobs)
+        .values({
+          jobId,
+          kind: CONTINUATION_RECEIPT_KIND,
+          input,
+          status: 'running',
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoNothing({ target: backgroundJobs.jobId })
+        .returning({ jobId: backgroundJobs.jobId });
+      return inserted.length > 0;
+    },
+    complete: async (result: ContinuationReceiptResult): Promise<void> => {
+      const rows = await getDatabase()
+        .update(backgroundJobs)
+        .set({ result, status: 'completed', updatedAt: new Date().toISOString() })
+        .where(
+          and(
+            eq(backgroundJobs.jobId, jobId),
+            eq(backgroundJobs.kind, CONTINUATION_RECEIPT_KIND),
+            eq(backgroundJobs.status, 'running'),
+          ),
+        )
+        .returning({ jobId: backgroundJobs.jobId });
+      if (!rows.length)
+        throw new ApiError(
+          503,
+          'Continuation result could not be durably recorded; refusing to save an unreceipted result.',
+        );
+    },
+    clear: async (): Promise<void> => {
+      await getDatabase()
+        .delete(backgroundJobs)
+        .where(
+          and(
+            eq(backgroundJobs.kind, CONTINUATION_RECEIPT_KIND),
+            eq(backgroundJobs.status, 'completed'),
+            sql`${backgroundJobs.input}->>'userId' = ${input.userId}`,
+            sql`${backgroundJobs.input}->>'sessionId' = ${input.sessionId}`,
+            sql`${backgroundJobs.input}->>'sequence' = ${String(input.sequence)}`,
+            sql`${backgroundJobs.input}->>'setNo' = ${String(input.setNo)}`,
+            sql`${backgroundJobs.input}->>'expectedUpdatedAt' = ${input.expectedUpdatedAt}`,
+          ),
+        );
+    },
+  };
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const isContinuationReceiptResult = (value: unknown): value is ContinuationReceiptResult => {
+  if (!isRecord(value) || !isRecord(value.response)) return false;
+  const response = value.response;
+  return (
+    typeof response.emotion === 'string' &&
+    response.emotion.length > 0 &&
+    typeof response.updatedAt === 'string' &&
+    typeof response.continuationId === 'string' &&
+    typeof response.continuedFromUpdatedAt === 'string' &&
+    (response.generationStatus === 'complete' || response.generationStatus === 'length_limited') &&
+    Array.isArray(response.entries) &&
+    response.entries.every(
+      (entry) =>
+        isRecord(entry) &&
+        (entry.type === 'dialogue' || entry.type === 'action') &&
+        typeof entry.prompt === 'string' &&
+        entry.prompt.length > 0,
+    )
+  );
+};
 
 export interface ReceiveBotResponseOptions {
   intent?: ReceiveBotResponseIntent;
@@ -60,7 +253,87 @@ export interface ContinueTempResponseOptions {
   timing?: TtftTimer;
   trackerDefinition?: TrackerDefinition;
   trackerUnavailable?: boolean;
+  continuationId?: string;
+  expectedUpdatedAt?: string;
+  replayResult?: ContinuationReceiptResult;
+  persistGeneratedResult?: (result: ContinuationReceiptResult) => Promise<void>;
 }
+
+export const continueTempResponseIdempotently = async <Prepared = undefined>(
+  input: ContinuationReceiptInput,
+  deps: {
+    runExclusive: <T>(key: string, operation: () => Promise<T>) => Promise<T>;
+    load: () => Promise<TempChatTurn>;
+    receipt: ReturnType<typeof createContinuationReceiptStore>;
+    prepare?: (turn: TempChatTurn) => Promise<Prepared>;
+    execute: (
+      turn: TempChatTurn,
+      replayResult?: ContinuationReceiptResult,
+      persistResult?: (result: ContinuationReceiptResult) => Promise<void>,
+      prepared?: Prepared,
+    ) => Promise<TempChatTurn>;
+  },
+): Promise<TempChatTurn> =>
+  deps.runExclusive(`continue:${input.userId}:${input.sessionId}:${input.sequence}:${input.setNo}`, async () => {
+    const current = await deps.load();
+    if (current.userId !== input.userId) throw new ApiError(404, 'Temporary chat turn not found.');
+    const selected = current.chatTurnSets.find((candidate) => candidate.setNo === input.setNo);
+    if (!selected) throw new ApiError(404, `Temporary response option ${input.setNo} not found.`);
+    if (selected.response.continuationId === input.continuationId) {
+      if (selected.response.continuedFromUpdatedAt === input.expectedUpdatedAt) return current;
+      throw new ApiError(409, 'Continuation ID was already used for a different source version.');
+    }
+    if (selected.response.continuedFromUpdatedAt === input.expectedUpdatedAt) return current;
+    if (current.updatedAt !== input.expectedUpdatedAt) {
+      throw new ApiError(409, 'The temporary response changed before it could be continued. Reload and try again.');
+    }
+    if (selected.response.generationStatus !== 'length_limited') {
+      throw new ApiError(409, 'Only a length-limited temporary response can be continued.');
+    }
+    const priorReceipt = await deps.receipt.load();
+    if (priorReceipt?.state === 'in_flight') {
+      throw new ApiError(
+        409,
+        'A prior continuation may have reached the provider but has no durable result; refusing an automatic paid retry.',
+      );
+    }
+    const prepared = await deps.prepare?.(current);
+    if (priorReceipt?.state === 'completed') {
+      const replayed = await deps.execute(current, priorReceipt.result, undefined, prepared);
+      await deps.receipt.clear().catch((error: unknown) =>
+        flowLogger.warn('orchestrationService', 'continuationReceipt.clearFailed', {
+          sessionId: input.sessionId,
+          sequence: input.sequence,
+          setNo: input.setNo,
+          error: serializeError(error),
+        }),
+      );
+      return replayed;
+    }
+    const began = await deps.receipt.begin();
+    if (!began) {
+      const racedReceipt = await deps.receipt.load();
+      if (racedReceipt?.state === 'completed') {
+        const replayed = await deps.execute(current, racedReceipt.result, undefined, prepared);
+        await deps.receipt.clear().catch(() => undefined);
+        return replayed;
+      }
+      throw new ApiError(
+        409,
+        'A prior continuation may have reached the provider but has no durable result; refusing an automatic paid retry.',
+      );
+    }
+    const generated = await deps.execute(current, undefined, deps.receipt.complete, prepared);
+    await deps.receipt.clear().catch((error: unknown) =>
+      flowLogger.warn('orchestrationService', 'continuationReceipt.clearFailed', {
+        sessionId: input.sessionId,
+        sequence: input.sequence,
+        setNo: input.setNo,
+        error: serializeError(error),
+      }),
+    );
+    return generated;
+  });
 
 export const recallMemoriesPreservingRecentTurns = async (
   fallback: MemoryResponse,
@@ -71,6 +344,7 @@ export const recallMemoriesPreservingRecentTurns = async (
     return await recall();
   } catch (error) {
     onFailure?.(error);
+    if (error instanceof Error && error.name === 'AbortError') throw error;
     return fallback;
   }
 };
@@ -214,6 +488,21 @@ export const receiveBotResponse = async (
     if (retryCandidate) {
       if (retryCandidate.response.generationFingerprint !== generationFingerprint)
         throw new ApiError(409, 'This generation ID was already used for a different request.');
+      if (
+        tempTurn.sessionId !== sessionId ||
+        tempTurn.userId !== tempChatTurnCdo.userId ||
+        tempTurn.sequence !== sequence
+      )
+        throw new ApiError(403, 'Temporary turn context mismatch.');
+      const accessTurn = createBasicChatTurn({
+        sessionId,
+        sequence,
+        userId: tempTurn.userId,
+        request: retryCandidate.request,
+        response: retryCandidate.response,
+      });
+      if (characterInfo.characterId !== accessTurn.characterId) throw new ApiError(403, 'Character context mismatch.');
+      await assertChatTurnVisibility(accessTurn);
       logger.checkpoint('tempTurn.generationReused', { generationId: options.correlationId });
       return tempTurn;
     }
@@ -265,7 +554,8 @@ export const receiveBotResponse = async (
     logger.checkpoint('llm.responseFinished', { optionCount: tempTurn.setCount });
     // 3. 최종 상태 저장
     options.onStatus?.('saving');
-    tempTurn.updatedAt = (await tempStore.saveTempChatTurn(tempTurn, { expectedUpdatedAt })).updatedAt;
+    const generatedSetNo = tempTurn.chatTurnSets.at(-1)!.setNo;
+    tempTurn.updatedAt = (await tempStore.saveTempChatTurn(tempTurn, { expectedUpdatedAt, generatedSetNo })).updatedAt;
     logger.checkpoint('tempTurn.saved', { optionCount: tempTurn.setCount });
 
     logger.complete({ optionCount: tempTurn.setCount });
@@ -282,6 +572,8 @@ export const receiveBotResponse = async (
     options.signal?.removeEventListener('abort', abortFromCaller);
   }
 };
+
+export const synchronousRecapHandoff = { enqueue: enqueueRecapGenerationAfterFinalization };
 
 /**
  * Finalizes a temporary chat turn by enriching its metadata via LLM and storing it
@@ -302,9 +594,28 @@ export const finalizeChatTurn = async (chatTurnCdo: ChatTurnCdo): Promise<ChatTu
   logger.info('start');
 
   try {
-    const enrichedChatTurn = await enrichChatTurn(createBasicChatTurn(chatTurnCdo));
-    await chatStore.storeChatTurn(enrichedChatTurn);
-    await enqueueRecapGenerationAfterFinalization(enrichedChatTurn);
+    const basic = createBasicChatTurn(chatTurnCdo);
+    const resolveExisting = async (stored: ChatTurn): Promise<ChatTurn> => {
+      if (!matchesInput(stored, chatTurnCdo))
+        throw new ApiError(409, 'A different turn already occupies this sequence.');
+      if (!isEnrichedChatTurn(stored)) throw new ApiError(409, 'This turn is still awaiting finalization.');
+      await assertChatTurnVisibility(stored);
+      await synchronousRecapHandoff.enqueue(stored, true);
+      return stored;
+    };
+    const existing = (await chatStore.getChatTurn(basic.chatTurnId)).chatTurns[0];
+    if (existing) return await resolveExisting(existing);
+    const enrichedChatTurn = await enrichChatTurn(basic);
+    await assertChatTurnVisibility(basic);
+    try {
+      await chatStore.storeChatTurn(enrichedChatTurn, { insertOnly: true });
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 409) throw error;
+      const winner = (await chatStore.getChatTurn(basic.chatTurnId)).chatTurns[0];
+      if (!winner) throw error;
+      return await resolveExisting(winner);
+    }
+    await synchronousRecapHandoff.enqueue(enrichedChatTurn);
 
     logger.complete();
     return enrichedChatTurn;
@@ -316,6 +627,16 @@ export const finalizeChatTurn = async (chatTurnCdo: ChatTurnCdo): Promise<ChatTu
       'An unexpected error occurred while finalizing the chat turn.',
     );
   }
+};
+
+export const persistVisibleTurn = async (
+  source: ChatTurn,
+  enriched: ChatTurn,
+  assertVisible: (turn: ChatTurn) => Promise<unknown>,
+  persist: (turn: ChatTurn) => Promise<unknown>,
+): Promise<void> => {
+  await assertVisible(source);
+  await persist(enriched);
 };
 
 /**
@@ -346,92 +667,118 @@ export const continueTempResponse = async (
   recentChatTurns: ChatTurn[],
   options: ContinueTempResponseOptions = {},
 ): Promise<TempChatTurn> => {
-  const expectedUpdatedAt = tempTurn.updatedAt;
+  const expectedUpdatedAt = options.expectedUpdatedAt ?? tempTurn.updatedAt;
+  if (tempTurn.updatedAt !== expectedUpdatedAt) {
+    throw new ApiError(409, 'The temporary response changed before it could be continued. Reload and try again.');
+  }
   const selectedSet = tempTurn.chatTurnSets.find((candidate) => candidate.setNo === setNo);
   if (!selectedSet) throw new ApiError(404, `Temporary response set ${setNo} not found.`);
   if (selectedSet.response.generationStatus !== 'length_limited') {
     throw new ApiError(409, 'Only a length-limited temporary response can be continued.');
   }
+  const accessTurn = createBasicChatTurn({
+    sessionId: tempTurn.sessionId,
+    sequence: tempTurn.sequence,
+    userId: tempTurn.userId,
+    request: selectedSet.request,
+    response: selectedSet.response,
+  });
+  if (characterInfo.characterId !== accessTurn.characterId) throw new ApiError(403, 'Character context mismatch.');
+  await assertChatTurnVisibility(accessTurn);
   const timeoutSignal = AbortSignal.timeout(ABORT_TIMEOUT * 1_000);
   const operationSignal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
   const timing = options.timing ?? createTtftTimer(options.correlationId);
+  let generatedResponse: ChatMessage;
+  if (options.replayResult) {
+    generatedResponse = options.replayResult.response;
+    if (generatedResponse.continuedFromUpdatedAt !== expectedUpdatedAt) {
+      throw new ApiError(409, 'Saved continuation receipt does not match this source version.');
+    }
+  } else {
+    const userConversation = parseEntriesToConversation(selectedSet.request.entries);
+    const partialResponse = parseEntriesToConversation(selectedSet.response.entries);
+    const langCode = detectLanguage(userConversation);
+    let recalledMemories: MemoryResponse = {
+      langCode,
+      shortTermHistory: recentChatTurns,
+      longTermHistory: [],
+      relevantLore: [],
+      relevantHistory: [],
+      factualRecapSummary: '',
+      relationshipRecapSummary: '',
+    };
 
-  const userConversation = parseEntriesToConversation(selectedSet.request.entries);
-  const partialResponse = parseEntriesToConversation(selectedSet.response.entries);
-  const langCode = detectLanguage(userConversation);
-  let recalledMemories: MemoryResponse = {
-    langCode,
-    shortTermHistory: recentChatTurns,
-    longTermHistory: [],
-    relevantLore: [],
-    relevantHistory: [],
-    factualRecapSummary: '',
-    relationshipRecapSummary: '',
-  };
+    options.onStatus?.('retrieving');
+    recalledMemories = await recallMemoriesPreservingRecentTurns(recalledMemories, () =>
+      memoryEngine.recallRelevantMemories(
+        tempTurn.sessionId,
+        userConversation,
+        tempTurn.userId,
+        recentChatTurns,
+        characterInfo,
+        profileInfo,
+        langCode,
+        aiModelInfo.model,
+        undefined,
+        timing,
+        undefined,
+        operationSignal,
+      ),
+    );
 
-  options.onStatus?.('retrieving');
-  recalledMemories = await recallMemoriesPreservingRecentTurns(recalledMemories, () =>
-    memoryEngine.recallRelevantMemories(
-      tempTurn.sessionId,
-      userConversation,
-      tempTurn.userId,
-      recentChatTurns,
+    await assertChatTurnVisibility(accessTurn);
+    options.onStatus?.('generating');
+    const continuation = await personaEngine.continueResponse(
+      recalledMemories,
       characterInfo,
       profileInfo,
-      langCode,
-      aiModelInfo.model,
-      undefined,
-      timing,
-    ),
-  );
-
-  options.onStatus?.('generating');
-  const continuation = await personaEngine.continueResponse(
-    recalledMemories,
-    characterInfo,
-    profileInfo,
-    userConversation,
-    partialResponse,
-    aiModelInfo,
-    {
-      signal: operationSignal,
-      adultContentEnabled: options.adultContentEnabled,
-      onDelta: options.onDelta,
-      timing,
-      trackerDefinition: options.trackerDefinition,
-    },
-  );
-  const mergedResponse = mergeResponseContinuation(partialResponse, continuation.response);
-  const entries = sanitizeLlmResponse(mergedResponse);
-  if (!entries.length) throw new ApiError(502, 'The continued response was empty.');
-
-  const now = new Date().toISOString();
-  selectedSet.response = {
-    ...selectedSet.response,
-    entries,
-    emotion: continuation.emotion,
-    generationStatus: continuation.generationStatus ?? 'complete',
-    updatedAt: now,
-  };
-  if (options.trackerDefinition) {
-    const trackerValues = continuation.trackerValues;
-    selectedSet.response.tracker = {
-      preset: {
-        id: options.trackerDefinition.id,
-        name: options.trackerDefinition.name,
-        version: options.trackerDefinition.version,
+      userConversation,
+      partialResponse,
+      aiModelInfo,
+      {
+        signal: operationSignal,
+        adultContentEnabled: options.adultContentEnabled,
+        onDelta: options.onDelta,
+        timing,
+        trackerDefinition: options.trackerDefinition,
       },
-      characterName: characterInfo.showName,
-      userName: profileInfo.showName,
-      status: trackerValues ? 'complete' : 'unavailable',
-      ...(trackerValues ? { values: trackerValues } : {}),
+    );
+    const mergedResponse = mergeResponseContinuation(partialResponse, continuation.response);
+    const entries = sanitizeLlmResponse(mergedResponse);
+    if (!entries.length) throw new ApiError(502, 'The continued response was empty.');
+
+    generatedResponse = {
+      ...selectedSet.response,
+      entries,
+      emotion: continuation.emotion,
+      generationStatus: continuation.generationStatus ?? 'complete',
+      updatedAt: new Date().toISOString(),
+      ...(options.continuationId ? { continuationId: options.continuationId } : {}),
+      continuedFromUpdatedAt: expectedUpdatedAt,
     };
-  } else if (options.trackerUnavailable && selectedSet.response.tracker) {
-    selectedSet.response.tracker = { ...selectedSet.response.tracker, status: 'unavailable' };
+    if (options.trackerDefinition) {
+      generatedResponse.tracker = preserveUnavailableTrackerSeeds(
+        buildGeneratedTracker(
+          options.trackerDefinition,
+          characterInfo.showName,
+          profileInfo.showName,
+          continuation.trackerValues,
+        ),
+        selectedSet.response.tracker,
+      );
+    } else if (options.trackerUnavailable && generatedResponse.tracker) {
+      generatedResponse.tracker = { ...generatedResponse.tracker, status: 'unavailable' };
+    }
+    await options.persistGeneratedResult?.({ response: generatedResponse });
   }
+  selectedSet.response = generatedResponse;
+  const now = new Date().toISOString();
   tempTurn.updatedAt = now;
+  await assertChatTurnVisibility(accessTurn);
   options.onStatus?.('saving');
-  tempTurn.updatedAt = (await tempStore.saveTempChatTurn(tempTurn, { expectedUpdatedAt })).updatedAt;
+  tempTurn.updatedAt = (
+    await tempStore.saveTempChatTurn(tempTurn, { expectedUpdatedAt, generatedSetNo: setNo })
+  ).updatedAt;
   return tempTurn;
 };
 
@@ -601,6 +948,8 @@ async function _generateAndAppendResponse(
           aiModelInfo.model,
           undefined,
           options.timing,
+          undefined,
+          options.signal,
         ),
       (error) => {
         recallFailed = true;
@@ -681,18 +1030,12 @@ async function _generateAndAppendResponse(
     personaResponse.generationStatus,
   );
   if (options.trackerDefinition) {
-    const trackerValues = personaResponse.trackerValues;
-    response.tracker = {
-      preset: {
-        id: options.trackerDefinition.id,
-        name: options.trackerDefinition.name,
-        version: options.trackerDefinition.version,
-      },
-      characterName: characterInfo.showName,
-      userName: profileInfo.showName,
-      status: trackerValues ? 'complete' : 'unavailable',
-      ...(trackerValues ? { values: trackerValues } : {}),
-    };
+    response.tracker = buildGeneratedTracker(
+      options.trackerDefinition,
+      characterInfo.showName,
+      profileInfo.showName,
+      personaResponse.trackerValues,
+    );
   }
   const newChatTurnSet: ChatMessageSet = { request, response, setNo: tempTurn.chatTurnSets.length };
   if (options.generationId) response.generationId = options.generationId;

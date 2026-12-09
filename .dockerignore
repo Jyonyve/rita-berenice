@@ -1,5 +1,7 @@
 .git
 .gitignore
+.local
+**/.local
 .env
 .env.*
 !.env.example

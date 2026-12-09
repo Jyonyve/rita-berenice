@@ -19,9 +19,7 @@ let currentLang: LangCode = DEFAULT_LANG;
 export const LANGUAGE_STORAGE_KEY = 'user-preferred-language';
 
 // Synchronous CSR bootstrap: stored user preference first, then the browser
-// language (Korean when it starts with `ko`), then DEFAULT_LANG. Never touches
-// the network; the Korean IP-location check stays an async background
-// enhancement in LanguageProvider and only runs without a stored preference.
+// language (Korean or English), then DEFAULT_LANG. Never touches the network.
 export const resolveInitialLanguageSync = (): LangCode => {
   if (typeof window !== 'undefined') {
     try {
@@ -36,8 +34,18 @@ export const resolveInitialLanguageSync = (): LangCode => {
     if (browserLang.toLowerCase().startsWith('ko')) {
       return 'kor';
     }
+    if (browserLang.toLowerCase().startsWith('en')) {
+      return 'eng';
+    }
   }
   return DEFAULT_LANG;
+};
+
+// HTML and the authentication SDK both use BCP 47 language codes.
+export const toBrowserLanguage = (lang: LangCode): 'ko' | 'en' => (lang === 'kor' ? 'ko' : 'en');
+
+export const syncDocumentLanguage = (lang: LangCode): void => {
+  if (typeof document !== 'undefined') document.documentElement.lang = toBrowserLanguage(lang);
 };
 
 // 🎯 Function for LanguageProvider to update global state
@@ -51,6 +59,7 @@ export const initializeTranslationLanguage = (lang?: unknown): LangCode => {
   // the synchronous stored-preference > browser-language > default chain.
   const resolvedLang = lang === 'kor' || lang === 'eng' ? lang : resolveInitialLanguageSync();
   setCurrentLang(resolvedLang);
+  syncDocumentLanguage(resolvedLang);
   return resolvedLang;
 };
 

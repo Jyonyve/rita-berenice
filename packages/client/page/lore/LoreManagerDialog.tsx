@@ -3,7 +3,6 @@ import EditOutlinedIcon from '@mui/icons-material/EditOutlined';
 import {
   Alert,
   Box,
-  Chip,
   CircularProgress,
   Dialog,
   DialogActions,
@@ -32,7 +31,8 @@ import { GlassButton, GlassCard } from '../../layout/component/glass/index.js';
 import { mobileVisualViewportDialogSx } from '../../style/mobileDialogStyles.js';
 import { getClientErrorMessage } from '../../util/clientApiHelpers.js';
 import { getLangText } from '../../util/translateUtils.js';
-import { formatSummaryTurnScope, syncEditingLoreRetrievalPreference } from './loreScope.js';
+import { syncEditingLoreRetrievalPreference } from './loreScope.js';
+import { SessionSummaryList } from './SessionSummaryList.js';
 
 const CATEGORIES: Exclude<LoreCategory, 'World'>[] = [
   'Character',
@@ -54,29 +54,41 @@ type LoreDraft = { title: string; content: string; category: LoreCategory };
 type SessionDialogTab = 'memory' | 'summary' | 'rofan';
 const emptyDraft: LoreDraft = { title: '', content: '', category: 'Other' };
 
-export const LoreManagerDialog: FC<{
+type LoreManagerDialogProps = {
   open: boolean;
   onClose: () => void;
   userId: string;
   characterId: string;
   sessionId?: string;
-}> = ({ open, onClose, userId, characterId, sessionId }) => {
+};
+
+export const LoreManagerDialog: FC<LoreManagerDialogProps> = (props) => (
+  <LoreManagerDialogBody key={JSON.stringify([props.userId, props.characterId, props.sessionId])} {...props} />
+);
+
+const LoreManagerDialogBody: FC<LoreManagerDialogProps> = ({ open, onClose, userId, characterId, sessionId }) => {
   const { storeLore, setRetrievalPreference, getEditableLoresByCharacter, getLoresBySession } = useLoreApi();
   const { getRecapsBySessionId } = useRecapApi();
   const characterQuery = getEditableLoresByCharacter(sessionId ? '' : characterId);
   const sessionQuery = getLoresBySession(sessionId ?? '');
-  const factualSummaryQuery = getRecapsBySessionId(sessionId ?? '', METADATA_TYPES.RECAP);
-  const relationshipSummaryQuery = getRecapsBySessionId(sessionId ?? '', METADATA_TYPES.RELATIONSHIP);
-  const rofanQuery = getRecapsBySessionId(sessionId ?? '', METADATA_TYPES.SUMMARY);
+  const [activeTab, setActiveTab] = useState<SessionDialogTab>('memory');
+  const factualSummaryQuery = getRecapsBySessionId(
+    sessionId ?? '',
+    METADATA_TYPES.RECAP,
+    open && activeTab === 'summary',
+  );
+  const relationshipSummaryQuery = getRecapsBySessionId(
+    sessionId ?? '',
+    METADATA_TYPES.RELATIONSHIP,
+    open && activeTab === 'summary',
+  );
+  const rofanQuery = getRecapsBySessionId(sessionId ?? '', METADATA_TYPES.SUMMARY, open && activeTab === 'rofan');
   const query = sessionId ? sessionQuery : characterQuery;
   const lores = useMemo(() => query.data?.loreInfos ?? [], [query.data?.loreInfos]);
   const summaries = useMemo(
     () => [...(factualSummaryQuery.data ?? []), ...(relationshipSummaryQuery.data ?? [])],
     [factualSummaryQuery.data, relationshipSummaryQuery.data],
   );
-  const summaryIsPending = factualSummaryQuery.isPending || relationshipSummaryQuery.isPending;
-  const summaryError = factualSummaryQuery.error ?? relationshipSummaryQuery.error;
-  const [activeTab, setActiveTab] = useState<SessionDialogTab>('memory');
   const [editingLore, setEditingLore] = useState<LoreInfo>();
   const [draft, setDraft] = useState<LoreDraft>(emptyDraft);
   const [isSaving, setIsSaving] = useState(false);
@@ -322,7 +334,9 @@ export const LoreManagerDialog: FC<{
                   disabled={isSaving}
                   onChange={(e) => setDraft((value) => ({ ...value, category: e.target.value as LoreCategory }))}
                 >
-                  {editingLore?.category === 'World' ? <MenuItem value="World">World</MenuItem> : null}
+                  {editingLore?.category === 'World' ? (
+                    <MenuItem value="World">{getLangText(LANG_KEYS.I18N_WORLD)}</MenuItem>
+                  ) : null}
                   {CATEGORIES.map((category) => (
                     <MenuItem key={category} value={category}>
                       {category}
@@ -380,59 +394,45 @@ export const LoreManagerDialog: FC<{
             <Alert severity="info" sx={{ mb: 2 }}>
               {getLangText(LANG_KEYS.SESSION_SUMMARY_DESCRIPTION)}
             </Alert>
-            {summaryIsPending ? (
-              <Box role="status" sx={{ display: 'flex', justifyContent: 'center', py: 5 }}>
-                <CircularProgress size={28} aria-label={getLangText(LANG_KEYS.LOADING_SESSION_SUMMARY)} />
-              </Box>
-            ) : summaryError ? (
-              <Alert
-                severity="error"
-                action={
-                  <GlassButton
-                    onClick={() =>
-                      void Promise.all([factualSummaryQuery.refetch(), relationshipSummaryQuery.refetch()])
-                    }
-                  >
-                    {getLangText(LANG_KEYS.RETRY)}
-                  </GlassButton>
-                }
-              >
-                {getClientErrorMessage(summaryError, getLangText(LANG_KEYS.SESSION_SUMMARY_LOAD_FAILED))}
-              </Alert>
-            ) : (
-              <Stack spacing={1.5}>
-                {summaries.length === 0 ? (
-                  <Typography color="text.secondary">{getLangText(LANG_KEYS.NO_SESSION_SUMMARY)}</Typography>
-                ) : (
-                  summaries.map((summaryItem) => (
-                    <GlassCard key={summaryItem.recapId} variant="outlined">
-                      <Stack
-                        direction={{ xs: 'column', sm: 'row' }}
-                        spacing={1}
-                        sx={{ mb: 1, alignItems: { xs: 'flex-start', sm: 'center' } }}
-                      >
-                        <Chip
-                          size="small"
-                          label={getLangText(
-                            summaryItem.type === METADATA_TYPES.RELATIONSHIP
-                              ? LANG_KEYS.RELATIONSHIP_SUMMARY
-                              : LANG_KEYS.FACTUAL_SUMMARY,
-                          )}
-                        />
-                        <Typography variant="caption" color="text.secondary">
-                          {formatSummaryTurnScope(summaryItem, {
-                            stateAt: getLangText(LANG_KEYS.RELATIONSHIP_STATE_AT),
-                            evaluation: getLangText(LANG_KEYS.EVALUATION_WINDOW),
-                            turns: getLangText(LANG_KEYS.TURN_RANGE),
-                          })}
-                        </Typography>
-                      </Stack>
-                      <Typography sx={{ whiteSpace: 'pre-wrap' }}>{summaryItem.content}</Typography>
-                    </GlassCard>
-                  ))
-                )}
-              </Stack>
-            )}
+            <Stack spacing={1.5}>
+              {[factualSummaryQuery, relationshipSummaryQuery].map((summaryQuery, index) => {
+                const label = getLangText(index === 0 ? LANG_KEYS.FACTUAL_SUMMARY : LANG_KEYS.RELATIONSHIP_SUMMARY);
+                if (summaryQuery.isPending || summaryQuery.isFetching)
+                  return (
+                    <Box role="status" key={label}>
+                      {label}: {getLangText(LANG_KEYS.LOADING_SESSION_SUMMARY)}
+                    </Box>
+                  );
+                if (summaryQuery.error)
+                  return (
+                    <Alert
+                      key={label}
+                      severity="error"
+                      action={
+                        <GlassButton disabled={summaryQuery.isFetching} onClick={() => void summaryQuery.refetch()}>
+                          {getLangText(LANG_KEYS.RETRY)}
+                        </GlassButton>
+                      }
+                    >
+                      {label}:{' '}
+                      {getClientErrorMessage(summaryQuery.error, getLangText(LANG_KEYS.SESSION_SUMMARY_LOAD_FAILED))}
+                    </Alert>
+                  );
+                return null;
+              })}
+              {summaries.length === 0 &&
+              !factualSummaryQuery.isPending &&
+              !relationshipSummaryQuery.isPending &&
+              !factualSummaryQuery.error &&
+              !relationshipSummaryQuery.error ? (
+                <Typography color="text.secondary">{getLangText(LANG_KEYS.NO_SESSION_SUMMARY)}</Typography>
+              ) : summaries.length > 0 ? (
+                <SessionSummaryList
+                  factualSummaries={factualSummaryQuery.data ?? []}
+                  relationshipSummaries={relationshipSummaryQuery.data ?? []}
+                />
+              ) : null}
+            </Stack>
           </>
         )}
       </DialogContent>

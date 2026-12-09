@@ -1,6 +1,6 @@
 import { LANG_KEYS, type LangKey } from '@rita-berenice/shared/config';
 import { getLangText } from '../../util/translateUtils.js';
-import { Box, CircularProgress, Container, IconButton, Typography } from '@mui/material';
+import { Box, Button, CircularProgress, Container, IconButton, Typography } from '@mui/material';
 import KeyboardArrowDownIcon from '@mui/icons-material/KeyboardArrowDown';
 import React, { FC, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Virtuoso, VirtuosoHandle } from 'react-virtuoso';
@@ -18,6 +18,7 @@ import type { RerollDisplayPhase } from './rerollDisplay.js';
 import type { TempTurnEditState } from './rerollDisplay.js';
 import type { StreamingChatEntrySegment } from '@rita-berenice/shared/util';
 import { StreamingChatText } from './StreamingChatText.js';
+import { jumpToLatest } from './chatScroll.js';
 
 // Rough average height of one rendered turn, per display mode. Only an initial estimate for rows
 // Virtuoso has not measured yet, so it does not need to be exact - it only needs to be closer to
@@ -34,6 +35,8 @@ const streamStatusText: Record<ChatGenerationStage, LangKey> = {
 
 interface ChatLogProps {
   allTurns: (DisplayTurn | TempChatTurn)[];
+  onLoadOlder: () => Promise<void>;
+  onRetryHistory: () => Promise<void>;
   currentTempSetNo: number;
   changeTempSetNo: (index: number) => void;
   isLoadingChat: boolean;
@@ -45,12 +48,15 @@ interface ChatLogProps {
     request: ChatMessage,
     responseText: string,
     trackerValues?: Record<string, string>,
+    editSnapshot?: { updatedAt: string; setNo: number },
   ) => Promise<boolean>;
   onRegenerateResponse: (request?: ChatMessage, note?: string) => Promise<boolean>;
   onContinueResponse: () => void;
   onDeleteTempTurn: () => Promise<void>;
   onUpdateFixedTurn: (
     sequence: number,
+    expectedUpdatedAt: string,
+    expectedTracker: DisplayTurn['response']['tracker'],
     userText: string,
     botText: string,
     trackerValues?: Record<string, string>,
@@ -66,6 +72,7 @@ interface ChatLogProps {
   displayMode: ChatDisplayMode;
   chatFontSize: ChatFontSize;
   chatFontWeight: ChatFontWeight;
+  scrollGlowEnabled?: boolean;
   characterPortraitUrls?: PortraitUrlMap;
   characterAvatarUrls?: PortraitUrlMap;
   profileAvatarUrl?: string;
@@ -76,6 +83,8 @@ interface ChatLogProps {
 export const ChatLog: FC<ChatLogProps> = memo(
   ({
     allTurns,
+    onLoadOlder,
+    onRetryHistory,
     isLoadingChat,
     isProcessing,
     rerollPhase,
@@ -88,6 +97,7 @@ export const ChatLog: FC<ChatLogProps> = memo(
     displayMode,
     chatFontSize,
     chatFontWeight,
+    scrollGlowEnabled = true,
     currentTempSetNo,
     changeTempSetNo,
     onSaveTempTurnText,
@@ -107,6 +117,15 @@ export const ChatLog: FC<ChatLogProps> = memo(
 
     // --- REFS ---
     const virtuosoRef = useRef<VirtuosoHandle>(null);
+    const firstIndexState = useRef({ index: 1_000_000, firstSequence: allTurns[0]?.sequence });
+    const oldFirst = firstIndexState.current.firstSequence;
+    const newFirst = allTurns[0]?.sequence;
+    if (oldFirst !== undefined && newFirst !== undefined && oldFirst !== newFirst) {
+      const prepended = allTurns.findIndex((turn) => turn.sequence === oldFirst);
+      if (prepended > 0) firstIndexState.current.index -= prepended;
+    }
+    firstIndexState.current.firstSequence = newFirst;
+    const firstItemIndex = firstIndexState.current.index;
     const rangeTimeoutRef = useRef<NodeJS.Timeout>(undefined);
 
     // --- Jump-to-bottom button state ---
@@ -116,11 +135,7 @@ export const ChatLog: FC<ChatLogProps> = memo(
       if (lastIndex < 0) return;
       const reducedMotion =
         typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      virtuosoRef.current?.scrollToIndex({
-        index: lastIndex,
-        align: 'end',
-        behavior: reducedMotion ? 'auto' : 'smooth',
-      });
+      jumpToLatest(virtuosoRef.current ?? undefined, reducedMotion);
     }, [allTurns.length]);
 
     // --- Handle viewport range changes with debouncing ---
@@ -133,11 +148,11 @@ export const ChatLog: FC<ChatLogProps> = memo(
           if (lastTurnIndex < 0) return;
 
           let newFocusIndex = -1;
-          if (range.startIndex >= lastTurnIndex - 1) {
+          if (range.startIndex - firstItemIndex >= lastTurnIndex - 1) {
             newFocusIndex = lastTurnIndex;
           } else {
-            const actualEndIndex = Math.min(range.endIndex - 1, lastTurnIndex);
-            const actualStartIndex = Math.max(range.startIndex, 0);
+            const actualEndIndex = Math.min(range.endIndex - firstItemIndex - 1, lastTurnIndex);
+            const actualStartIndex = Math.max(range.startIndex - firstItemIndex, 0);
             newFocusIndex = Math.floor((actualStartIndex + actualEndIndex) / 2);
           }
 
@@ -146,7 +161,7 @@ export const ChatLog: FC<ChatLogProps> = memo(
           }
         }, 100);
       },
-      [allTurns.length, onFocusTurn],
+      [allTurns.length, onFocusTurn, firstItemIndex],
     );
 
     // --- Cleanup timeout on unmount ---
@@ -239,14 +254,9 @@ export const ChatLog: FC<ChatLogProps> = memo(
               ) : null}
             </Box>
           ) : null}
-          {clientError ? (
-            <Typography role="alert" aria-live="assertive" color="error" sx={{ p: 1, textAlign: 'center' }}>
-              {clientError}
-            </Typography>
-          ) : null}
         </>
       ),
-      [isProcessing, streamingEntries, streamingStage, clientError, localizeDirections],
+      [isProcessing, streamingEntries, streamingStage, localizeDirections],
     );
 
     // A fresh `components` object remounts the footer on every render, which the streaming
@@ -266,6 +276,9 @@ export const ChatLog: FC<ChatLogProps> = memo(
         sx={{
           '--chat-font-size': `${chatFontSize}px`,
           '--chat-font-weight': CHAT_FONT_WEIGHT_VALUES[chatFontWeight],
+          '@media (pointer: coarse), (max-width: 899px)': {
+            '& .chat-turn-editor textarea': { fontSize: '16px' },
+          },
           width: '100%',
           height: '100%',
           position: 'relative',
@@ -274,42 +287,64 @@ export const ChatLog: FC<ChatLogProps> = memo(
           minHeight: 0,
           minWidth: 0,
           overflow: 'hidden',
-          py: 1,
         }}
       >
-        <ScrollGlow
-          showTop={showTopGlow}
-          showBottom={showBottomGlow}
-          isScrolling={isScrolling}
-          shouldUseMobileLayout={shouldUseMobileLayout}
-        />
-        <Virtuoso
-          ref={virtuosoRef}
-          style={{ height: '100%', width: '100%' }}
-          data={allTurns}
-          initialTopMostItemIndex={{ index: 'LAST', align: 'end' }}
-          followOutput="auto"
-          className="hide-scrollbar"
-          // Without this, Virtuoso estimates every unmeasured row from a single "probe"
-          // row - and since the log opens at the bottom, the probe is whatever the last
-          // turn happens to be. Scrolling up then renders a batch at that wrong estimate,
-          // measures the real heights, corrects the scroll, and repeats: the visible
-          // rows drift up and back down. A fixed estimate keeps each correction small.
-          defaultItemHeight={DEFAULT_TURN_HEIGHT[displayMode]}
-          // Mount rows well above and below the viewport so their real heights are
-          // measured while they are still off-screen. The correction then happens to
-          // content the user cannot see, instead of under their eyes. The top side is
-          // larger because scrolling back through history is the painful direction.
-          increaseViewportBy={{ top: 1600, bottom: 800 }}
-          computeItemKey={computeItemKey}
-          // Direct DOM access with correct callback type
-          scrollerRef={scrollerRef}
-          isScrolling={isScrollingChange} // Fallback only
-          rangeChanged={handleRangeChanged}
-          atBottomStateChange={setIsAtBottom}
-          itemContent={renderItemContent}
-          components={virtuosoComponents}
-        />
+        <Box
+          sx={{
+            position: 'relative',
+            flex: 1,
+            minHeight: 0,
+            minWidth: 0,
+            overflow: 'hidden',
+            py: 1,
+          }}
+        >
+          {scrollGlowEnabled ? (
+            <ScrollGlow
+              showTop={showTopGlow}
+              showBottom={showBottomGlow}
+              isScrolling={isScrolling}
+              shouldUseMobileLayout={shouldUseMobileLayout}
+            />
+          ) : null}
+          <Virtuoso
+            ref={virtuosoRef}
+            style={{ height: '100%', width: '100%' }}
+            data={allTurns}
+            firstItemIndex={firstItemIndex}
+            startReached={() => void onLoadOlder()}
+            initialTopMostItemIndex={{ index: 'LAST', align: 'end' }}
+            followOutput="auto"
+            className="hide-scrollbar"
+            // Without this, Virtuoso estimates every unmeasured row from a single "probe"
+            // row - and since the log opens at the bottom, the probe is whatever the last
+            // turn happens to be. Scrolling up then renders a batch at that wrong estimate,
+            // measures the real heights, corrects the scroll, and repeats: the visible
+            // rows drift up and back down. A fixed estimate keeps each correction small.
+            defaultItemHeight={DEFAULT_TURN_HEIGHT[displayMode]}
+            // Mount rows well above and below the viewport so their real heights are
+            // measured while they are still off-screen. The correction then happens to
+            // content the user cannot see, instead of under their eyes. The top side is
+            // larger because scrolling back through history is the painful direction.
+            increaseViewportBy={{ top: 1600, bottom: 800 }}
+            computeItemKey={computeItemKey}
+            // Direct DOM access with correct callback type
+            scrollerRef={scrollerRef}
+            isScrolling={isScrollingChange} // Fallback only
+            rangeChanged={handleRangeChanged}
+            atBottomStateChange={setIsAtBottom}
+            itemContent={renderItemContent}
+            components={virtuosoComponents}
+          />
+        </Box>
+        {clientError ? (
+          <Box sx={{ p: 1, textAlign: 'center' }}>
+            <Typography role="alert" aria-live="assertive" color="error">
+              {clientError}
+            </Typography>
+            <Button onClick={() => void onRetryHistory()}>{getLangText(LANG_KEYS.RETRY)}</Button>
+          </Box>
+        ) : null}
         {!isAtBottom && (
           <IconButton
             onClick={handleJumpToBottom}

@@ -406,6 +406,143 @@ export const documents = pgTable(
   ],
 );
 
+export const documentRequestClaims = pgTable(
+  'document_request_claims',
+  {
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.userId, { onDelete: 'cascade' }),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.sessionId, { onDelete: 'cascade' }),
+    clientRequestId: text('client_request_id').notNull(),
+    mode: text('mode').notNull(),
+    fingerprint: text('fingerprint').notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex('document_request_claims_owner_id_unique').on(table.userId, table.sessionId, table.clientRequestId),
+    check('document_request_claims_mode_check', sql`${table.mode} in ('instant', 'batch')`),
+  ],
+);
+
+export const documentGenerationRequests = pgTable(
+  'document_generation_requests',
+  {
+    requestKey: text('request_key').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.userId, { onDelete: 'cascade' }),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.sessionId, { onDelete: 'cascade' }),
+    characterId: text('character_id')
+      .notNull()
+      .references(() => characters.characterId, { onDelete: 'cascade' }),
+    clientRequestId: text('client_request_id').notNull(),
+    inputFingerprint: text('input_fingerprint').notNull(),
+    replayPayload: jsonb('replay_payload'),
+    status: text('status').notNull(),
+    providerRequest: jsonb('provider_request'),
+    operationKind: text('operation_kind').generatedAlwaysAs(
+      sql`case when provider_request->>'operation' = 'rewrite' then 'rewrite' else 'generate' end`,
+    ),
+    rawProviderRequest: text('raw_provider_request'),
+    rawProviderResponse: text('raw_provider_response'),
+    rawModelOutput: text('raw_model_output'),
+    providerMetadata: jsonb('provider_metadata'),
+    providerAttempts: jsonb('provider_attempts').notNull().default([]),
+    error: jsonb('error'),
+    previousRequestKey: text('previous_request_key'),
+    documentId: text('document_id'),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex('document_generation_requests_owner_request_unique').on(
+      table.userId,
+      table.sessionId,
+      table.clientRequestId,
+    ),
+    uniqueIndex('document_generation_requests_parent_unique')
+      .on(table.previousRequestKey)
+      .where(sql`${table.previousRequestKey} is not null`),
+    index('document_generation_requests_status_idx').on(table.status, table.updatedAt),
+    index('document_generation_requests_history_idx').on(
+      table.userId,
+      table.sessionId,
+      table.characterId,
+      table.createdAt,
+      table.clientRequestId,
+    ),
+    index('document_generation_requests_scope_fingerprint_idx').on(
+      table.userId,
+      table.sessionId,
+      table.inputFingerprint,
+    ),
+    check(
+      'document_generation_requests_status_check',
+      sql`${table.status} in ('prepared', 'provider_started', 'response_saved', 'completed', 'outcome_unknown', 'provider_failed')`,
+    ),
+  ],
+);
+
+export const documentBatchPreparations = pgTable(
+  'document_batch_preparations',
+  {
+    preparationId: text('preparation_id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.userId, { onDelete: 'cascade' }),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.sessionId, { onDelete: 'cascade' }),
+    characterId: text('character_id')
+      .notNull()
+      .references(() => characters.characterId, { onDelete: 'cascade' }),
+    clientRequestId: text('client_request_id').notNull(),
+    operation: text('operation').notNull(),
+    fingerprint: text('fingerprint').notNull(),
+    previousRequestId: text('previous_request_id'),
+    input: jsonb('input').notNull(),
+    status: text('status').notNull(),
+    batchId: text('batch_id'),
+    ...timestamps,
+  },
+  (table) => [
+    index('document_batch_preparations_scope_idx').on(table.userId, table.sessionId, table.fingerprint),
+    index('document_batch_preparations_history_idx').on(
+      table.userId,
+      table.sessionId,
+      table.characterId,
+      table.createdAt,
+      table.clientRequestId,
+    ),
+    check(
+      'document_batch_preparations_status_check',
+      sql`${table.status} in ('prepared', 'preparing', 'registered', 'outcome_unknown')`,
+    ),
+  ],
+);
+
+export const documentBatchPreparationAliases = pgTable(
+  'document_batch_preparation_aliases',
+  {
+    userId: text('user_id').notNull(),
+    sessionId: text('session_id').notNull(),
+    clientRequestId: text('client_request_id').notNull(),
+    preparationId: text('preparation_id')
+      .notNull()
+      .references(() => documentBatchPreparations.preparationId, { onDelete: 'cascade' }),
+  },
+  (table) => [
+    uniqueIndex('document_batch_preparation_aliases_request_unique').on(
+      table.userId,
+      table.sessionId,
+      table.clientRequestId,
+    ),
+  ],
+);
+
 export const terms = pgTable(
   'terms',
   {
@@ -491,6 +628,8 @@ export const documentBatchJobs = pgTable(
     submitIntentAt: timestamp('submit_intent_at', { withTimezone: true, mode: 'string' }),
     workerSequence: integer('worker_sequence').notNull().default(0),
     nextPollAt: timestamp('next_poll_at', { withTimezone: true, mode: 'string' }),
+    recoveryDeadlineAt: timestamp('recovery_deadline_at', { withTimezone: true, mode: 'string' }),
+    consecutiveFailureCount: integer('consecutive_failure_count').notNull().default(0),
     retryDisposition: text('retry_disposition').notNull().default('none'),
     failureKind: text('failure_kind').notNull().default('none'),
     notificationAcknowledgedAt: timestamp('notification_acknowledged_at', { withTimezone: true, mode: 'string' }),
@@ -503,6 +642,22 @@ export const documentBatchJobs = pgTable(
     uniqueIndex('document_batch_jobs_user_request_unique').on(table.userId, table.clientRequestId),
     index('document_batch_jobs_owner_created_idx').on(table.userId, table.createdAt),
     index('document_batch_jobs_pending_idx').on(table.status, table.updatedAt),
+  ],
+);
+
+/** Wire evidence survives deletion of batch jobs and must not cascade with them. */
+export const documentBatchWireEvents = pgTable(
+  'document_batch_wire_events',
+  {
+    batchId: text('batch_id').notNull(),
+    attemptId: text('attempt_id').notNull(),
+    phase: text('phase').notNull(),
+    event: jsonb('event').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('document_batch_wire_events_attempt_phase_unique').on(table.attemptId, table.phase),
+    index('document_batch_wire_events_batch_created_idx').on(table.batchId, table.createdAt),
   ],
 );
 

@@ -39,7 +39,7 @@ export const HistoryPreviewList: FC<{
           <ListItemText
             primary={
               <Typography role="alert" variant="body2" color="error">
-                {getClientErrorMessage(error, 'Could not load histories.')}
+                {getClientErrorMessage(error, getLangText(LANG_KEYS.I18N_HISTORIES_FAILED))}
               </Typography>
             }
           />

@@ -20,6 +20,7 @@ const SPA_FALLBACK_PREFIXES = [
   '/user',
   '/history',
   '/document',
+  '/term',
   '/lore',
   '/auth',
   '/error',
@@ -99,4 +100,29 @@ export const shouldServeSpaFallback = (rawPath: string): boolean => {
     return false;
   }
   return SPA_FALLBACK_PREFIXES.some((prefix) => matchesPrefix(pathname, prefix));
+};
+
+export const explicitlyAcceptsHtml = (accept: string | undefined, preferred: string | false): boolean =>
+  /(?:^|,)\s*text\/html\s*(?:;|,|$)/i.test(accept ?? '') && preferred === 'html';
+
+/** True only for browser document navigations to unknown extensionless paths. */
+export const shouldServeNotFoundPage = (method: string, acceptsHtml: boolean, rawPath: string): boolean => {
+  if ((method !== 'GET' && method !== 'HEAD') || !acceptsHtml) return false;
+  if (!rawPath || rawPath === '/' || rawPath === '/index.html') return false;
+  let pathname: string;
+  try {
+    pathname = decodeURIComponent(rawPath.split('?')[0].split('#')[0]);
+  } catch {
+    return false;
+  }
+  if (!pathname.startsWith('/') || pathname.startsWith('/api/') || pathname === '/api') return false;
+  if (
+    pathname === '/healthz' ||
+    pathname === '/readyz' ||
+    matchesPrefix(pathname, '/assets') ||
+    matchesPrefix(pathname, '/temp_image')
+  )
+    return false;
+  if (extensionOf(pathname) || shouldServeSpaFallback(pathname)) return false;
+  return true;
 };

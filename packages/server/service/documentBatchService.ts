@@ -1,22 +1,44 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { and, desc, eq, inArray, isNull, lt, or } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
+import { ZodError } from 'zod';
+import type { DocumentBatchProposalInfo } from '@rita-berenice/shared/api';
 import type {
   AiModelInfo,
   DocumentBatchStatusInfo,
   DocumentBatchFailure,
+  DocumentBatchRecoveredResult,
+  DocumentBatchRecoveryResponse,
   DocumentInfo,
   DocumentSourceRefs,
   SessionInfo,
 } from '@rita-berenice/shared/domain';
-import { ApiError } from '@rita-berenice/shared/domain';
+import { ApiError, ApiKeyError, DOCUMENT_BATCH_FAILURE_KINDS } from '@rita-berenice/shared/domain';
 import { toJsonSchema } from '@langchain/core/utils/json_schema';
-import { getDatabase } from '../db/postgresClient.js';
-import { backgroundJobs, documentBatchItems, documentBatchJobs, documents, sessions } from '../db/schema.js';
-import { buildDocumentDraft, applyDocumentDraftRewrite, toAuthoritativeDocumentInfo } from '../store/documentStore.js';
+import { getDatabase, tryWithDatabaseJobLock, withDatabaseJobLock } from '../db/postgresClient.js';
+import {
+  backgroundJobs,
+  characters,
+  chatTurns,
+  documentBatchItems,
+  documentBatchJobs,
+  documents,
+  histories,
+  lores,
+  profiles,
+  recaps,
+  sessions,
+} from '../db/schema.js';
+import {
+  buildDocumentDraft,
+  applyDocumentDraftRewrite,
+  recordedMetadataFieldsFromAiOutput,
+  toAuthoritativeDocumentInfo,
+} from '../store/documentStore.js';
 import { DurableBackgroundQueue, registerDurableRecovery } from '../util/durableBackgroundQueue.js';
 import {
   withProviderEvidence,
+  ProviderEvidencePersistenceError,
   recordProviderRequest,
   recordProviderResponse,
   sanitizeProviderFailure,
@@ -24,21 +46,127 @@ import {
 import { llmService } from './llmService.js';
 import {
   generatedDocumentSchema,
+  passageRewriteSchema,
+  validatePassageReplacementIds,
   resolveDocumentGroundingMode,
   resolveGeneratedDocumentAttribution,
 } from './documentGenerationService.js';
 import {
   normalizeDocumentBatchResults,
   ProviderHttpError,
+  UnsupportedBatchModelError,
   type DocumentBatchRequest,
 } from './documentBatchProvider.js';
+import { assertDocumentBatchReferencesCurrent } from './documentBatchReferenceValidation.js';
 import { flowLogger } from '../util/jsonlLogger.js';
 import { canonicalJson } from '../util/canonicalHash.js';
-import { toDocumentBatchFailures } from '../util/documentBatchFailureHistory.js';
+import { toDocumentBatchFailure } from '../util/documentBatchFailureHistory.js';
+import {
+  assembleDocumentInfoFromParts,
+  documentIdForPartGroup,
+  type PersistedDocumentPart,
+} from './documentBatchDocumentParts.js';
+import { resolveDocumentBatchProgressStage } from './documentBatchProgress.js';
+import { withDocumentBatchWireEvidence, hasIncompleteDocumentBatchWireEvidence } from './documentBatchEvidence.js';
+import { createDocumentBatchRecovery } from './documentBatchRecovery.js';
 
 const JOB_KIND = 'document-generation-batch';
 const evidencePath = join(process.cwd(), '.local', 'evidence', 'document-batch-provider.jsonl');
 const POLL_DELAY_MS = 15_000;
+const RECOVERY_WINDOW_MS = 25 * 60 * 60 * 1000;
+const MAX_RETRY_DELAY_MS = 15 * 60 * 1000;
+
+// Internal operational classifications are not part of the client failure-kind contract.
+const publicFailureKind = (kind: string): DocumentBatchStatusInfo['failureKind'] =>
+  DOCUMENT_BATCH_FAILURE_KINDS.includes(kind as DocumentBatchStatusInfo['failureKind'])
+    ? (kind as DocumentBatchStatusInfo['failureKind'])
+    : kind === 'provider_auth'
+      ? 'provider_rejected'
+      : kind === 'provider_poll_terminal'
+        ? 'provider_terminal'
+        : ['evidence_persistence', 'storage_retryable'].includes(kind)
+          ? 'recovery_failed'
+          : 'none';
+const SOURCE_EDIT_CONFLICT = 'The source document content changed after this request.';
+// Exact persisted error from applyDocumentDraftRewrite before content-based conflict detection.
+const LEGACY_REWRITE_REVISION_CONFLICT = 'This document changed after it was opened. Reload it before editing.';
+
+const sameDocumentEditableContent = (left: DocumentInfo, right: DocumentInfo): boolean =>
+  canonicalJson({
+    title: left.title,
+    body: left.body,
+    documentKind: left.documentKind,
+    issuer: left.issuer,
+    viewpoint: left.viewpoint,
+    claimMode: left.claimMode,
+    eventKey: left.eventKey,
+    timelineOrder: left.timelineOrder,
+    inWorldTime: left.inWorldTime,
+  }) ===
+  canonicalJson({
+    title: right.title,
+    body: right.body,
+    documentKind: right.documentKind,
+    issuer: right.issuer,
+    viewpoint: right.viewpoint,
+    claimMode: right.claimMode,
+    eventKey: right.eventKey,
+    timelineOrder: right.timelineOrder,
+    inWorldTime: right.inWorldTime,
+  });
+
+export const documentSessionInputFingerprint = (session: SessionInfo): string =>
+  canonicalJson({
+    sessionId: session.sessionId,
+    userId: session.userId,
+    characterId: session.characterId,
+    profileId: session.profileId,
+    status: session.status,
+    type: session.type,
+    contentPolicy: session.contentPolicy,
+    userNote: session.userNote,
+  });
+
+class InvalidDocumentOutputError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'InvalidDocumentOutputError';
+  }
+}
+
+export class RetryableDocumentPersistenceError extends Error {
+  constructor(cause: unknown) {
+    super('The document result could not be persisted yet.', { cause });
+    this.name = 'RetryableDocumentPersistenceError';
+  }
+}
+
+const parseGeneratedDocumentOutput = (text: string) => {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    throw new InvalidDocumentOutputError('Provider output was not valid JSON.', { cause: error });
+  }
+  try {
+    return generatedDocumentSchema.parse(value);
+  } catch (error) {
+    throw new InvalidDocumentOutputError('Provider output did not match the document schema.', { cause: error });
+  }
+};
+
+type Passage = { id: string; start: number; end: number; text: string; instruction?: string };
+const passageTuples = (passages?: Passage[]) =>
+  (passages ?? []).map(({ id, start, end, text, instruction }) => [id, start, end, text, instruction ?? null]);
+const parsePassageOutput = (text: string, passages: Passage[]) => {
+  try {
+    const parsed = passageRewriteSchema.parse(JSON.parse(text));
+    validatePassageReplacementIds(passages, parsed.replacements);
+    return parsed;
+  } catch (error) {
+    throw new InvalidDocumentOutputError('Provider output did not match the passage schema.', { cause: error });
+  }
+};
 
 export interface EnqueueDocumentBatchInput {
   operation: 'generate' | 'rewrite';
@@ -51,32 +179,278 @@ export interface EnqueueDocumentBatchInput {
   sourceRefs: DocumentSourceRefs;
   retrievalEnabled: boolean;
   originalDocument?: DocumentInfo;
+  parts?: Array<{
+    partIndex: number;
+    partCount: number;
+    documentId: string;
+    targetCharacterBudget: number;
+    outputTokenBudget: number;
+    promptMessages: Array<{ role: 'system' | 'user'; content: string }>;
+    documentMetadata?: Record<string, unknown>;
+    schema?: Record<string, unknown>;
+  }>;
 }
+
+export interface ExistingDocumentBatchRequestInput {
+  operation: 'generate' | 'rewrite';
+  userId: string;
+  sessionId: string;
+  characterId: string;
+  clientRequestId: string;
+  modelName: string;
+  retrievalEnabled?: boolean;
+  requestText?: string;
+  editInstruction?: string;
+  rewritePurpose?: 'evidence' | 'style';
+  selection?: string;
+  expectedRevision?: number;
+  originalDocumentId?: string;
+  passages?: Passage[];
+}
+
+const captureDocumentSourceFence = async (
+  db: ReturnType<typeof getDatabase>,
+  session: Pick<SessionInfo, 'sessionId' | 'characterId'>,
+  refs: DocumentSourceRefs,
+) => {
+  const [character] = await db
+    .select({ characterId: characters.characterId, userId: characters.userId, data: characters.data })
+    .from(characters)
+    .where(eq(characters.characterId, session.characterId));
+  const [profile] = await db
+    .select({ profileId: profiles.profileId, userId: profiles.userId, data: profiles.data })
+    .from(profiles)
+    .where(eq(profiles.sessionId, session.sessionId));
+  const [chat, lore, history, recap, document] = await Promise.all([
+    refs.chatTurnIds.length
+      ? db
+          .select({
+            id: chatTurns.chatTurnId,
+            userId: chatTurns.userId,
+            sessionId: chatTurns.sessionId,
+            characterId: chatTurns.characterId,
+            profileId: chatTurns.profileId,
+            data: chatTurns.data,
+          })
+          .from(chatTurns)
+          .where(inArray(chatTurns.chatTurnId, refs.chatTurnIds))
+      : [],
+    refs.loreIds.length
+      ? db
+          .select({
+            id: lores.loreId,
+            userId: lores.userId,
+            sessionId: lores.sessionId,
+            retrievalEnabled: lores.retrievalEnabled,
+            title: lores.title,
+            content: lores.content,
+            updatedAt: lores.updatedAt,
+          })
+          .from(lores)
+          .where(inArray(lores.loreId, refs.loreIds))
+      : [],
+    refs.historyIds.length
+      ? db
+          .select({
+            id: histories.historyId,
+            userId: histories.userId,
+            characterId: histories.characterId,
+            data: histories.data,
+            updatedAt: histories.updatedAt,
+          })
+          .from(histories)
+          .where(inArray(histories.historyId, refs.historyIds))
+      : [],
+    refs.recapIds.length
+      ? db
+          .select({
+            id: recaps.recapId,
+            userId: recaps.userId,
+            sessionId: recaps.sessionId,
+            characterId: recaps.characterId,
+            data: recaps.data,
+            updatedAt: recaps.updatedAt,
+          })
+          .from(recaps)
+          .where(inArray(recaps.recapId, refs.recapIds))
+      : [],
+    refs.documentIds.length
+      ? db
+          .select({
+            id: documents.documentId,
+            userId: documents.userId,
+            sessionId: documents.sessionId,
+            characterId: documents.characterId,
+            status: documents.status,
+            retrievalEnabled: documents.retrievalEnabled,
+            data: documents.data,
+          })
+          .from(documents)
+          .where(inArray(documents.documentId, refs.documentIds))
+      : [],
+  ]);
+  return { character: character ?? null, profile: profile ?? null, sources: { chat, lore, history, recap, document } };
+};
+
+const getRecoverableRewrite = async (
+  db: ReturnType<typeof getDatabase>,
+  parent: typeof documentBatchJobs.$inferSelect,
+  item: typeof documentBatchItems.$inferSelect,
+) => {
+  const originalId = item.originalDocumentId;
+  if (
+    parent.operation !== 'rewrite' ||
+    item.status !== 'failed' ||
+    item.failureKind !== 'source_stale' ||
+    item.appliedDocumentId ||
+    !originalId ||
+    item.originalRevision === null ||
+    !item.rawOutput ||
+    (item.errorSummary !== SOURCE_EDIT_CONFLICT && item.errorSummary !== LEGACY_REWRITE_REVISION_CONFLICT)
+  )
+    return undefined;
+
+  const snapshot = item.inputSnapshot as Record<string, unknown>;
+  if (snapshot.sourceFence == undefined) return undefined;
+  if (item.errorSummary === LEGACY_REWRITE_REVISION_CONFLICT && snapshot.expectedRevision !== item.originalRevision)
+    return undefined;
+
+  let parsed;
+  try {
+    parsed = parseGeneratedDocumentOutput(item.rawOutput);
+  } catch (error) {
+    if (error instanceof InvalidDocumentOutputError) return undefined;
+    throw error;
+  }
+
+  const { userId, sessionId } = parent;
+  const [currentSession] = await db
+    .select()
+    .from(sessions)
+    .where(and(eq(sessions.sessionId, sessionId), eq(sessions.userId, userId)));
+  if (!currentSession || currentSession.status !== 'active' || currentSession.characterId !== snapshot.characterId)
+    return undefined;
+  const session = currentSession.data as SessionInfo;
+  if (typeof snapshot.sessionInputFingerprint === 'string') {
+    if (documentSessionInputFingerprint(session) !== snapshot.sessionInputFingerprint) return undefined;
+  } else if (typeof snapshot.sessionUpdatedAt !== 'string' || session.updatedAt !== snapshot.sessionUpdatedAt) {
+    return undefined;
+  }
+
+  const sourceRefs = item.sourceRefsSnapshot as DocumentSourceRefs;
+  const fence = await captureDocumentSourceFence(db, currentSession, sourceRefs);
+  if (canonicalJson(fence) !== canonicalJson(snapshot.sourceFence)) return undefined;
+  try {
+    assertDocumentBatchReferencesCurrent({
+      parent: { userId, sessionId, characterId: currentSession.characterId },
+      sourceRefs,
+      currentRows: {
+        ...fence.sources,
+        character: fence.character ?? undefined,
+        profile: fence.profile ? { ...fence.profile, sessionId } : undefined,
+      },
+    });
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 409) return undefined;
+    throw error;
+  }
+
+  const [source] = await db
+    .select()
+    .from(documents)
+    .where(
+      and(
+        eq(documents.documentId, originalId),
+        eq(documents.userId, userId),
+        eq(documents.sessionId, sessionId),
+        eq(documents.characterId, currentSession.characterId),
+        eq(documents.status, 'draft'),
+      ),
+    );
+  if (!source) return undefined;
+
+  const current = toAuthoritativeDocumentInfo(source);
+  return { parsed, currentSource: { title: current.title, body: current.body } };
+};
 
 const publicInfo = (
   row: typeof documentBatchJobs.$inferSelect,
   itemCount: number,
   completedCount: number,
   failedCount: number,
-): DocumentBatchStatusInfo => ({
-  batchId: row.batchId,
-  sessionId: row.sessionId,
-  operation: row.operation as DocumentBatchStatusInfo['operation'],
-  status: row.status as DocumentBatchStatusInfo['status'],
-  createdAt: row.createdAt,
-  updatedAt: row.updatedAt,
-  itemCount,
-  completedCount,
-  failedCount,
-  retryEligible:
-    row.status === 'failed' && row.retryDisposition === 'provider_terminal' && Boolean(row.externalBatchId),
-  failureKind: row.failureKind as DocumentBatchStatusInfo['failureKind'],
-  ...(row.notificationAcknowledgedAt ? { notificationAcknowledgedAt: row.notificationAcknowledgedAt } : {}),
-});
+  items: {
+    documentPartId?: string | null;
+    documentPartExists?: boolean;
+    inputSnapshot?: unknown;
+    appliedDocumentId: string | null;
+  }[] = [],
+): DocumentBatchStatusInfo => {
+  const partInfo = (item: (typeof items)[number]) => {
+    const snapshot = item.inputSnapshot as { documentPart?: { documentId?: unknown } } | undefined;
+    return {
+      exists: item.documentPartExists ?? Boolean(snapshot?.documentPart),
+      id: item.documentPartId ?? snapshot?.documentPart?.documentId,
+    };
+  };
+  const hasDocumentParts = items.some((item) => partInfo(item).exists);
+  // Applying is an internal recovery phase; existing clients see it as processing.
+  const legacyUnknown = row.status === 'submission_unknown' && !!row.terminalAt;
+  const publicStatus = legacyUnknown
+    ? 'failed'
+    : row.status === 'applying'
+      ? 'processing'
+      : (row.status as DocumentBatchStatusInfo['status']);
+  const progressStage = resolveDocumentBatchProgressStage({
+    status: publicStatus,
+    itemCount,
+    completedCount,
+    failedCount: legacyUnknown ? itemCount - completedCount : failedCount,
+    hasDocumentParts,
+  });
+  const resultDocumentId =
+    row.operation === 'generate' && ['assembling', 'completed'].includes(progressStage)
+      ? (items.find((item) => item.appliedDocumentId)?.appliedDocumentId ??
+        (() => {
+          const groupId = partInfo(items[0]).id;
+          return typeof groupId === 'string' ? documentIdForPartGroup(groupId) : undefined;
+        })())
+      : undefined;
+  return {
+    batchId: row.batchId,
+    sessionId: row.sessionId,
+    operation: row.operation as DocumentBatchStatusInfo['operation'],
+    status: publicStatus,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    itemCount,
+    completedCount,
+    failedCount: legacyUnknown ? itemCount - completedCount : failedCount,
+    progressStage,
+    ...(resultDocumentId ? { resultDocumentId } : {}),
+    retryEligible:
+      row.status === 'failed' && row.retryDisposition === 'provider_terminal' && Boolean(row.externalBatchId),
+    failureKind:
+      row.status === 'submission_unknown'
+        ? 'submission_unknown'
+        : row.failureKind === 'storage_retryable' && !row.terminalAt
+          ? 'none'
+          : publicFailureKind(row.failureKind),
+    ...(row.notificationAcknowledgedAt ? { notificationAcknowledgedAt: row.notificationAcknowledgedAt } : {}),
+  };
+};
 
 const safeSummary = (value: unknown): string => {
-  const message = value instanceof Error ? value.message : String(value);
-  return message.replace(/(?:sk-[A-Za-z0-9_-]{10,}|Bearer\s+\S+)/gu, '[credential redacted]').slice(0, 1000);
+  if (
+    value instanceof ApiError &&
+    value.status === 409 &&
+    [SOURCE_EDIT_CONFLICT, LEGACY_REWRITE_REVISION_CONFLICT].includes(value.message)
+  )
+    return value.message;
+  if (value instanceof ProviderEvidencePersistenceError) return 'Provider evidence could not be persisted.';
+  if (value instanceof ApiKeyError || (value instanceof ProviderHttpError && [401, 403].includes(value.status)))
+    return 'Provider authentication failed.';
+  if (value instanceof ProviderHttpError) return 'Provider request failed.';
+  return 'Document batch operation failed.';
 };
 
 const evidenceFailure = (value: unknown): unknown => {
@@ -103,129 +477,431 @@ const terminalStatus = (status: string): 'completed' | 'failed' | 'expired' | 'c
   return undefined;
 };
 
-const applyResult = async (batchId: string, itemId: string, text: string): Promise<void> => {
-  const parsed = generatedDocumentSchema.parse(JSON.parse(text));
+export const parseDocumentPartOutput = (text: string): { body: string } => {
+  try {
+    const value = JSON.parse(text) as { body?: unknown };
+    if (!value || typeof value.body !== 'string' || !value.body.trim()) throw new Error('body is required');
+    return { body: value.body };
+  } catch (error) {
+    throw new InvalidDocumentOutputError('Provider output did not contain a valid document part body.', {
+      cause: error,
+    });
+  }
+};
+
+const applyResult = async (batchId: string, itemId: string, text: string, raw?: unknown): Promise<void> => {
   const now = new Date().toISOString();
   const db = getDatabase();
-  await db.transaction(async (tx) => {
-    const [parent] = await tx
-      .select()
-      .from(documentBatchJobs)
-      .where(eq(documentBatchJobs.batchId, batchId))
-      .for('update');
-    const [item] = await tx
-      .select()
-      .from(documentBatchItems)
-      .where(eq(documentBatchItems.itemId, itemId))
-      .for('update');
-    if (!parent || !item || item.appliedDocumentId || ['completed', 'failed'].includes(item.status)) return;
-    const sourceRefs = item.sourceRefsSnapshot as DocumentSourceRefs;
-    const [sourceSession] = await tx
-      .select()
-      .from(sessions)
-      .where(and(eq(sessions.sessionId, parent.sessionId), eq(sessions.userId, parent.userId)))
-      .for('update');
-    if (!sourceSession) throw new ApiError(409, 'The source session was deleted before document generation completed.');
-    const inputSnapshot = item.inputSnapshot as Record<string, unknown>;
-    const sessionSnapshotUpdatedAt = inputSnapshot.sessionUpdatedAt;
-    const sessionData = sourceSession.data as SessionInfo;
-    if (
-      sourceSession.status !== 'active' ||
-      sourceSession.characterId !== inputSnapshot.characterId ||
-      (typeof sessionSnapshotUpdatedAt === 'string' && sessionData.updatedAt !== sessionSnapshotUpdatedAt)
-    )
-      throw new ApiError(409, 'The source session changed after this document generation request.');
-    const generated = resolveGeneratedDocumentAttribution(parsed);
-    const common = {
-      userId: parent.userId,
-      sessionId: parent.sessionId,
-      characterId: inputSnapshot.characterId as string,
-      origin: 'generated' as const,
-      retrievalEnabled: Boolean(inputSnapshot.retrievalEnabled),
-      title: generated.title,
-      body: generated.body,
-      documentKind: generated.documentKind ?? undefined,
-      issuer: generated.issuer,
-      viewpoint: generated.viewpoint,
-      claimMode: generated.claimMode,
-      eventKey: generated.eventKey ?? undefined,
-      timelineOrder: generated.timelineOrder ?? undefined,
-      inWorldTime: generated.inWorldTime ?? undefined,
-      groundingMode: resolveDocumentGroundingMode(sourceRefs, generated.includesInventedDetails),
-      requestText:
-        parent.operation === 'generate'
-          ? String((item.inputSnapshot as any).requestText)
-          : String((item.inputSnapshot as any).editInstruction),
-      sourceRefs,
-      modelName: parent.model,
-      promptVersion: parent.operation === 'generate' ? 'in-world-document-v2' : 'in-world-document-rewrite-v2',
-    };
-    let saved: DocumentInfo;
-    if (parent.operation === 'generate') {
-      const stableId = `${parent.sessionId}_${itemId.replace(/[^a-zA-Z0-9]/gu, '').slice(0, 8)}_document`;
-      saved = buildDocumentDraft(common, stableId, now);
-      await tx.insert(documents).values({
-        documentId: stableId,
-        userId: saved.userId,
-        sessionId: saved.sessionId,
-        characterId: saved.characterId,
-        origin: 'generated',
-        status: 'draft',
-        retrievalEnabled: false,
-        data: saved,
-        createdAt: now,
-        updatedAt: now,
-      });
-    } else {
-      const original = item.originalDocumentId;
-      if (!original || item.originalRevision === null)
-        throw new ApiError(409, 'Rewrite snapshot is missing its source document revision.');
-      const [currentRow] = await tx
+  try {
+    await db.transaction(async (tx) => {
+      const [parent] = await tx
         .select()
-        .from(documents)
-        .where(and(eq(documents.documentId, original), eq(documents.userId, parent.userId)))
+        .from(documentBatchJobs)
+        .where(eq(documentBatchJobs.batchId, batchId))
         .for('update');
-      if (!currentRow || currentRow.status !== 'draft')
-        throw new ApiError(409, 'The original draft was deleted or is no longer a draft.');
-      const current = toAuthoritativeDocumentInfo(currentRow);
-      const input = item.inputSnapshot as { editInstruction: string; expectedRevision: number };
-      const rewriteInput = { editInstruction: input.editInstruction, expectedRevision: input.expectedRevision } as any;
-      saved = applyDocumentDraftRewrite(
-        current,
-        rewriteInput,
-        {
-          title: generated.title,
-          body: generated.body,
-          documentKind: generated.documentKind ?? undefined,
-          issuer: generated.issuer ?? undefined,
-          viewpoint: generated.viewpoint ?? undefined,
-          claimMode: generated.claimMode,
-          eventKey: generated.eventKey ?? undefined,
-          timelineOrder: generated.timelineOrder ?? undefined,
-          inWorldTime: generated.inWorldTime ?? undefined,
-          groundingMode: common.groundingMode,
-          requestText: common.requestText,
-          sourceRefs,
-          modelName: parent.model,
-          promptVersion: common.promptVersion,
+      const [item] = await tx
+        .select()
+        .from(documentBatchItems)
+        .where(eq(documentBatchItems.itemId, itemId))
+        .for('update');
+      if (!parent || !item || item.appliedDocumentId || ['completed', 'failed'].includes(item.status)) return;
+      const itemSnapshot = item.inputSnapshot as Record<string, unknown>;
+      const sourceRefs = item.sourceRefsSnapshot as DocumentSourceRefs;
+      const [sourceSession] = await tx
+        .select()
+        .from(sessions)
+        .where(and(eq(sessions.sessionId, parent.sessionId), eq(sessions.userId, parent.userId)))
+        .for('update');
+      if (!sourceSession)
+        throw new ApiError(409, 'The source session was deleted before document generation completed.');
+      const inputSnapshot = item.inputSnapshot as Record<string, unknown>;
+      const sessionSnapshotFingerprint = inputSnapshot.sessionInputFingerprint;
+      const sessionData = sourceSession.data as SessionInfo;
+      const legacySessionTimestampChanged =
+        typeof sessionSnapshotFingerprint !== 'string' &&
+        typeof inputSnapshot.sessionUpdatedAt === 'string' &&
+        sessionData.updatedAt !== inputSnapshot.sessionUpdatedAt;
+      if (
+        sourceSession.status !== 'active' ||
+        sourceSession.characterId !== inputSnapshot.characterId ||
+        legacySessionTimestampChanged ||
+        (typeof sessionSnapshotFingerprint === 'string' &&
+          documentSessionInputFingerprint(sessionData) !== sessionSnapshotFingerprint)
+      )
+        throw new ApiError(409, 'The source session changed after this document generation request.');
+      const [characterRow] = await tx
+        .select({ characterId: characters.characterId, userId: characters.userId, data: characters.data })
+        .from(characters)
+        .where(eq(characters.characterId, sourceSession.characterId));
+      const [profileRow] = await tx
+        .select({ profileId: profiles.profileId, userId: profiles.userId, data: profiles.data })
+        .from(profiles)
+        .where(eq(profiles.sessionId, parent.sessionId));
+      const refs = sourceRefs;
+      const [chat, lore, history, recap, document] = await Promise.all([
+        refs.chatTurnIds.length
+          ? tx
+              .select({
+                id: chatTurns.chatTurnId,
+                userId: chatTurns.userId,
+                sessionId: chatTurns.sessionId,
+                characterId: chatTurns.characterId,
+                profileId: chatTurns.profileId,
+                data: chatTurns.data,
+              })
+              .from(chatTurns)
+              .where(inArray(chatTurns.chatTurnId, refs.chatTurnIds))
+          : [],
+        refs.loreIds.length
+          ? tx
+              .select({
+                id: lores.loreId,
+                userId: lores.userId,
+                sessionId: lores.sessionId,
+                retrievalEnabled: lores.retrievalEnabled,
+                title: lores.title,
+                content: lores.content,
+                updatedAt: lores.updatedAt,
+              })
+              .from(lores)
+              .where(inArray(lores.loreId, refs.loreIds))
+          : [],
+        refs.historyIds.length
+          ? tx
+              .select({
+                id: histories.historyId,
+                userId: histories.userId,
+                characterId: histories.characterId,
+                data: histories.data,
+                updatedAt: histories.updatedAt,
+              })
+              .from(histories)
+              .where(inArray(histories.historyId, refs.historyIds))
+          : [],
+        refs.recapIds.length
+          ? tx
+              .select({
+                id: recaps.recapId,
+                userId: recaps.userId,
+                sessionId: recaps.sessionId,
+                characterId: recaps.characterId,
+                data: recaps.data,
+                updatedAt: recaps.updatedAt,
+              })
+              .from(recaps)
+              .where(inArray(recaps.recapId, refs.recapIds))
+          : [],
+        refs.documentIds.length
+          ? tx
+              .select({
+                id: documents.documentId,
+                userId: documents.userId,
+                sessionId: documents.sessionId,
+                characterId: documents.characterId,
+                status: documents.status,
+                retrievalEnabled: documents.retrievalEnabled,
+                data: documents.data,
+              })
+              .from(documents)
+              .where(inArray(documents.documentId, refs.documentIds))
+          : [],
+      ]);
+      const currentFence = {
+        character: characterRow ?? null,
+        profile: profileRow ?? null,
+        sources: { chat, lore, history, recap, document },
+      };
+      assertDocumentBatchReferencesCurrent({
+        parent: { userId: parent.userId, sessionId: parent.sessionId, characterId: sourceSession.characterId },
+        sourceRefs,
+        currentRows: {
+          character: characterRow,
+          profile: profileRow ? { ...profileRow, sessionId: parent.sessionId } : undefined,
+          chat,
+          lore,
+          history,
+          recap,
+          document,
         },
-        now,
-      );
-      const updated = await tx
-        .update(documents)
-        .set({ data: saved, updatedAt: now })
-        .where(
-          and(eq(documents.documentId, original), eq(documents.userId, parent.userId), eq(documents.status, 'draft')),
-        )
-        .returning({ documentId: documents.documentId });
-      if (!updated[0]) throw new ApiError(409, 'The original draft changed while the batch result was being applied.');
-    }
-    await tx
-      .update(documentBatchItems)
-      .set({ status: 'completed', appliedDocumentId: saved.documentId, updatedAt: now })
-      .where(eq(documentBatchItems.itemId, itemId));
-  });
+      });
+      if (
+        (inputSnapshot.sourceFence !== undefined &&
+          canonicalJson(currentFence) !== canonicalJson(inputSnapshot.sourceFence)) ||
+        (characterRow && characterRow.userId !== parent.userId && characterRow.data.visibility !== 'public')
+      )
+        throw new ApiError(409, 'A character, profile, permission, or source used by this document changed.');
+      if (itemSnapshot.documentPart && typeof itemSnapshot.documentPart === 'object') {
+        const currentPart = itemSnapshot.documentPart as { documentId: string; partIndex: number; partCount: number };
+        const parsedPart = parseDocumentPartOutput(text);
+        await tx
+          .update(documentBatchItems)
+          .set({
+            status: 'completed',
+            providerResult: (raw ?? item.providerResult) as any,
+            rawOutput: text,
+            errorSummary: null,
+            failureKind: 'none',
+            updatedAt: now,
+          })
+          .where(eq(documentBatchItems.itemId, itemId));
+        const siblings = await tx
+          .select()
+          .from(documentBatchItems)
+          .where(eq(documentBatchItems.batchId, batchId))
+          .for('update');
+        const grouped = siblings.filter((sibling) => {
+          const snapshot = sibling.inputSnapshot as Record<string, unknown>;
+          const part = snapshot.documentPart as typeof currentPart | undefined;
+          return part?.documentId === currentPart.documentId;
+        });
+        const firstSibling = grouped.find(
+          (sibling) => ((sibling.inputSnapshot as Record<string, any>).documentPart?.partIndex ?? -1) === 0,
+        );
+        const firstOutput =
+          firstSibling?.itemId === itemId
+            ? text
+            : firstSibling?.status === 'completed'
+              ? firstSibling.rawOutput
+              : undefined;
+        const firstGenerated = firstOutput ? parseGeneratedDocumentOutput(firstOutput) : undefined;
+        const groupGrounding = resolveDocumentGroundingMode(
+          grouped[0]?.sourceRefsSnapshot as DocumentSourceRefs,
+          firstGenerated?.includesInventedDetails ?? false,
+        );
+        const persistedParts: PersistedDocumentPart[] = grouped.map((sibling) => {
+          const snapshot = sibling.inputSnapshot as Record<string, unknown>;
+          const part = snapshot.documentPart as typeof currentPart;
+          const output =
+            sibling.itemId === itemId
+              ? text
+              : sibling.status === 'completed'
+                ? (sibling.rawOutput ?? undefined)
+                : undefined;
+          const parsed = output ? parseDocumentPartOutput(output) : undefined;
+          return {
+            ...part,
+            text: parsed?.body,
+            rawOutput: output,
+            status: sibling.itemId === itemId ? 'completed' : (sibling.status as PersistedDocumentPart['status']),
+            sourceRefs: sibling.sourceRefsSnapshot as DocumentSourceRefs,
+            groundingMode: groupGrounding,
+            includesInventedDetails: firstGenerated?.includesInventedDetails ?? false,
+            ...(part.partIndex === 0
+              ? {
+                  metadata: (() => {
+                    const generated = output ? parseGeneratedDocumentOutput(output) : undefined;
+                    return {
+                      ...(snapshot.documentMetadata as Record<string, unknown>),
+                      ...(generated
+                        ? {
+                            title: generated.title,
+                            documentKind: generated.documentKind ?? undefined,
+                            issuer: generated.issuer ?? undefined,
+                            viewpoint: generated.viewpoint ?? undefined,
+                            claimMode: generated.claimMode,
+                            eventKey: generated.eventKey ?? undefined,
+                            timelineOrder: generated.timelineOrder ?? undefined,
+                            inWorldTime: generated.inWorldTime ?? undefined,
+                            recordedMetadataFields: recordedMetadataFieldsFromAiOutput(
+                              generated as unknown as Record<string, unknown>,
+                            ),
+                          }
+                        : {}),
+                    } as PersistedDocumentPart['metadata'];
+                  })(),
+                  ...(output
+                    ? { includesInventedDetails: parseGeneratedDocumentOutput(output).includesInventedDetails }
+                    : {}),
+                }
+              : {}),
+          };
+        });
+        let assembled;
+        try {
+          assembled = assembleDocumentInfoFromParts(persistedParts, now);
+        } catch (error) {
+          if (error instanceof ZodError)
+            throw new InvalidDocumentOutputError('Assembled document did not match the document schema.', {
+              cause: error,
+            });
+          throw error;
+        }
+        if (assembled.complete) {
+          const { documentInfo } = assembled;
+          await tx
+            .insert(documents)
+            .values({
+              documentId: documentInfo.documentId,
+              userId: documentInfo.userId,
+              sessionId: documentInfo.sessionId,
+              characterId: documentInfo.characterId,
+              origin: 'generated',
+              status: 'draft',
+              retrievalEnabled: false,
+              data: documentInfo,
+              createdAt: documentInfo.createdAt,
+              updatedAt: documentInfo.updatedAt,
+            })
+            .onConflictDoNothing({ target: documents.documentId });
+        }
+        return;
+      }
+      const passages = inputSnapshot.passages as Passage[] | undefined;
+      if (inputSnapshot.proposalOnly && passages?.length) {
+        const target = await tx.query.documents.findFirst({
+          where: and(
+            eq(documents.documentId, item.originalDocumentId!),
+            eq(documents.userId, parent.userId),
+            eq(documents.sessionId, parent.sessionId),
+            eq(documents.characterId, sourceSession.characterId),
+            eq(documents.status, 'draft'),
+          ),
+        });
+        if (!target) throw new ApiError(409, 'The original draft was deleted or is no longer a draft.');
+        parsePassageOutput(text, passages);
+        await tx
+          .update(documentBatchItems)
+          .set({
+            status: 'completed',
+            appliedDocumentId: null,
+            providerResult: (raw ?? item.providerResult) as any,
+            rawOutput: text,
+            updatedAt: now,
+          })
+          .where(eq(documentBatchItems.itemId, itemId));
+        return;
+      }
+      const parsed = parseGeneratedDocumentOutput(text);
+
+      const generated = resolveGeneratedDocumentAttribution(parsed);
+      const recordedMetadataFields = recordedMetadataFieldsFromAiOutput(parsed as unknown as Record<string, unknown>);
+      const common = {
+        userId: parent.userId,
+        sessionId: parent.sessionId,
+        characterId: inputSnapshot.characterId as string,
+        origin: 'generated' as const,
+        retrievalEnabled: Boolean(inputSnapshot.retrievalEnabled),
+        title: generated.title,
+        body: generated.body,
+        documentKind: generated.documentKind ?? undefined,
+        issuer: generated.issuer ?? undefined,
+        viewpoint: generated.viewpoint ?? undefined,
+        claimMode: generated.claimMode,
+        eventKey: generated.eventKey ?? undefined,
+        timelineOrder: generated.timelineOrder ?? undefined,
+        inWorldTime: generated.inWorldTime ?? undefined,
+        recordedMetadataFields,
+        groundingMode: resolveDocumentGroundingMode(sourceRefs, generated.includesInventedDetails),
+        requestText:
+          parent.operation === 'generate'
+            ? String((item.inputSnapshot as any).requestText)
+            : String((item.inputSnapshot as any).editInstruction),
+        sourceRefs,
+        modelName: parent.model,
+        promptVersion: parent.operation === 'generate' ? 'in-world-document-v2' : 'in-world-document-rewrite-v2',
+      };
+      let saved: DocumentInfo;
+      if (parent.operation === 'generate') {
+        const stableId = `${parent.sessionId}_${itemId.replace(/[^a-zA-Z0-9]/gu, '').slice(0, 8)}_document`;
+        saved = buildDocumentDraft(common, stableId, now);
+        await tx.insert(documents).values({
+          documentId: stableId,
+          userId: saved.userId,
+          sessionId: saved.sessionId,
+          characterId: saved.characterId,
+          origin: 'generated',
+          status: 'draft',
+          retrievalEnabled: false,
+          data: saved,
+          createdAt: now,
+          updatedAt: now,
+        });
+      } else {
+        const originalId = item.originalDocumentId;
+        if (!originalId || item.originalRevision === null)
+          throw new ApiError(409, 'Rewrite snapshot is missing its source document revision.');
+        const [currentRow] = await tx
+          .select()
+          .from(documents)
+          .where(and(eq(documents.documentId, originalId), eq(documents.userId, parent.userId)))
+          .for('update');
+        if (!currentRow || currentRow.status !== 'draft')
+          throw new ApiError(409, 'The original draft was deleted or is no longer a draft.');
+        const current = toAuthoritativeDocumentInfo(currentRow);
+        const originalSnapshot = item.inputSnapshot as { originalDocument?: DocumentInfo };
+        const original = originalSnapshot.originalDocument;
+        const proposalOnly = Boolean((item.inputSnapshot as { proposalOnly?: boolean }).proposalOnly);
+        if (proposalOnly) {
+          await tx
+            .update(documentBatchItems)
+            .set({
+              status: 'completed',
+              appliedDocumentId: null,
+              providerResult: (raw ?? item.providerResult) as any,
+              rawOutput: text,
+              updatedAt: now,
+            })
+            .where(eq(documentBatchItems.itemId, itemId));
+          return;
+        }
+        const sameContent = original
+          ? sameDocumentEditableContent(current, original)
+          : current.revision === item.originalRevision;
+        if (!sameContent) throw new ApiError(409, SOURCE_EDIT_CONFLICT);
+        const input = item.inputSnapshot as { editInstruction: string; expectedRevision: number };
+        const rewriteInput = {
+          editInstruction: input.editInstruction,
+          expectedRevision: current.revision,
+        } as any;
+        saved = applyDocumentDraftRewrite(
+          current,
+          rewriteInput,
+          {
+            title: generated.title,
+            body: generated.body,
+            documentKind: generated.documentKind ?? undefined,
+            issuer: generated.issuer ?? undefined,
+            viewpoint: generated.viewpoint ?? undefined,
+            claimMode: generated.claimMode,
+            eventKey: generated.eventKey ?? undefined,
+            timelineOrder: generated.timelineOrder ?? undefined,
+            inWorldTime: generated.inWorldTime ?? undefined,
+            groundingMode: common.groundingMode,
+            requestText: common.requestText,
+            sourceRefs,
+            modelName: parent.model,
+            promptVersion: common.promptVersion,
+            recordedMetadataFields,
+          },
+          now,
+        );
+        const updated = await tx
+          .update(documents)
+          .set({ data: saved, updatedAt: now })
+          .where(
+            and(
+              eq(documents.documentId, originalId),
+              eq(documents.userId, parent.userId),
+              eq(documents.status, 'draft'),
+            ),
+          )
+          .returning({ documentId: documents.documentId });
+        if (!updated[0])
+          throw new ApiError(409, 'The original draft changed while the batch result was being applied.');
+      }
+      await tx
+        .update(documentBatchItems)
+        .set({ status: 'completed', appliedDocumentId: saved.documentId, updatedAt: now })
+        .where(eq(documentBatchItems.itemId, itemId));
+    });
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 409) throw error;
+    if (error instanceof InvalidDocumentOutputError) throw error;
+    throw new RetryableDocumentPersistenceError(error);
+  }
 };
+
+export const applyDocumentBatchResult = applyResult;
 
 type DocumentBatchTick = { batchId: string; sequence: number };
 const tickJobId = ({ batchId, sequence }: DocumentBatchTick) => `document-batch:${batchId}:${sequence}`;
@@ -234,8 +910,16 @@ export interface DocumentBatchWorkerDependencies {
   providerFactory?: (model: AiModelInfo, userId: string) => ReturnType<typeof llmService.createDocumentBatchClient>;
   now?: () => Date;
   withEvidence?: typeof withProviderEvidence;
+  withWireEvidence?: typeof withDocumentBatchWireEvidence;
+  hasIncompleteWireEvidence?: typeof hasIncompleteDocumentBatchWireEvidence;
   recordRequest?: typeof recordProviderRequest;
   recordResponse?: typeof recordProviderResponse;
+  /** Persistence fault seam; production always uses the transactional store method. */
+  applyResult?: typeof applyResult;
+  afterStaging?: () => Promise<void>;
+  afterItemApplied?: () => Promise<void>;
+  /** Fault seam around the post-submit durable external ID transition. */
+  persistSubmission?: (batchId: string, externalId: string) => Promise<void>;
 }
 
 const enqueueNextTick = async (
@@ -243,17 +927,26 @@ const enqueueNextTick = async (
   status: string,
   delayMs = POLL_DELAY_MS,
   now = new Date(),
+  expectedSequence?: number,
 ): Promise<void> => {
   const db = getDatabase();
-  const dueAt = new Date(now.getTime() + delayMs).toISOString();
   await db.transaction(async (tx) => {
     const [parent] = await tx
       .select()
       .from(documentBatchJobs)
       .where(eq(documentBatchJobs.batchId, batchId))
       .for('update');
-    if (!parent || ['completed', 'partial', 'failed'].includes(parent.status)) return;
+    if (
+      !parent ||
+      parent.terminalAt ||
+      (expectedSequence !== undefined && parent.workerSequence !== expectedSequence) ||
+      ['completed', 'partial', 'failed'].includes(parent.status)
+    )
+      return;
     const sequence = parent.workerSequence + 1;
+    const dueAt = new Date(
+      Math.min(now.getTime() + delayMs, parent.recoveryDeadlineAt ? Date.parse(parent.recoveryDeadlineAt) : Infinity),
+    ).toISOString();
     await tx
       .update(documentBatchJobs)
       .set({ status, workerSequence: sequence, nextPollAt: dueAt, updatedAt: now.toISOString() })
@@ -270,6 +963,130 @@ const enqueueNextTick = async (
       })
       .onConflictDoNothing();
   });
+};
+
+// Serialize the sequence check with the state transition so stale ticks cannot schedule or fail a job.
+const recordRecoveryFailure = async (
+  batchId: string,
+  sequence: number,
+  kind: string,
+  error: unknown,
+  now: Date,
+  terminal = false,
+  recoveryStatus?: 'queued' | 'submission_unknown',
+): Promise<void> => {
+  const db = getDatabase();
+  await db.transaction(async (tx) => {
+    const [parent] = await tx
+      .select()
+      .from(documentBatchJobs)
+      .where(eq(documentBatchJobs.batchId, batchId))
+      .for('update');
+    if (
+      !parent ||
+      parent.terminalAt ||
+      parent.workerSequence !== sequence ||
+      ['completed', 'partial', 'failed'].includes(parent.status)
+    )
+      return;
+    const deadline = parent.recoveryDeadlineAt ?? new Date(now.getTime() + RECOVERY_WINDOW_MS).toISOString();
+    const count = parent.consecutiveFailureCount + 1;
+    const exhausted = terminal || now.getTime() >= Date.parse(deadline);
+    const stamp = now.toISOString();
+    if (exhausted) {
+      const terminalKind =
+        recoveryStatus === 'submission_unknown'
+          ? 'submission_unknown'
+          : ['provider_transient', 'provider_poll_transient', 'none'].includes(kind)
+            ? 'missing_result'
+            : kind;
+      await tx
+        .update(documentBatchItems)
+        .set({ status: 'failed', failureKind: terminalKind, errorSummary: safeSummary(error), updatedAt: stamp })
+        .where(
+          and(
+            eq(documentBatchItems.batchId, batchId),
+            inArray(documentBatchItems.status, [
+              'queued',
+              'submitting',
+              'submitted',
+              'processing',
+              'apply_pending',
+              'submission_unknown',
+            ]),
+          ),
+        );
+      const items = await tx.select().from(documentBatchItems).where(eq(documentBatchItems.batchId, batchId));
+      const status = items.some((item) => item.status === 'completed') ? 'partial' : 'failed';
+      await tx
+        .update(documentBatchJobs)
+        .set({
+          status,
+          failureKind: terminalKind,
+          retryDisposition: 'none',
+          errorSummary: safeSummary(error),
+          consecutiveFailureCount: count,
+          recoveryDeadlineAt: deadline,
+          nextPollAt: null,
+          terminalAt: stamp,
+          updatedAt: stamp,
+        })
+        .where(eq(documentBatchJobs.batchId, batchId));
+      return;
+    }
+    const delay = Math.min(MAX_RETRY_DELAY_MS, POLL_DELAY_MS * 2 ** Math.min(count - 1, 16));
+    const next = Math.min(now.getTime() + delay, Date.parse(deadline));
+    const nextSequence = sequence + 1;
+    await tx
+      .update(documentBatchJobs)
+      .set({
+        status: recoveryStatus ?? (kind === 'storage_retryable' ? 'applying' : 'processing'),
+        failureKind: kind,
+        errorSummary: safeSummary(error),
+        consecutiveFailureCount: count,
+        recoveryDeadlineAt: deadline,
+        workerSequence: nextSequence,
+        nextPollAt: new Date(next).toISOString(),
+        updatedAt: stamp,
+      })
+      .where(eq(documentBatchJobs.batchId, batchId));
+    await tx
+      .insert(backgroundJobs)
+      .values({
+        jobId: tickJobId({ batchId, sequence: nextSequence }),
+        kind: JOB_KIND,
+        input: { batchId, sequence: nextSequence },
+        status: 'queued',
+        createdAt: stamp,
+        updatedAt: stamp,
+      })
+      .onConflictDoNothing();
+  });
+};
+
+const currentSequence = async (batchId: string, sequence: number): Promise<boolean> => {
+  const row = await getDatabase().query.documentBatchJobs.findFirst({ where: eq(documentBatchJobs.batchId, batchId) });
+  return (
+    !!row &&
+    !row.terminalAt &&
+    row.workerSequence === sequence &&
+    !['completed', 'partial', 'failed'].includes(row.status)
+  );
+};
+
+const pollFailureKind = (error: unknown): string => {
+  if (error instanceof ProviderEvidencePersistenceError) return 'evidence_persistence';
+  if (error instanceof ApiKeyError || (error instanceof ProviderHttpError && [401, 403].includes(error.status)))
+    return 'provider_auth';
+  if (error instanceof UnsupportedBatchModelError) return 'provider_poll_terminal';
+  if (
+    error instanceof ProviderHttpError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    ![408, 429].includes(error.status)
+  )
+    return 'provider_poll_terminal';
+  return 'provider_poll_transient';
 };
 
 const failItem = async (
@@ -293,9 +1110,67 @@ const failItem = async (
     .where(eq(documentBatchItems.itemId, itemId));
 };
 
-const finishBatch = async (batchId: string): Promise<void> => {
+const retryPendingResultApplications = async (
+  batchId: string,
+  items: (typeof documentBatchItems.$inferSelect)[],
+  persistResult: typeof applyResult,
+  sequence: number,
+  afterItemApplied?: () => Promise<void>,
+): Promise<boolean> => {
+  let stillPending = false;
+  for (const item of items.filter((candidate) => candidate.status === 'apply_pending')) {
+    if (!(await currentSequence(batchId, sequence))) return true;
+    if (!item.rawOutput) {
+      await failItem(
+        item.itemId,
+        item.providerResult,
+        item.rawOutput,
+        'Stored provider output is missing.',
+        'missing_result',
+      );
+      continue;
+    }
+    try {
+      await persistResult(batchId, item.itemId, item.rawOutput, item.providerResult);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        await failItem(item.itemId, item.providerResult, item.rawOutput, safeSummary(error), 'source_stale');
+      } else if (error instanceof InvalidDocumentOutputError) {
+        await failItem(item.itemId, item.providerResult, item.rawOutput, safeSummary(error), 'invalid_output');
+      } else if (error instanceof RetryableDocumentPersistenceError) {
+        await getDatabase()
+          .update(documentBatchItems)
+          .set({
+            errorSummary: safeSummary(error),
+            failureKind: 'storage_retryable',
+            updatedAt: new Date().toISOString(),
+          })
+          .where(eq(documentBatchItems.itemId, item.itemId));
+        stillPending = true;
+      } else {
+        await failItem(item.itemId, item.providerResult, item.rawOutput, safeSummary(error), 'invalid_output');
+      }
+    }
+    if (afterItemApplied) await afterItemApplied();
+  }
+  return stillPending;
+};
+
+const finishBatch = async (batchId: string, sequence: number): Promise<void> => {
   const db = getDatabase();
   await db.transaction(async (tx) => {
+    const [parent] = await tx
+      .select()
+      .from(documentBatchJobs)
+      .where(eq(documentBatchJobs.batchId, batchId))
+      .for('update');
+    if (
+      !parent ||
+      parent.terminalAt ||
+      parent.workerSequence !== sequence ||
+      ['completed', 'partial', 'failed'].includes(parent.status)
+    )
+      return;
     const items = await tx.select().from(documentBatchItems).where(eq(documentBatchItems.batchId, batchId));
     const successes = items.filter((item) => item.status === 'completed').length;
     const failures = items.filter((item) => item.status === 'failed').length;
@@ -320,43 +1195,155 @@ const applyTerminalResults = async (
   parent: typeof documentBatchJobs.$inferSelect,
   items: (typeof documentBatchItems.$inferSelect)[],
   polled: { status: string; results?: unknown[]; error?: unknown; raw?: unknown },
+  persistResult: typeof applyResult,
+  sequence: number,
+  now: () => Date,
+  afterStaging?: () => Promise<void>,
+  afterItemApplied?: () => Promise<void>,
 ): Promise<void> => {
   const terminal = terminalStatus(polled.status);
   if (!terminal) return;
   const results = normalizeDocumentBatchResults(parent.provider, polled.results, parent.platform);
-  for (const item of items) {
-    const result = results.get(item.itemId);
-    if (!result || !result.text || result.error) {
-      const reason = result?.error
-        ? `Provider item failed: ${result.error}`
-        : 'Provider result did not include this document item.';
-      const failureKind =
-        result?.failureKind === 'provider_terminal'
-          ? 'provider_terminal'
-          : result?.failureKind === 'invalid_output'
-            ? 'invalid_output'
-            : terminal !== 'completed'
-              ? 'provider_terminal'
-              : 'missing_result';
-      await failItem(item.itemId, result?.raw ?? polled.raw ?? null, result?.text ?? null, reason, failureKind);
-      continue;
+  const staged = await getDatabase().transaction(async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(documentBatchJobs)
+      .where(eq(documentBatchJobs.batchId, batchId))
+      .for('update');
+    if (
+      !current ||
+      current.terminalAt ||
+      current.workerSequence !== sequence ||
+      ['completed', 'partial', 'failed'].includes(current.status)
+    )
+      return false;
+    const storedItems = await tx
+      .select()
+      .from(documentBatchItems)
+      .where(eq(documentBatchItems.batchId, batchId))
+      .for('update');
+    const stamp = now().toISOString();
+    for (const item of storedItems) {
+      if (['completed', 'failed', 'apply_pending'].includes(item.status)) continue;
+      const result = results.get(item.itemId);
+      if (!result || !result.text || result.error) {
+        const reason = result?.error ? 'Provider item failed.' : 'Provider result did not include this document item.';
+        const failureKind =
+          result?.failureKind === 'provider_terminal'
+            ? 'provider_terminal'
+            : result?.failureKind === 'invalid_output'
+              ? 'invalid_output'
+              : terminal !== 'completed'
+                ? 'provider_terminal'
+                : 'missing_result';
+        await tx
+          .update(documentBatchItems)
+          .set({
+            status: 'failed',
+            providerResult: (result?.raw ?? polled.raw ?? null) as any,
+            rawOutput: result?.text ?? null,
+            errorSummary: reason,
+            failureKind,
+            updatedAt: stamp,
+          })
+          .where(eq(documentBatchItems.itemId, item.itemId));
+      } else {
+        await tx
+          .update(documentBatchItems)
+          .set({
+            status: 'apply_pending',
+            providerResult: result.raw as any,
+            rawOutput: result.text,
+            errorSummary: null,
+            failureKind: 'none',
+            updatedAt: stamp,
+          })
+          .where(eq(documentBatchItems.itemId, item.itemId));
+      }
     }
-    try {
-      await applyResult(batchId, item.itemId, result.text);
-    } catch (error) {
-      const failureKind = error instanceof ApiError && error.status === 409 ? 'source_stale' : 'invalid_output';
-      await failItem(item.itemId, result.raw, result.text, safeSummary(error), failureKind);
-    }
-  }
-  await finishBatch(batchId);
+    await tx
+      .update(documentBatchJobs)
+      .set({ status: 'applying', updatedAt: stamp })
+      .where(eq(documentBatchJobs.batchId, batchId));
+    return true;
+  });
+  if (!staged) return;
+  if (afterStaging) await afterStaging();
+  const stagedItems = await getDatabase()
+    .select()
+    .from(documentBatchItems)
+    .where(eq(documentBatchItems.batchId, batchId));
+  stagedItems.sort((a, b) => a.itemId.localeCompare(b.itemId));
+  const pending = await retryPendingResultApplications(batchId, stagedItems, persistResult, sequence, afterItemApplied);
+  if (pending)
+    await recordRecoveryFailure(
+      batchId,
+      sequence,
+      'storage_retryable',
+      new Error('Document result persistence failed.'),
+      now(),
+    );
+  else await finishBatch(batchId, sequence);
 };
+
+const transitionSubmission = async (
+  batchId: string,
+  sequence: number | undefined,
+  expectedStatus: 'queued' | 'submitting' | 'submission_unknown',
+  parentValues: Partial<typeof documentBatchJobs.$inferInsert>,
+  itemValues: Partial<typeof documentBatchItems.$inferInsert>,
+  cutoff?: Date,
+): Promise<boolean> =>
+  getDatabase().transaction(async (tx) => {
+    const [parent] = await tx
+      .update(documentBatchJobs)
+      .set(parentValues)
+      .where(
+        and(
+          eq(documentBatchJobs.batchId, batchId),
+          eq(documentBatchJobs.status, expectedStatus),
+          sequence === undefined ? undefined : eq(documentBatchJobs.workerSequence, sequence),
+          isNull(documentBatchJobs.terminalAt),
+          isNull(documentBatchJobs.externalBatchId),
+          cutoff
+            ? sql`coalesce(${documentBatchJobs.submitIntentAt}, ${documentBatchJobs.createdAt}) <= ${cutoff.toISOString()}::timestamptz`
+            : undefined,
+        ),
+      )
+      .returning({ batchId: documentBatchJobs.batchId });
+    if (!parent) return false;
+    await tx
+      .update(documentBatchItems)
+      .set(itemValues)
+      .where(
+        and(
+          eq(documentBatchItems.batchId, batchId),
+          inArray(documentBatchItems.status, [
+            'queued',
+            'submitting',
+            'submitted',
+            'processing',
+            'apply_pending',
+            'submission_unknown',
+          ]),
+        ),
+      );
+    return true;
+  });
 
 const reconcileSubmission = async (
   batchId: string,
   itemIds: string[],
   createdAt: string,
   provider: Awaited<ReturnType<typeof llmService.createDocumentBatchClient>>,
-  deps: Required<Pick<DocumentBatchWorkerDependencies, 'withEvidence' | 'recordRequest' | 'recordResponse' | 'now'>>,
+  parentInfo: typeof documentBatchJobs.$inferSelect,
+  sequence: number,
+  deps: Required<
+    Pick<
+      DocumentBatchWorkerDependencies,
+      'withEvidence' | 'withWireEvidence' | 'recordRequest' | 'recordResponse' | 'now'
+    >
+  >,
 ): Promise<{
   outcome: 'matched' | 'pending' | 'unresolved';
   completed?: { status: 'completed'; results?: unknown[]; error?: unknown; raw?: unknown };
@@ -372,7 +1359,16 @@ const reconcileSubmission = async (
         createdAt,
       });
       try {
-        const result = await provider.reconcile!(batchId, itemIds, createdAt);
+        const result = await deps.withWireEvidence(
+          {
+            batchId,
+            provider: parentInfo.provider,
+            platform: parentInfo.platform,
+            model: parentInfo.model,
+            purpose: 'reconcile',
+          },
+          () => provider.reconcile!(batchId, itemIds, createdAt),
+        );
         await deps.recordResponse(
           {
             operation: 'reconcile-submission',
@@ -383,6 +1379,7 @@ const reconcileSubmission = async (
         );
         return result;
       } catch (error) {
+        if (error instanceof ProviderEvidencePersistenceError) throw error;
         await deps.recordResponse(
           {
             operation: 'reconcile-submission',
@@ -402,24 +1399,69 @@ const reconcileSubmission = async (
   );
   if (!reconciled || !reconciled.externalId || reconciled.status === 'pending' || reconciled.status === 'unresolved')
     return { outcome: reconciled?.status ?? 'unresolved' };
+  if (!(await currentSequence(batchId, sequence))) return { outcome: 'unresolved' };
   const now = deps.now().toISOString();
-  await getDatabase()
-    .update(documentBatchJobs)
-    .set({
+  const matched = await transitionSubmission(
+    batchId,
+    sequence,
+    'submission_unknown',
+    {
       externalBatchId: reconciled.externalId,
+      consecutiveFailureCount: 0,
       status: 'submitted',
       errorSummary: null,
-      terminalAt: null,
+      failureKind: 'none',
+      retryDisposition: 'none',
       nextPollAt: null,
       updatedAt: now,
-    })
-    .where(eq(documentBatchJobs.batchId, batchId));
+    },
+    { status: 'submitted', failureKind: 'none', errorSummary: null, updatedAt: now },
+  );
+  if (!matched) return { outcome: 'unresolved' };
   return {
     outcome: 'matched',
     completed: Array.isArray(reconciled.results)
       ? { status: 'completed', results: reconciled.results, raw: reconciled.raw }
       : undefined,
   };
+};
+
+const markAbandonedDocumentBatchSubmissionUnknownUnlocked = async (
+  batchId: string,
+  sequence?: number,
+  cutoff?: Date,
+): Promise<boolean> => {
+  const timestamp = new Date().toISOString();
+  return transitionSubmission(
+    batchId,
+    sequence,
+    'submitting',
+    {
+      status: 'submission_unknown',
+      retryDisposition: 'none',
+      failureKind: 'submission_unknown',
+      nextPollAt: timestamp,
+      errorSummary: 'Provider submission outcome is unknown; automatic resubmission is disabled.',
+      updatedAt: timestamp,
+    },
+    {
+      status: 'submission_unknown',
+      failureKind: 'submission_unknown',
+      errorSummary: 'Provider submission outcome is unknown; automatic resubmission is disabled.',
+      updatedAt: timestamp,
+    },
+    cutoff,
+  );
+};
+
+export const markAbandonedDocumentBatchSubmissionUnknown = async (
+  batchId: string,
+  sequence?: number,
+  cutoff?: Date,
+): Promise<void> => {
+  await tryWithDatabaseJobLock(`document-batch-submit:${batchId}`, () =>
+    markAbandonedDocumentBatchSubmissionUnknownUnlocked(batchId, sequence, cutoff),
+  );
 };
 
 export const runDocumentBatchWorkerTick = async (
@@ -431,161 +1473,466 @@ export const runDocumentBatchWorkerTick = async (
       overrides.providerFactory ??
       ((model: AiModelInfo, userId: string) => llmService.createDocumentBatchClient(model, userId)),
     now: overrides.now ?? (() => new Date()),
-    withEvidence: overrides.withEvidence ?? withProviderEvidence,
-    recordRequest: overrides.recordRequest ?? recordProviderRequest,
-    recordResponse: overrides.recordResponse ?? recordProviderResponse,
+    withEvidence: overrides.withEvidence ?? (async (_context, task) => task()),
+    withWireEvidence: overrides.withWireEvidence ?? withDocumentBatchWireEvidence,
+    hasIncompleteWireEvidence: overrides.hasIncompleteWireEvidence ?? hasIncompleteDocumentBatchWireEvidence,
+    recordRequest: overrides.recordRequest ?? (async () => undefined),
+    recordResponse: overrides.recordResponse ?? (async () => undefined),
+    applyResult: overrides.applyResult ?? applyResult,
+    afterStaging: overrides.afterStaging,
+    afterItemApplied: overrides.afterItemApplied,
+    persistSubmission:
+      overrides.persistSubmission ??
+      (async (targetBatchId: string, externalId: string) => {
+        await transitionSubmission(
+          targetBatchId,
+          sequence,
+          'submitting',
+          {
+            externalBatchId: externalId,
+            status: 'submitted',
+            retryDisposition: 'none',
+            failureKind: 'none',
+            errorSummary: null,
+            updatedAt: deps.now().toISOString(),
+          },
+          { status: 'submitted', failureKind: 'none', errorSummary: null, updatedAt: deps.now().toISOString() },
+        );
+      }),
   };
   const db = getDatabase();
-  const parent = await db.query.documentBatchJobs.findFirst({ where: eq(documentBatchJobs.batchId, batchId) });
+  let parent = await db.query.documentBatchJobs.findFirst({ where: eq(documentBatchJobs.batchId, batchId) });
   if (!parent || parent.workerSequence !== sequence || ['completed', 'partial', 'failed'].includes(parent.status))
     return;
+  if (!parent.recoveryDeadlineAt) {
+    const [initialized] = await db
+      .update(documentBatchJobs)
+      .set({ recoveryDeadlineAt: new Date(deps.now().getTime() + RECOVERY_WINDOW_MS).toISOString() })
+      .where(
+        and(
+          eq(documentBatchJobs.batchId, batchId),
+          eq(documentBatchJobs.workerSequence, sequence),
+          isNull(documentBatchJobs.recoveryDeadlineAt),
+        ),
+      )
+      .returning();
+    parent =
+      initialized ?? (await db.query.documentBatchJobs.findFirst({ where: eq(documentBatchJobs.batchId, batchId) }));
+    if (!parent || parent.workerSequence !== sequence) return;
+  }
   const items = await db.select().from(documentBatchItems).where(eq(documentBatchItems.batchId, batchId));
   items.sort((left, right) => left.itemId.localeCompare(right.itemId));
   if (items.length === 0) return;
+  const allSettled = items.every((item) => ['completed', 'failed'].includes(item.status));
+  if (parent.status === 'applying' && allSettled) {
+    await finishBatch(batchId, sequence);
+    return;
+  }
+  const hasUnstaged = items.some((item) => !['completed', 'failed', 'apply_pending'].includes(item.status));
+  if ((parent.status === 'applying' || items.some((item) => item.status === 'apply_pending')) && !hasUnstaged) {
+    if (parent.recoveryDeadlineAt && deps.now().getTime() >= Date.parse(parent.recoveryDeadlineAt)) {
+      await recordRecoveryFailure(
+        batchId,
+        sequence,
+        'storage_retryable',
+        new Error('Document result recovery deadline exceeded.'),
+        deps.now(),
+        true,
+      );
+      return;
+    }
+    if (!(await currentSequence(batchId, sequence))) return;
+    const stillPending = await retryPendingResultApplications(
+      batchId,
+      items,
+      deps.applyResult,
+      sequence,
+      deps.afterItemApplied,
+    );
+    if (stillPending)
+      await recordRecoveryFailure(
+        batchId,
+        sequence,
+        'storage_retryable',
+        new Error('Document result persistence failed.'),
+        deps.now(),
+      );
+    else await finishBatch(batchId, sequence);
+    return;
+  }
+  if (parent.recoveryDeadlineAt && deps.now().getTime() >= Date.parse(parent.recoveryDeadlineAt)) {
+    await recordRecoveryFailure(
+      batchId,
+      sequence,
+      parent.failureKind,
+      new Error('Provider recovery deadline exceeded.'),
+      deps.now(),
+      true,
+      ['submitting', 'submission_unknown'].includes(parent.status) ? 'submission_unknown' : undefined,
+    );
+    return;
+  }
+  if (!(await currentSequence(batchId, sequence))) return;
+  try {
+    if (await deps.hasIncompleteWireEvidence(batchId))
+      throw new ProviderEvidencePersistenceError('Incomplete batch wire evidence requires review.');
+  } catch (error) {
+    await recordRecoveryFailure(
+      batchId,
+      sequence,
+      'evidence_persistence',
+      error,
+      deps.now(),
+      true,
+      ['submitting', 'submission_unknown'].includes(parent.status) ? 'submission_unknown' : undefined,
+    );
+    return;
+  }
+  const wireContext = (purpose: string) => ({
+    batchId,
+    provider: parent!.provider,
+    platform: parent!.platform,
+    model: parent!.model,
+    purpose,
+  });
   const modelInfo = parent.modelSnapshot as AiModelInfo;
-  const provider = await deps.providerFactory(modelInfo, parent.userId);
+  let provider: Awaited<ReturnType<typeof deps.providerFactory>>;
+  try {
+    provider = await deps.providerFactory(modelInfo, parent.userId);
+  } catch (error) {
+    const kind = pollFailureKind(error);
+    await recordRecoveryFailure(
+      batchId,
+      sequence,
+      kind,
+      error,
+      deps.now(),
+      kind === 'evidence_persistence' || kind === 'provider_poll_terminal',
+      parent.status === 'queued'
+        ? 'queued'
+        : ['submitting', 'submission_unknown'].includes(parent.status)
+          ? 'submission_unknown'
+          : undefined,
+    );
+    return;
+  }
   const requests = items.map(
     (item): DocumentBatchRequest => ({
       itemId: item.itemId,
       messages: item.promptSnapshot as DocumentBatchRequest['messages'],
       schema: item.schemaSnapshot as Record<string, unknown>,
-      temperature: Number((item.inputSnapshot as any).temperature ?? modelInfo.temperature ?? 0.85),
-      maxTokens: Number(modelInfo.maxTokens ?? 8192),
+      temperature:
+        modelInfo.temperature === undefined
+          ? undefined
+          : ((item.inputSnapshot as any).temperature ?? modelInfo.temperature),
+      maxTokens: Number((item.inputSnapshot as any).documentPart?.outputTokenBudget ?? modelInfo.maxTokens ?? 8192),
     }),
   );
   let externalId = parent.externalBatchId ?? undefined;
 
   if (!externalId && parent.status === 'queued') {
-    const now = deps.now().toISOString();
-    const claimed = await db
-      .update(documentBatchJobs)
-      .set({ status: 'submitting', submitIntentAt: now, updatedAt: now })
-      .where(
-        and(
-          eq(documentBatchJobs.batchId, batchId),
-          eq(documentBatchJobs.status, 'queued'),
-          eq(documentBatchJobs.workerSequence, sequence),
-        ),
-      )
-      .returning({ batchId: documentBatchJobs.batchId });
-    if (!claimed.length) return;
-    try {
-      const submitted = await deps.withEvidence(
-        { path: evidencePath, runId: batchId, purpose: 'document-generation-batch-submit' },
-        async () => {
-          const evidenceCallId = await deps.recordRequest({
-            userId: parent.userId,
-            provider: parent.provider,
-            model: parent.model,
-            requests,
-          });
-          try {
-            const result = await provider.submit(batchId, requests);
-            await deps.recordResponse(
-              {
-                userId: parent.userId,
-                provider: parent.provider,
-                model: parent.model,
-                rawResponse: result.raw,
-                externalBatchId: result.externalId,
-              },
-              evidenceCallId,
-            );
-            return result;
-          } catch (error) {
-            await deps.recordResponse(
-              {
-                userId: parent.userId,
-                provider: parent.provider,
-                model: parent.model,
-                rejected: true,
-                rawFailure: evidenceFailure(error),
-              },
-              evidenceCallId,
-            );
-            throw error;
-          }
-        },
-      );
-      externalId = submitted.externalId;
-      await db
+    return withDatabaseJobLock(`document-batch-submit:${batchId}`, async () => {
+      const current = await db.query.documentBatchJobs.findFirst({ where: eq(documentBatchJobs.batchId, batchId) });
+      if (!current || current.status !== 'queued' || current.workerSequence !== sequence) return;
+      for (const item of items) {
+        const snapshot = item.inputSnapshot as {
+          passages?: Passage[];
+          originalDocument?: DocumentInfo;
+          expectedRevision?: number;
+          characterId?: string;
+        };
+        if (!snapshot.passages?.length) continue;
+        const session = await db.query.sessions.findFirst({
+          where: and(
+            eq(sessions.sessionId, parent.sessionId),
+            eq(sessions.userId, parent.userId),
+            eq(sessions.status, 'active'),
+          ),
+        });
+        const target = item.originalDocumentId
+          ? await db.query.documents.findFirst({
+              where: and(
+                eq(documents.documentId, item.originalDocumentId),
+                eq(documents.userId, parent.userId),
+                eq(documents.sessionId, parent.sessionId),
+                eq(documents.characterId, snapshot.characterId!),
+                eq(documents.status, 'draft'),
+              ),
+            })
+          : undefined;
+        const document = target && toAuthoritativeDocumentInfo(target);
+        if (
+          !session ||
+          session.characterId !== snapshot.characterId ||
+          !document ||
+          !snapshot.originalDocument ||
+          document.revision !== item.originalRevision ||
+          document.revision !== snapshot.expectedRevision ||
+          document.body !== snapshot.originalDocument.body ||
+          snapshot.passages.some(
+            (p) =>
+              p.start < 0 ||
+              p.end <= p.start ||
+              p.end > document.body.length ||
+              document.body.slice(p.start, p.end) !== p.text,
+          )
+        ) {
+          const now = deps.now().toISOString();
+          await transitionSubmission(
+            batchId,
+            sequence,
+            'queued',
+            {
+              status: 'failed',
+              failureKind: 'source_stale',
+              retryDisposition: 'none',
+              errorSummary: SOURCE_EDIT_CONFLICT,
+              terminalAt: now,
+              nextPollAt: null,
+              updatedAt: now,
+            },
+            { status: 'failed', failureKind: 'source_stale', errorSummary: SOURCE_EDIT_CONFLICT, updatedAt: now },
+          );
+          return;
+        }
+      }
+      try {
+        await deps.withEvidence(
+          { path: evidencePath, runId: batchId, purpose: 'document-generation-batch-preflight' },
+          async () => {
+            const call = await deps.recordRequest({
+              operation: 'preflight',
+              provider: parent!.provider,
+              model: parent!.model,
+            });
+            try {
+              await deps.withWireEvidence(wireContext('preflight'), () => provider.preflight());
+              await deps.recordResponse({ operation: 'preflight', status: 'completed' }, call);
+            } catch (error) {
+              if (error instanceof ProviderEvidencePersistenceError) throw error;
+              await deps.recordResponse(
+                { operation: 'preflight', rejected: true, rawFailure: evidenceFailure(error) },
+                call,
+              );
+              throw error;
+            }
+          },
+        );
+      } catch (error) {
+        const kind = pollFailureKind(error);
+        await recordRecoveryFailure(
+          batchId,
+          sequence,
+          kind,
+          error,
+          deps.now(),
+          kind === 'evidence_persistence' || kind === 'provider_poll_terminal',
+          'queued',
+        );
+        return;
+      }
+      if (!(await currentSequence(batchId, sequence))) return;
+      const now = deps.now().toISOString();
+      const claimed = await db
         .update(documentBatchJobs)
         .set({
-          externalBatchId: externalId,
-          status: 'submitted',
-          retryDisposition: 'none',
-          terminalAt: null,
-          updatedAt: new Date().toISOString(),
+          status: 'submitting',
+          submitIntentAt: now,
+          consecutiveFailureCount: 0,
+          failureKind: 'none',
+          errorSummary: null,
+          updatedAt: now,
         })
-        .where(eq(documentBatchJobs.batchId, batchId));
-    } catch (error) {
-      const knownReject = error instanceof ProviderHttpError && error.definiteRejection;
-      const timestamp = deps.now().toISOString();
-      const status = knownReject ? 'failed' : 'submission_unknown';
-      await db
-        .update(documentBatchJobs)
-        .set({
-          status,
-          retryDisposition: 'none',
-          errorSummary: safeSummary(error),
-          failureKind: knownReject ? 'provider_rejected' : 'submission_unknown',
-          terminalAt: knownReject ? timestamp : null,
-          nextPollAt: null,
-          updatedAt: timestamp,
-        })
-        .where(eq(documentBatchJobs.batchId, batchId));
-      for (const item of items)
-        await db
-          .update(documentBatchItems)
-          .set({
+        .where(
+          and(
+            eq(documentBatchJobs.batchId, batchId),
+            eq(documentBatchJobs.status, 'queued'),
+            eq(documentBatchJobs.workerSequence, sequence),
+            isNull(documentBatchJobs.terminalAt),
+            isNull(documentBatchJobs.externalBatchId),
+          ),
+        )
+        .returning({ batchId: documentBatchJobs.batchId });
+      if (!claimed.length) return;
+      try {
+        const submitted = await deps.withEvidence(
+          { path: evidencePath, runId: batchId, purpose: 'document-generation-batch-submit' },
+          async () => {
+            const evidenceCallId = await deps.recordRequest({
+              userId: parent.userId,
+              provider: parent.provider,
+              model: parent.model,
+              requests,
+            });
+            try {
+              const result = await deps.withWireEvidence(wireContext('submit'), () =>
+                provider.submit(batchId, requests),
+              );
+              await deps.recordResponse(
+                {
+                  userId: parent.userId,
+                  provider: parent.provider,
+                  model: parent.model,
+                  rawResponse: result.raw,
+                  externalBatchId: result.externalId,
+                },
+                evidenceCallId,
+              );
+              return result;
+            } catch (error) {
+              if (error instanceof ProviderEvidencePersistenceError) throw error;
+              await deps.recordResponse(
+                {
+                  userId: parent.userId,
+                  provider: parent.provider,
+                  model: parent.model,
+                  rejected: true,
+                  rawFailure: evidenceFailure(error),
+                },
+                evidenceCallId,
+              );
+              throw error;
+            }
+          },
+        );
+        externalId = submitted.externalId;
+        await deps.persistSubmission(batchId, externalId);
+      } catch (error) {
+        const evidenceFailureKind = error instanceof ProviderEvidencePersistenceError;
+        const authFailure =
+          error instanceof ApiKeyError || (error instanceof ProviderHttpError && [401, 403].includes(error.status));
+        const knownReject = error instanceof ProviderHttpError && error.definiteRejection && error.status !== 408;
+        const terminalFailure = knownReject || authFailure || evidenceFailureKind;
+        const classification = evidenceFailureKind
+          ? 'submission_unknown'
+          : authFailure
+            ? 'provider_auth'
+            : knownReject
+              ? 'provider_rejected'
+              : 'submission_unknown';
+        const timestamp = deps.now().toISOString();
+        const status = terminalFailure ? 'failed' : 'submission_unknown';
+        const transitioned = await transitionSubmission(
+          batchId,
+          sequence,
+          'submitting',
+          {
             status,
+            retryDisposition: 'none',
             errorSummary: safeSummary(error),
-            failureKind: knownReject ? 'provider_rejected' : 'submission_unknown',
+            failureKind: classification,
+            terminalAt: terminalFailure ? timestamp : null,
+            nextPollAt: null,
             updatedAt: timestamp,
-          })
-          .where(eq(documentBatchItems.itemId, item.itemId));
+          },
+          { status, errorSummary: safeSummary(error), failureKind: classification, updatedAt: timestamp },
+        );
+        if (!transitioned) return;
+        if (!terminalFailure)
+          await recordRecoveryFailure(
+            batchId,
+            sequence,
+            'submission_unknown',
+            error,
+            deps.now(),
+            false,
+            'submission_unknown',
+          );
+        return;
+      }
+      const attached = await db.query.documentBatchJobs.findFirst({ where: eq(documentBatchJobs.batchId, batchId) });
+      if (
+        attached?.status === 'submitted' &&
+        attached.workerSequence === sequence &&
+        !attached.terminalAt &&
+        attached.externalBatchId === externalId
+      )
+        await enqueueNextTick(batchId, 'submitted', POLL_DELAY_MS, deps.now(), sequence);
       return;
-    }
-    await enqueueNextTick(batchId, 'submitted', POLL_DELAY_MS, deps.now());
-    return;
+    });
   }
 
   if (!externalId && ['submitting', 'submission_unknown'].includes(parent.status)) {
     if (parent.status === 'submitting') {
-      const timestamp = deps.now().toISOString();
-      await db
-        .update(documentBatchJobs)
-        .set({
-          status: 'submission_unknown',
-          failureKind: 'submission_unknown',
-          errorSummary: 'Submission result is unknown; automatic resubmission is disabled.',
-          updatedAt: timestamp,
-        })
-        .where(eq(documentBatchJobs.batchId, batchId));
-      await db
-        .update(documentBatchItems)
-        .set({ status: 'submission_unknown', updatedAt: timestamp })
-        .where(eq(documentBatchItems.batchId, batchId));
+      const transitioned = await tryWithDatabaseJobLock(`document-batch-submit:${batchId}`, async () => {
+        const current = await db.query.documentBatchJobs.findFirst({
+          where: eq(documentBatchJobs.batchId, batchId),
+        });
+        if (!current || current.terminalAt || current.workerSequence !== sequence) return false;
+        if (
+          current.externalBatchId ||
+          ['submitted', 'processing', 'completed', 'partial', 'failed'].includes(current.status)
+        )
+          return false;
+        if (current.status === 'submission_unknown') return true;
+        if (current.status !== 'submitting') return false;
+        return markAbandonedDocumentBatchSubmissionUnknownUnlocked(batchId, sequence);
+      });
+      if (!transitioned) return;
     }
     const reconciliation = await reconcileSubmission(
       batchId,
       items.map((item) => item.itemId),
       parent.submitIntentAt ?? parent.createdAt,
       provider,
+      parent,
+      sequence,
       deps,
-    ).catch((error) => {
+    ).catch(async (error) => {
       flowLogger.warn('documentBatchService', 'batch.reconcile.failed', { batchId, error: safeSummary(error) });
-      return { outcome: 'unresolved' as const };
+      const kind = pollFailureKind(error);
+      await recordRecoveryFailure(
+        batchId,
+        sequence,
+        kind,
+        error,
+        deps.now(),
+        kind === 'evidence_persistence' || kind === 'provider_poll_terminal',
+        'submission_unknown',
+      );
+      return undefined;
     });
+    if (!reconciliation) return;
     if (reconciliation.outcome === 'matched' && reconciliation.completed) {
-      await applyTerminalResults(batchId, parent, items, reconciliation.completed);
-    } else if (reconciliation.outcome === 'matched') await enqueueNextTick(batchId, 'submitted', 0, deps.now());
-    else if (reconciliation.outcome === 'pending')
-      await enqueueNextTick(batchId, 'submission_unknown', POLL_DELAY_MS, deps.now());
+      await applyTerminalResults(
+        batchId,
+        parent,
+        items,
+        reconciliation.completed,
+        deps.applyResult,
+        sequence,
+        deps.now,
+        deps.afterStaging,
+        deps.afterItemApplied,
+      );
+    } else if (reconciliation.outcome === 'matched')
+      await enqueueNextTick(batchId, 'submitted', 0, deps.now(), sequence);
+    else
+      await recordRecoveryFailure(
+        batchId,
+        sequence,
+        'submission_unknown',
+        new Error(`Reconciliation ${reconciliation.outcome}.`),
+        deps.now(),
+        false,
+        'submission_unknown',
+      );
     return;
   }
 
   if (!externalId) return;
+  if (parent.recoveryDeadlineAt && deps.now().getTime() >= Date.parse(parent.recoveryDeadlineAt)) {
+    await recordRecoveryFailure(
+      batchId,
+      sequence,
+      parent.failureKind,
+      new Error('Provider recovery deadline exceeded.'),
+      deps.now(),
+      true,
+    );
+    return;
+  }
+  if (!(await currentSequence(batchId, sequence))) return;
   let polled: Awaited<ReturnType<typeof provider.retrieve>>;
   try {
     polled = await deps.withEvidence(
@@ -597,7 +1944,9 @@ export const runDocumentBatchWorkerTick = async (
           externalBatchId: externalId,
         });
         try {
-          const result = await provider.retrieve(externalId!, requests);
+          const result = await deps.withWireEvidence(wireContext('poll'), () =>
+            provider.retrieve(externalId!, requests),
+          );
           await deps.recordResponse(
             {
               provider: parent.provider,
@@ -611,6 +1960,7 @@ export const runDocumentBatchWorkerTick = async (
           );
           return result;
         } catch (error) {
+          if (error instanceof ProviderEvidencePersistenceError) throw error;
           await deps.recordResponse(
             { provider: parent.provider, model: parent.model, rejected: true, rawFailure: evidenceFailure(error) },
             evidenceCallId,
@@ -621,14 +1971,37 @@ export const runDocumentBatchWorkerTick = async (
     );
   } catch (error) {
     flowLogger.warn('documentBatchService', 'batch.poll.failed', { batchId, error: safeSummary(error) });
-    await enqueueNextTick(batchId, 'processing', POLL_DELAY_MS, deps.now());
+    const kind = pollFailureKind(error);
+    await recordRecoveryFailure(
+      batchId,
+      sequence,
+      kind,
+      error,
+      deps.now(),
+      kind === 'evidence_persistence' || kind === 'provider_poll_terminal',
+    );
     return;
   }
+  if (!(await currentSequence(batchId, sequence))) return;
+  await db
+    .update(documentBatchJobs)
+    .set({ consecutiveFailureCount: 0, failureKind: 'none', errorSummary: null })
+    .where(and(eq(documentBatchJobs.batchId, batchId), eq(documentBatchJobs.workerSequence, sequence)));
   if (!terminalStatus(polled.status)) {
-    await enqueueNextTick(batchId, 'processing', POLL_DELAY_MS, deps.now());
+    await enqueueNextTick(batchId, 'processing', POLL_DELAY_MS, deps.now(), sequence);
     return;
   }
-  await applyTerminalResults(batchId, parent, items, polled);
+  await applyTerminalResults(
+    batchId,
+    parent,
+    items,
+    polled,
+    deps.applyResult,
+    sequence,
+    deps.now,
+    deps.afterStaging,
+    deps.afterItemApplied,
+  );
 };
 
 const queue = new DurableBackgroundQueue<DocumentBatchTick, void>(
@@ -638,61 +2011,175 @@ const queue = new DurableBackgroundQueue<DocumentBatchTick, void>(
     const parent = await getDatabase().query.documentBatchJobs.findFirst({
       where: eq(documentBatchJobs.batchId, tick.batchId),
     });
-    if (!parent || parent.workerSequence !== tick.sequence) return;
+    if (
+      !parent ||
+      parent.terminalAt ||
+      parent.workerSequence !== tick.sequence ||
+      !['queued', 'submitted', 'processing', 'applying', 'submission_unknown'].includes(parent.status)
+    )
+      return;
     if (parent.nextPollAt && Date.parse(parent.nextPollAt) > Date.now()) return;
     await run();
   },
+  {
+    safeErrors: true,
+    maxClaims: 1,
+    maxCandidates: 20,
+    candidatePredicate: sql`exists (
+    select 1 from document_batch_jobs d
+    where d.batch_id = background_jobs.input->>'batchId'
+      and d.worker_sequence::text = background_jobs.input->>'sequence'
+      and d.terminal_at is null
+      and d.status in ('queued', 'submitted', 'processing', 'applying', 'submission_unknown')
+      and (d.next_poll_at is null or d.next_poll_at <= now())
+  )`,
+  },
 );
 
-registerDurableRecovery(async () => {
-  const db = getDatabase();
-  // A process can stop after persisting submit intent but before recording the provider
-  // response. Mark those jobs explicitly recoverable for review; never enqueue another POST.
-  const timestamp = new Date().toISOString();
-  const unknown = await db
-    .update(documentBatchJobs)
-    .set({
-      status: 'submission_unknown',
-      terminalAt: timestamp,
-      errorSummary: 'Provider submission outcome is unknown; automatic resubmission is disabled.',
-      updatedAt: timestamp,
-    })
-    .where(eq(documentBatchJobs.status, 'submitting'))
-    .returning({ batchId: documentBatchJobs.batchId });
-  for (const row of unknown)
-    await db
-      .update(documentBatchItems)
-      .set({
-        status: 'submission_unknown',
-        errorSummary: 'Provider submission outcome is unknown; automatic resubmission is disabled.',
-        updatedAt: timestamp,
-      })
-      .where(eq(documentBatchItems.batchId, row.batchId));
-  const jobs = await db
-    .select({
-      batchId: documentBatchJobs.batchId,
-      status: documentBatchJobs.status,
-      workerSequence: documentBatchJobs.workerSequence,
-    })
-    .from(documentBatchJobs)
-    .where(inArray(documentBatchJobs.status, ['queued', 'submitted', 'processing']));
-  for (const job of jobs) {
-    const tick: DocumentBatchTick = { batchId: job.batchId, sequence: job.workerSequence };
-    const id = tickJobId(tick);
-    const existing = await queue.get(id);
-    if (existing?.status === 'failed') await queue.retryFailed(id);
-    else if (!existing) await queue.enqueue(id, tick);
-  }
+const documentRecovery = createDocumentBatchRecovery({
+  queue: {
+    get: (id) => queue.get(id),
+    enqueue: (id, tick) => queue.enqueue(id, tick, { deferWake: true }),
+    drain: async () => {
+      await queue.drain();
+    },
+  },
+  jobKind: JOB_KIND,
+  tickId: tickJobId,
+  tickIdSql: (batchId, sequence) => sql`concat('document-batch:', ${batchId}, ':', ${sequence})`,
+  markAbandoned: ({ batchId, sequence }) =>
+    markAbandonedDocumentBatchSubmissionUnknown(batchId, sequence, new Date(Date.now() - 120_000)),
+  handleExhausted: async ({ batchId, sequence }) => {
+    const parent = await getDatabase().query.documentBatchJobs.findFirst({
+      where: eq(documentBatchJobs.batchId, batchId),
+    });
+    if (!parent || parent.terminalAt || parent.workerSequence !== sequence) return;
+    const status =
+      parent.status === 'queued' ? 'queued' : parent.status === 'submission_unknown' ? 'submission_unknown' : undefined;
+    const kind =
+      parent.status === 'applying'
+        ? 'storage_retryable'
+        : parent.failureKind === 'none'
+          ? 'provider_transient'
+          : parent.failureKind;
+    await recordRecoveryFailure(
+      batchId,
+      sequence,
+      kind,
+      new Error('Current background tick exhausted or completed without advancing.'),
+      new Date(),
+      false,
+      status,
+    );
+  },
 });
+const scanDocumentBatchRecovery = registerDurableRecovery(() => documentRecovery.scan(), { safeErrors: true });
+export const runDocumentBatchRecoveryWake = async (): Promise<void> => {
+  const scanned = await scanDocumentBatchRecovery();
+  const drained = await queue.drain();
+  if (!scanned || !drained) throw new Error('Document batch recovery infrastructure failed.');
+};
 
 export const documentBatchService = {
-  create: async (input: EnqueueDocumentBatchInput): Promise<DocumentBatchStatusInfo> => {
-    // Validate key/provider before the durable record is accepted; no synchronous fallback exists.
-    // Anthropic exposes authoritative per-model Batch capability metadata. Other
-    // model metadata is only an availability check; the provider Batch create
-    // endpoint remains the capability authority and definite 4xxs are persisted.
-    await llmService.createDocumentBatchClient(input.aiModelInfo, input.userId, true);
+  findExistingRequest: async (
+    input: ExistingDocumentBatchRequestInput,
+  ): Promise<DocumentBatchStatusInfo | undefined> => {
     const db = getDatabase();
+    const [session] = await db
+      .select({ sessionId: sessions.sessionId, characterId: sessions.characterId, status: sessions.status })
+      .from(sessions)
+      .where(and(eq(sessions.sessionId, input.sessionId), eq(sessions.userId, input.userId)));
+    if (!session || session.status !== 'active' || session.characterId !== input.characterId)
+      throw new ApiError(404, 'Document session was not found.');
+    const [character] = await db
+      .select({ userId: characters.userId, data: characters.data })
+      .from(characters)
+      .where(eq(characters.characterId, input.characterId));
+    if (!character || (character.userId !== input.userId && character.data.visibility !== 'public'))
+      throw new ApiError(404, 'Character was not found.');
+
+    const existing = await db.query.documentBatchJobs.findFirst({
+      where: and(
+        eq(documentBatchJobs.userId, input.userId),
+        sql`lower(${documentBatchJobs.clientRequestId}) = ${input.clientRequestId.toLowerCase()}`,
+      ),
+    });
+    if (!existing) return undefined;
+    const item = await db.query.documentBatchItems.findFirst({
+      where: eq(documentBatchItems.batchId, existing.batchId),
+    });
+    const snapshot = item?.inputSnapshot as Record<string, unknown> | undefined;
+    const requestedModelName = snapshot?.requestedModelName;
+    if (
+      !item ||
+      existing.sessionId !== input.sessionId ||
+      existing.operation !== input.operation ||
+      (typeof requestedModelName === 'string' ? requestedModelName : existing.model) !== input.modelName ||
+      snapshot?.requestText !== input.requestText ||
+      snapshot?.editInstruction !== input.editInstruction ||
+      (input.operation === 'rewrite' &&
+        (snapshot?.rewritePurpose ?? 'evidence') !== (input.rewritePurpose ?? 'evidence')) ||
+      (snapshot?.selection || undefined) !== (input.selection || undefined) ||
+      snapshot?.expectedRevision !== input.expectedRevision ||
+      canonicalJson(passageTuples(snapshot?.passages as Passage[] | undefined)) !==
+        canonicalJson(passageTuples(input.passages)) ||
+      (input.retrievalEnabled !== undefined && snapshot?.retrievalEnabled !== input.retrievalEnabled) ||
+      item.originalDocumentId !== (input.originalDocumentId ?? null)
+    )
+      throw new ApiError(409, 'The request ID was already used for different document generation input.');
+    const items = await db.select().from(documentBatchItems).where(eq(documentBatchItems.batchId, existing.batchId));
+    return publicInfo(
+      existing,
+      items.length,
+      items.filter((row) => row.status === 'completed').length,
+      items.filter((row) => row.status === 'failed').length,
+      items,
+    );
+  },
+
+  create: async (input: EnqueueDocumentBatchInput, expectedSourceFence?: unknown): Promise<DocumentBatchStatusInfo> => {
+    const db = getDatabase();
+    const parts = input.parts?.length ? [...input.parts].sort((a, b) => a.partIndex - b.partIndex) : undefined;
+    if (
+      parts &&
+      (input.operation !== 'generate' ||
+        parts.some(
+          (part, index) =>
+            part.partIndex !== index ||
+            part.partCount !== parts.length ||
+            part.documentId !== parts[0].documentId ||
+            !Number.isInteger(part.outputTokenBudget) ||
+            part.outputTokenBudget < 1 ||
+            !Number.isInteger(part.targetCharacterBudget) ||
+            part.targetCharacterBudget < 1,
+        ))
+    )
+      throw new ApiError(400, 'The detailed document part plan is invalid.');
+    const partPlanFingerprint = parts
+      ? canonicalJson(
+          parts.map(
+            ({
+              partIndex,
+              partCount,
+              documentId,
+              targetCharacterBudget,
+              outputTokenBudget,
+              promptMessages,
+              documentMetadata,
+              schema,
+            }) => ({
+              partIndex,
+              partCount,
+              documentId,
+              targetCharacterBudget,
+              outputTokenBudget,
+              promptMessages,
+              documentMetadata,
+              schema,
+            }),
+          ),
+        )
+      : undefined;
     const existing = await db.query.documentBatchJobs.findFirst({
       where: and(
         eq(documentBatchJobs.userId, input.userId),
@@ -701,60 +2188,178 @@ export const documentBatchService = {
     });
     const expectedInput = {
       ...input.inputSnapshot,
+      ...(input.operation === 'rewrite' ? { rewritePurpose: input.inputSnapshot.rewritePurpose ?? 'evidence' } : {}),
+      ...(input.originalDocument ? { originalDocument: input.originalDocument } : {}),
       characterId: input.session.characterId,
       retrievalEnabled: input.retrievalEnabled,
-      temperature: input.aiModelInfo.temperature ?? 0.85,
-      sessionUpdatedAt: input.session.updatedAt,
+      ...(input.aiModelInfo.temperature === undefined ? {} : { temperature: input.aiModelInfo.temperature }),
+      sessionInputFingerprint: documentSessionInputFingerprint(input.session),
+      ...(partPlanFingerprint ? { partPlanFingerprint } : {}),
     };
-    const expectedSchema = toJsonSchema(generatedDocumentSchema as any) as Record<string, unknown>;
+    const passages = input.inputSnapshot.passages as Passage[] | undefined;
+    const expectedSchema = toJsonSchema(
+      (input.inputSnapshot.proposalOnly && passages?.length ? passageRewriteSchema : generatedDocumentSchema) as any,
+    ) as Record<string, unknown>;
     const assertReplayMatches = (
       parent: typeof documentBatchJobs.$inferSelect,
-      item: typeof documentBatchItems.$inferSelect | undefined,
+      items: (typeof documentBatchItems.$inferSelect)[],
     ) => {
+      const ordered = [...items].sort((a, b) => {
+        const left = (a.inputSnapshot as Record<string, any>).documentPart?.partIndex ?? 0;
+        const right = (b.inputSnapshot as Record<string, any>).documentPart?.partIndex ?? 0;
+        return left - right;
+      });
+      const base = ordered[0];
+      const {
+        sourceFence: _sourceFence,
+        documentPart: _documentPart,
+        documentMetadata: _documentMetadata,
+        groundingMode: _groundingMode,
+        includesInventedDetails: _includesInventedDetails,
+        ...replaySnapshot
+      } = (base?.inputSnapshot ?? {}) as Record<string, unknown>;
+      if (input.operation === 'rewrite' && replaySnapshot.rewritePurpose === undefined)
+        replaySnapshot.rewritePurpose = 'evidence';
+      const replayExpectedInput = { ...expectedInput };
+      if (replaySnapshot.originalDocument === undefined) delete replayExpectedInput.originalDocument;
+      if ((parent.modelSnapshot as AiModelInfo).temperature === undefined && replaySnapshot.temperature === 0.85)
+        delete replaySnapshot.temperature;
       if (
-        !item ||
+        !base ||
+        ordered.length !== (parts?.length ?? 1) ||
         parent.sessionId !== input.session.sessionId ||
         parent.operation !== input.operation ||
         canonicalJson(parent.modelSnapshot) !== canonicalJson(input.aiModelInfo) ||
         parent.platform !== input.aiModelInfo.platform ||
         parent.provider !== input.aiModelInfo.provider ||
         parent.model !== input.aiModelInfo.model ||
-        canonicalJson(item.inputSnapshot) !== canonicalJson(expectedInput) ||
-        canonicalJson(item.promptSnapshot) !== canonicalJson(input.promptMessages) ||
-        canonicalJson(item.schemaSnapshot) !== canonicalJson(expectedSchema) ||
-        canonicalJson(item.sourceRefsSnapshot) !== canonicalJson(input.sourceRefs) ||
-        item.originalDocumentId !== (input.originalDocument?.documentId ?? null) ||
-        item.originalRevision !== (input.originalDocument?.revision ?? null)
+        canonicalJson(replaySnapshot) !== canonicalJson(replayExpectedInput) ||
+        canonicalJson(base.sourceRefsSnapshot) !== canonicalJson(input.sourceRefs) ||
+        ordered.some((item, index) => {
+          if (!parts)
+            return (
+              canonicalJson(item.promptSnapshot) !== canonicalJson(input.promptMessages) ||
+              canonicalJson(item.schemaSnapshot) !== canonicalJson(expectedSchema)
+            );
+          const part = parts[index];
+          const snapshot = item.inputSnapshot as Record<string, any>;
+          const { sourceFence: _fence, ...withoutFence } = snapshot;
+          if (input.operation === 'rewrite' && withoutFence.rewritePurpose === undefined)
+            withoutFence.rewritePurpose = 'evidence';
+          if ((parent.modelSnapshot as AiModelInfo).temperature === undefined && withoutFence.temperature === 0.85)
+            delete withoutFence.temperature;
+          return (
+            canonicalJson(item.promptSnapshot) !== canonicalJson(part.promptMessages) ||
+            canonicalJson(item.schemaSnapshot) !== canonicalJson(part.schema ?? expectedSchema) ||
+            canonicalJson(item.sourceRefsSnapshot) !== canonicalJson(input.sourceRefs) ||
+            snapshot.documentPart?.documentId !== part.documentId ||
+            snapshot.documentPart?.partIndex !== part.partIndex ||
+            snapshot.documentPart?.partCount !== part.partCount ||
+            snapshot.documentPart?.targetCharacterBudget !== part.targetCharacterBudget ||
+            snapshot.documentPart?.outputTokenBudget !== part.outputTokenBudget ||
+            canonicalJson(withoutFence) !==
+              canonicalJson({
+                ...expectedInput,
+                documentPart: snapshot.documentPart,
+                ...(part.partIndex === 0
+                  ? {
+                      documentMetadata: part.documentMetadata,
+                      groundingMode: 'grounded',
+                      includesInventedDetails: false,
+                    }
+                  : {}),
+              })
+          );
+        }) ||
+        ordered.some(
+          (item) =>
+            item.originalDocumentId !== (input.originalDocument?.documentId ?? null) ||
+            item.originalRevision !== (input.originalDocument?.revision ?? null),
+        )
       )
         throw new ApiError(409, 'The request ID was already used for different document generation input.');
     };
     if (existing) {
-      const item = await db.query.documentBatchItems.findFirst({
-        where: eq(documentBatchItems.batchId, existing.batchId),
-      });
-      assertReplayMatches(existing, item);
-      if (!item) throw new ApiError(409, 'The request ID was already used for different document generation input.');
-      return publicInfo(existing, 1, item.status === 'completed' ? 1 : 0, item.status === 'failed' ? 1 : 0);
+      const items = await db.select().from(documentBatchItems).where(eq(documentBatchItems.batchId, existing.batchId));
+      assertReplayMatches(existing, items);
+      return publicInfo(
+        existing,
+        items.length,
+        items.filter((item) => item.status === 'completed').length,
+        items.filter((item) => item.status === 'failed').length,
+        items,
+      );
     }
+    const sourceFence = await captureDocumentSourceFence(db, input.session, input.sourceRefs);
+    if (expectedSourceFence !== undefined && canonicalJson(sourceFence) !== canonicalJson(expectedSourceFence))
+      throw new ApiError(409, 'The source changed after the failed batch; reload it before retrying.');
+    await llmService.createDocumentBatchClient(input.aiModelInfo, input.userId);
     const batchId = randomUUID();
-    const itemId = randomUUID();
     const now = new Date().toISOString();
     const modelSnapshot = { ...input.aiModelInfo };
-    const schema = toJsonSchema(generatedDocumentSchema as any) as Record<string, unknown>;
-    const itemInput = {
+    const schema = expectedSchema;
+    const commonItemInput = {
       ...input.inputSnapshot,
+      ...(input.operation === 'rewrite' ? { rewritePurpose: input.inputSnapshot.rewritePurpose ?? 'evidence' } : {}),
       characterId: input.session.characterId,
       retrievalEnabled: input.retrievalEnabled,
       temperature: input.aiModelInfo.temperature,
-      sessionUpdatedAt: input.session.updatedAt,
+      sessionInputFingerprint: documentSessionInputFingerprint(input.session),
+      sourceFence,
+      ...(partPlanFingerprint ? { partPlanFingerprint } : {}),
+      ...(input.originalDocument ? { originalDocument: input.originalDocument } : {}),
     };
-    const request: DocumentBatchRequest = {
+    const itemDefinitions = parts ?? [
+      {
+        partIndex: 0,
+        partCount: 1,
+        documentId: '',
+        targetCharacterBudget: 0,
+        outputTokenBudget: Number(input.aiModelInfo.maxTokens ?? 8192),
+        promptMessages: input.promptMessages,
+        schema,
+      },
+    ];
+    const rows = itemDefinitions.map((part) => {
+      const itemId = randomUUID();
+      const isPart = !!parts;
+      const partInput = isPart
+        ? {
+            documentPart: {
+              documentId: part.documentId,
+              partIndex: part.partIndex,
+              partCount: part.partCount,
+              targetCharacterBudget: part.targetCharacterBudget,
+              outputTokenBudget: part.outputTokenBudget,
+            },
+            ...(part.partIndex === 0
+              ? {
+                  documentMetadata: part.documentMetadata,
+                  groundingMode: 'grounded',
+                  includesInventedDetails: false,
+                }
+              : {}),
+          }
+        : {};
+      return {
+        itemId,
+        promptMessages: part.promptMessages,
+        schema: part.schema ?? schema,
+        maxTokens: isPart ? part.outputTokenBudget : Number(input.aiModelInfo.maxTokens ?? 8192),
+        inputSnapshot: {
+          ...commonItemInput,
+          ...partInput,
+          ...(input.aiModelInfo.temperature === undefined ? {} : { temperature: input.aiModelInfo.temperature }),
+        },
+      };
+    });
+    const requests: DocumentBatchRequest[] = rows.map(({ itemId, promptMessages, schema: itemSchema, maxTokens }) => ({
       itemId,
-      messages: input.promptMessages,
-      schema,
-      temperature: input.aiModelInfo.temperature ?? 0.85,
-      maxTokens: input.aiModelInfo.maxTokens ?? 8192,
-    };
+      messages: promptMessages,
+      schema: itemSchema,
+      ...(input.aiModelInfo.temperature === undefined ? {} : { temperature: input.aiModelInfo.temperature }),
+      maxTokens,
+    }));
     const inserted = await db.transaction(async (tx) => {
       const parents = await tx
         .insert(documentBatchJobs)
@@ -779,19 +2384,21 @@ export const documentBatchService = {
         .onConflictDoNothing()
         .returning();
       if (!parents.length) return false;
-      await tx.insert(documentBatchItems).values({
-        itemId,
-        batchId,
-        status: 'queued',
-        promptSnapshot: input.promptMessages,
-        schemaSnapshot: schema,
-        inputSnapshot: { ...itemInput, temperature: request.temperature },
-        sourceRefsSnapshot: input.sourceRefs,
-        originalDocumentId: input.originalDocument?.documentId ?? null,
-        originalRevision: input.originalDocument?.revision ?? null,
-        createdAt: now,
-        updatedAt: now,
-      });
+      await tx.insert(documentBatchItems).values(
+        rows.map((row) => ({
+          itemId: row.itemId,
+          batchId,
+          status: 'queued' as const,
+          promptSnapshot: row.promptMessages,
+          schemaSnapshot: row.schema,
+          inputSnapshot: row.inputSnapshot,
+          sourceRefsSnapshot: input.sourceRefs,
+          originalDocumentId: input.originalDocument?.documentId ?? null,
+          originalRevision: input.originalDocument?.revision ?? null,
+          createdAt: now,
+          updatedAt: now,
+        })),
+      );
       await tx
         .insert(backgroundJobs)
         .values({
@@ -813,15 +2420,22 @@ export const documentBatchService = {
         ),
       });
       if (!retry) throw new ApiError(409, 'This document generation request has already been accepted.');
-      const item = await db.query.documentBatchItems.findFirst({
-        where: eq(documentBatchItems.batchId, retry.batchId),
-      });
-      assertReplayMatches(retry, item);
-      return publicInfo(retry, 1, item?.status === 'completed' ? 1 : 0, item?.status === 'failed' ? 1 : 0);
+      const retryItems = await db
+        .select()
+        .from(documentBatchItems)
+        .where(eq(documentBatchItems.batchId, retry.batchId));
+      assertReplayMatches(retry, retryItems);
+      return publicInfo(
+        retry,
+        retryItems.length,
+        retryItems.filter((item) => item.status === 'completed').length,
+        retryItems.filter((item) => item.status === 'failed').length,
+        retryItems,
+      );
     }
     void queue.drain();
     const parent = (await db.query.documentBatchJobs.findFirst({ where: eq(documentBatchJobs.batchId, batchId) }))!;
-    return publicInfo(parent, 1, 0, 0);
+    return publicInfo(parent, requests.length, 0, 0);
   },
 
   get: async (batchId: string, userId: string): Promise<DocumentBatchStatusInfo> => {
@@ -835,6 +2449,7 @@ export const documentBatchService = {
       items.length,
       items.filter((item) => item.status === 'completed').length,
       items.filter((item) => item.status === 'failed').length,
+      items,
     );
   },
 
@@ -844,35 +2459,53 @@ export const documentBatchService = {
       where: and(eq(documentBatchJobs.batchId, batchId), eq(documentBatchJobs.userId, userId)),
     });
     if (!parent) throw new ApiError(404, 'Document batch was not found.');
-    if (parent.status !== 'submission_unknown' || parent.failureKind !== 'submission_unknown')
+    if (parent.status !== 'submission_unknown' || parent.terminalAt)
       throw new ApiError(409, 'Only an uncertain provider submission can be reconciled.');
-    await enqueueNextTick(batchId, 'submission_unknown', 0);
+    if (parent.nextPollAt && Date.parse(parent.nextPollAt) > Date.now())
+      return documentBatchService.get(batchId, userId);
+    await enqueueNextTick(batchId, 'submission_unknown', 0, new Date(), parent.workerSequence);
     void queue.drain();
     return documentBatchService.get(batchId, userId);
   },
 
-  list: async (userId: string): Promise<DocumentBatchStatusInfo[]> => {
+  list: async (userId: string, sessionId?: string): Promise<DocumentBatchStatusInfo[]> => {
     const rows = await getDatabase()
       .select()
       .from(documentBatchJobs)
-      .where(eq(documentBatchJobs.userId, userId))
+      .where(
+        and(eq(documentBatchJobs.userId, userId), sessionId ? eq(documentBatchJobs.sessionId, sessionId) : undefined),
+      )
       .orderBy(desc(documentBatchJobs.updatedAt))
       .limit(100);
-    const result: DocumentBatchStatusInfo[] = [];
-    for (const row of rows) {
-      const items = await getDatabase()
-        .select()
-        .from(documentBatchItems)
-        .where(eq(documentBatchItems.batchId, row.batchId));
-      result.push(
-        publicInfo(
-          row,
-          items.length,
-          items.filter((item) => item.status === 'completed').length,
-          items.filter((item) => item.status === 'failed').length,
-        ),
-      );
+    const batchIds = rows.map((row) => row.batchId);
+    const itemRows = batchIds.length
+      ? await getDatabase()
+          .select({
+            batchId: documentBatchItems.batchId,
+            status: documentBatchItems.status,
+            documentPartExists: sql<boolean>`${documentBatchItems.inputSnapshot}->'documentPart' IS NOT NULL`,
+            documentPartId: sql<string | null>`${documentBatchItems.inputSnapshot}->'documentPart'->>'documentId'`,
+            appliedDocumentId: documentBatchItems.appliedDocumentId,
+          })
+          .from(documentBatchItems)
+          .where(inArray(documentBatchItems.batchId, batchIds))
+      : [];
+    const itemsByBatch = new Map<string, typeof itemRows>();
+    for (const item of itemRows) {
+      const grouped = itemsByBatch.get(item.batchId) ?? [];
+      grouped.push(item);
+      itemsByBatch.set(item.batchId, grouped);
     }
+    const result = rows.map((row) => {
+      const items = itemsByBatch.get(row.batchId) ?? [];
+      return publicInfo(
+        row,
+        items.length,
+        items.filter((item) => item.status === 'completed').length,
+        items.filter((item) => item.status === 'failed').length,
+        items,
+      );
+    });
     return result;
   },
 
@@ -885,7 +2518,10 @@ export const documentBatchService = {
     const conditions = [
       eq(documentBatchJobs.userId, userId),
       eq(documentBatchJobs.sessionId, sessionId),
-      inArray(documentBatchJobs.status, ['failed', 'partial']),
+      or(
+        inArray(documentBatchJobs.status, ['failed', 'partial']),
+        and(eq(documentBatchJobs.status, 'submission_unknown'), sql`${documentBatchJobs.terminalAt} is not null`),
+      )!,
     ];
     if (cursor) {
       conditions.push(
@@ -913,20 +2549,155 @@ export const documentBatchService = {
                 documentBatchItems.batchId,
                 page.map((parent) => parent.batchId),
               ),
-              eq(documentBatchItems.status, 'failed'),
+              inArray(documentBatchItems.status, [
+                'failed',
+                'queued',
+                'submitting',
+                'submitted',
+                'processing',
+                'apply_pending',
+                'submission_unknown',
+              ]),
             ),
           )
       : [];
     const itemsByBatch = new Map<string, (typeof failedItems)[number][]>();
     for (const item of failedItems) itemsByBatch.set(item.batchId, [...(itemsByBatch.get(item.batchId) ?? []), item]);
     for (const parent of page) {
-      failures.push(...toDocumentBatchFailures(parent, itemsByBatch.get(parent.batchId) ?? []));
+      for (const item of itemsByBatch.get(parent.batchId) ?? []) {
+        const legacyUnknown = parent.status === 'submission_unknown' && !!parent.terminalAt;
+        if (!legacyUnknown && item.status !== 'failed') continue;
+        const summary = toDocumentBatchFailure(
+          legacyUnknown ? { ...parent, status: 'failed' } : parent,
+          legacyUnknown ? { ...item, status: 'failed' } : item,
+        );
+        if (!summary) continue;
+        summary.failureKind = legacyUnknown ? 'submission_unknown' : publicFailureKind(item.failureKind);
+        if (await getRecoverableRewrite(db, parent, item)) summary.canRecover = true;
+        failures.push(summary);
+      }
     }
     const hasMore = parents.length > 50;
     const last = page.at(-1);
     return {
       failures,
       ...(hasMore && last ? { nextCursor: `${last.createdAt}~${last.batchId}` } : {}),
+    };
+  },
+
+  getRecoverableResult: async (
+    batchId: string,
+    itemId: string,
+    userId: string,
+    sessionId: string,
+  ): Promise<DocumentBatchRecoveryResponse> => {
+    const db = getDatabase();
+    const [row] = await db
+      .select({ parent: documentBatchJobs, item: documentBatchItems })
+      .from(documentBatchJobs)
+      .innerJoin(documentBatchItems, eq(documentBatchItems.batchId, documentBatchJobs.batchId))
+      .where(
+        and(
+          eq(documentBatchJobs.batchId, batchId),
+          eq(documentBatchJobs.userId, userId),
+          eq(documentBatchJobs.sessionId, sessionId),
+          eq(documentBatchItems.itemId, itemId),
+          eq(documentBatchItems.status, 'failed'),
+          eq(documentBatchItems.failureKind, 'source_stale'),
+        ),
+      );
+    const result = row && (await getRecoverableRewrite(db, row.parent, row.item));
+    if (!result) throw new ApiError(404, 'Recoverable document result was not found.');
+    const generated = resolveGeneratedDocumentAttribution(result.parsed);
+    return {
+      generated: {
+        title: generated.title,
+        body: generated.body,
+        documentKind: generated.documentKind ?? undefined,
+        issuer: generated.issuer ?? undefined,
+        viewpoint: generated.viewpoint ?? undefined,
+        claimMode: generated.claimMode,
+        eventKey: generated.eventKey ?? undefined,
+        timelineOrder: generated.timelineOrder ?? undefined,
+        inWorldTime: generated.inWorldTime ?? undefined,
+      },
+      currentSource: result.currentSource,
+    };
+  },
+
+  getProposal: async (
+    batchId: string,
+    itemId: string | undefined,
+    userId: string,
+    sessionId: string,
+  ): Promise<DocumentBatchProposalInfo> => {
+    const [row] = await getDatabase()
+      .select({ item: documentBatchItems, parent: documentBatchJobs })
+      .from(documentBatchJobs)
+      .innerJoin(documentBatchItems, eq(documentBatchItems.batchId, documentBatchJobs.batchId))
+      .where(
+        and(
+          eq(documentBatchJobs.batchId, batchId),
+          eq(documentBatchJobs.userId, userId),
+          eq(documentBatchJobs.sessionId, sessionId),
+          ...(itemId ? [eq(documentBatchItems.itemId, itemId)] : []),
+          eq(documentBatchItems.status, 'completed'),
+        ),
+      );
+    if (!row || !(row.item.inputSnapshot as { proposalOnly?: boolean }).proposalOnly || !row.item.rawOutput)
+      throw new ApiError(404, 'Document proposal was not found.');
+    const snapshot = row.item.inputSnapshot as {
+      originalDocument?: DocumentInfo;
+      selection?: string;
+      expectedRevision?: number;
+      passages?: Passage[];
+    };
+    const targetId = row.item.originalDocumentId;
+    const expectedRevision = snapshot.expectedRevision;
+    const proposal = snapshot.passages?.length
+      ? parsePassageOutput(row.item.rawOutput, snapshot.passages)
+      : parseGeneratedDocumentOutput(row.item.rawOutput);
+    const recordedMetadataFields = recordedMetadataFieldsFromAiOutput(proposal as unknown as Record<string, unknown>);
+    const generated = resolveGeneratedDocumentAttribution({
+      ...proposal,
+      body: 'body' in proposal ? proposal.body : '',
+    });
+    const { includesInventedDetails: _includesInventedDetails, ...fields } = generated;
+    const currentTarget = targetId
+      ? await getDatabase().query.documents.findFirst({
+          where: and(
+            eq(documents.documentId, targetId),
+            eq(documents.userId, userId),
+            eq(documents.sessionId, sessionId),
+          ),
+        })
+      : undefined;
+    return {
+      batchId: row.parent.batchId,
+      proposalItemId: row.item.itemId,
+      proposal: {
+        ...fields,
+        documentKind: fields.documentKind ?? undefined,
+        issuer: fields.issuer ?? undefined,
+        eventKey: fields.eventKey ?? undefined,
+        timelineOrder: fields.timelineOrder ?? undefined,
+        inWorldTime: fields.inWorldTime ?? undefined,
+        ...('replacements' in proposal ? { replacements: proposal.replacements } : {}),
+        recordedMetadataFields,
+      },
+      targetDocumentId: targetId ?? undefined,
+      selection: snapshot.selection,
+      ...(snapshot.passages?.length ? { passages: snapshot.passages } : {}),
+      applyAllowed: Boolean(
+        currentTarget &&
+          currentTarget.status === 'draft' &&
+          typeof expectedRevision === 'number' &&
+          row.item.originalRevision === expectedRevision &&
+          (currentTarget.data as DocumentInfo).revision === expectedRevision,
+      ),
+      originalBody: snapshot.originalDocument?.body,
+      expectedRevision,
+      currentRevision: currentTarget ? (currentTarget.data as DocumentInfo).revision : undefined,
     };
   },
 
@@ -942,8 +2713,25 @@ export const documentBatchService = {
           eq(documentBatchJobs.userId, userId),
           eq(documentBatchJobs.sessionId, sessionId),
           inArray(documentBatchJobs.batchId, batchIds),
-          inArray(documentBatchJobs.status, ['failed', 'partial']),
-          eq(documentBatchItems.status, 'failed'),
+          or(
+            inArray(documentBatchJobs.status, ['failed', 'partial']),
+            and(eq(documentBatchJobs.status, 'submission_unknown'), sql`${documentBatchJobs.terminalAt} is not null`),
+          )!,
+          or(
+            eq(documentBatchItems.status, 'failed'),
+            and(
+              eq(documentBatchJobs.status, 'submission_unknown'),
+              sql`${documentBatchJobs.terminalAt} is not null`,
+              inArray(documentBatchItems.status, [
+                'queued',
+                'submitting',
+                'submitted',
+                'processing',
+                'apply_pending',
+                'submission_unknown',
+              ]),
+            ),
+          )!,
         ),
       )
       .groupBy(documentBatchJobs.batchId);
@@ -957,7 +2745,10 @@ export const documentBatchService = {
           eq(documentBatchJobs.userId, userId),
           eq(documentBatchJobs.sessionId, sessionId),
           inArray(documentBatchJobs.batchId, eligibleIds),
-          inArray(documentBatchJobs.status, ['failed', 'partial']),
+          or(
+            inArray(documentBatchJobs.status, ['failed', 'partial']),
+            and(eq(documentBatchJobs.status, 'submission_unknown'), sql`${documentBatchJobs.terminalAt} is not null`),
+          )!,
           isNull(documentBatchJobs.notificationAcknowledgedAt),
         ),
       );
@@ -968,10 +2759,43 @@ export const documentBatchService = {
       where: and(eq(documentBatchJobs.batchId, batchId), eq(documentBatchJobs.userId, userId)),
     });
     if (!previous) throw new ApiError(404, 'Document batch was not found.');
-    const item = await getDatabase().query.documentBatchItems.findFirst({
+    const retryRequestId = `retry:${batchId}`;
+    const child = await getDatabase().query.documentBatchJobs.findFirst({
+      where: and(eq(documentBatchJobs.userId, userId), eq(documentBatchJobs.clientRequestId, retryRequestId)),
+    });
+    if (child) return documentBatchService.get(child.batchId, userId);
+    const items = await getDatabase().query.documentBatchItems.findMany({
       where: eq(documentBatchItems.batchId, batchId),
     });
-    const current = publicInfo(previous, 1, item?.status === 'completed' ? 1 : 0, item?.status === 'failed' ? 1 : 0);
+    items.sort((left, right) => {
+      const leftPart = (left.inputSnapshot as Record<string, any>).documentPart;
+      const rightPart = (right.inputSnapshot as Record<string, any>).documentPart;
+      return (leftPart?.partIndex ?? 0) - (rightPart?.partIndex ?? 0);
+    });
+    const item = items[0];
+    const parts = items.every((row) => Boolean((row.inputSnapshot as Record<string, any>).documentPart))
+      ? items.map((row) => {
+          const snapshot = row.inputSnapshot as Record<string, any>;
+          const part = snapshot.documentPart;
+          return {
+            partIndex: part.partIndex,
+            partCount: part.partCount,
+            documentId: part.documentId,
+            targetCharacterBudget: part.targetCharacterBudget,
+            outputTokenBudget: part.outputTokenBudget,
+            promptMessages: row.promptSnapshot as EnqueueDocumentBatchInput['promptMessages'],
+            documentMetadata: snapshot.documentMetadata as Record<string, unknown> | undefined,
+            schema: row.schemaSnapshot as Record<string, unknown>,
+          };
+        })
+      : undefined;
+    const current = publicInfo(
+      previous,
+      items.length,
+      items.filter((row) => row.status === 'completed').length,
+      items.filter((row) => row.status === 'failed').length,
+      items,
+    );
     if (!current.retryEligible || !item) throw new ApiError(409, 'This document batch cannot be retried safely.');
     if (previous.operation === 'rewrite') {
       if (!item.originalDocumentId || item.originalRevision === null)
@@ -982,37 +2806,78 @@ export const documentBatchService = {
       if (!source || source.status !== 'draft')
         throw new ApiError(409, 'The original draft is no longer available for retry.');
       const authoritative = toAuthoritativeDocumentInfo(source);
-      if (authoritative.revision !== item.originalRevision || authoritative.sessionId !== previous.sessionId)
+      const inputSnapshot = item.inputSnapshot as { originalDocument?: DocumentInfo };
+      const original = inputSnapshot.originalDocument;
+      const sameContent = original
+        ? sameDocumentEditableContent(authoritative, original)
+        : authoritative.revision === item.originalRevision;
+      if (!sameContent || authoritative.sessionId !== previous.sessionId)
         throw new ApiError(409, 'The original draft changed after the failed batch; reload it before retrying.');
     }
     const inputSnapshot = { ...(item.inputSnapshot as Record<string, unknown>) };
+    delete inputSnapshot.documentPart;
+    delete inputSnapshot.documentMetadata;
+    if (parts) {
+      delete inputSnapshot.groundingMode;
+      delete inputSnapshot.includesInventedDetails;
+    }
     const sourceSession = await getDatabase().query.sessions.findFirst({
       where: and(eq(sessions.sessionId, previous.sessionId), eq(sessions.userId, userId)),
     });
-    if (
-      !sourceSession ||
-      sourceSession.status !== 'active' ||
-      (sourceSession.data as SessionInfo).updatedAt !== inputSnapshot.sessionUpdatedAt
-    )
+    const session = sourceSession?.data as SessionInfo | undefined;
+    const sessionChanged =
+      typeof inputSnapshot.sessionInputFingerprint === 'string'
+        ? !session || documentSessionInputFingerprint(session) !== inputSnapshot.sessionInputFingerprint
+        : !session ||
+          typeof inputSnapshot.sessionUpdatedAt !== 'string' ||
+          session.updatedAt !== inputSnapshot.sessionUpdatedAt;
+    if (!sourceSession || sourceSession.status !== 'active' || sessionChanged)
       throw new ApiError(409, 'The source session changed after this document generation request.');
+    const retrySource = item.originalDocumentId
+      ? await getDatabase().query.documents.findFirst({
+          where: and(
+            eq(documents.documentId, item.originalDocumentId),
+            eq(documents.userId, userId),
+            eq(documents.sessionId, previous.sessionId),
+            eq(documents.status, 'draft'),
+          ),
+        })
+      : undefined;
+    // Retry reuses the original prompt, so it must only do so against the
+    // exact source state that prompt was built from. Legacy snapshots without
+    // a fence cannot prove that relationship and are therefore not retryable.
+    const originalFence = inputSnapshot.sourceFence;
+    if (originalFence == undefined)
+      throw new ApiError(409, 'This legacy document batch has no source fence and cannot be retried safely.');
+    delete inputSnapshot.sourceFence;
     const characterId = inputSnapshot.characterId;
     const retrievalEnabled = inputSnapshot.retrievalEnabled;
     delete inputSnapshot.characterId;
     delete inputSnapshot.retrievalEnabled;
     delete inputSnapshot.temperature;
-    return documentBatchService.create({
-      operation: previous.operation as 'generate' | 'rewrite',
-      userId,
-      session: sourceSession.data as SessionInfo,
-      clientRequestId: randomUUID(),
-      aiModelInfo: previous.modelSnapshot as AiModelInfo,
-      promptMessages: item.promptSnapshot as EnqueueDocumentBatchInput['promptMessages'],
-      inputSnapshot,
-      sourceRefs: item.sourceRefsSnapshot as DocumentSourceRefs,
-      retrievalEnabled: Boolean(retrievalEnabled),
-      originalDocument: item.originalDocumentId
-        ? ({ documentId: item.originalDocumentId, revision: item.originalRevision } as DocumentInfo)
-        : undefined,
-    });
+    try {
+      return await documentBatchService.create(
+        {
+          operation: previous.operation as 'generate' | 'rewrite',
+          userId,
+          session: sourceSession.data as SessionInfo,
+          clientRequestId: retryRequestId,
+          aiModelInfo: previous.modelSnapshot as AiModelInfo,
+          promptMessages: item.promptSnapshot as EnqueueDocumentBatchInput['promptMessages'],
+          inputSnapshot,
+          ...(parts ? { parts } : {}),
+          sourceRefs: item.sourceRefsSnapshot as DocumentSourceRefs,
+          retrievalEnabled: Boolean(retrievalEnabled),
+          originalDocument: retrySource ? toAuthoritativeDocumentInfo(retrySource) : undefined,
+        },
+        originalFence,
+      );
+    } catch (error) {
+      const concurrent = await getDatabase().query.documentBatchJobs.findFirst({
+        where: and(eq(documentBatchJobs.userId, userId), eq(documentBatchJobs.clientRequestId, retryRequestId)),
+      });
+      if (concurrent) return documentBatchService.get(concurrent.batchId, userId);
+      throw error;
+    }
   },
 };

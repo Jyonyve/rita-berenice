@@ -38,6 +38,7 @@ export const InlineEditableField: FC<InlineEditableFieldProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [value, setValue] = useState(initialValue);
   const containerRef = useRef<HTMLDivElement>(null);
+  const saveInFlight = useRef(false);
 
   // Sync with external changes
   useEffect(() => {
@@ -60,6 +61,7 @@ export const InlineEditableField: FC<InlineEditableFieldProps> = ({
   }, [isEditing, isSaving, initialValue]);
 
   const handleSave = async () => {
+    if (saveInFlight.current) return;
     const trimmedValue = value.trim();
     if (!trimmedValue || trimmedValue === initialValue) {
       setValue(initialValue);
@@ -67,6 +69,7 @@ export const InlineEditableField: FC<InlineEditableFieldProps> = ({
       return;
     }
 
+    saveInFlight.current = true;
     setIsSaving(true);
     try {
       await onSave(trimmedValue);
@@ -75,6 +78,7 @@ export const InlineEditableField: FC<InlineEditableFieldProps> = ({
     } catch (error) {
       console.error('Failed to save inline field:', error);
     } finally {
+      saveInFlight.current = false;
       setIsSaving(false);
     }
   };

@@ -4,7 +4,8 @@ import { apiClient, genApiUrl } from '../../util/clientApiHelpers.js';
 import { useAuth } from '../../provider/index.js';
 import { MODULE_NAMES } from '@rita-berenice/shared/config';
 import { SessionResponse } from '@rita-berenice/shared/api';
-import { SessionContentPolicy, SessionInfo } from '@rita-berenice/shared/domain';
+import { ProfileCdo, SessionContentPolicy, SessionInfo } from '@rita-berenice/shared/domain';
+import { viewerQueryKey } from '../../util/viewerQueryKey.js';
 
 export const useSessionApi = () => {
   const MODULE_NAME = MODULE_NAMES.SESSION;
@@ -20,6 +21,7 @@ export const useSessionApi = () => {
       characterId: string;
       firstCharMessage: string;
       contentPolicy: SessionContentPolicy;
+      title?: string;
     }
   >({
     mutationFn: async (variables) => {
@@ -29,6 +31,28 @@ export const useSessionApi = () => {
     },
     onSuccess: () => {
       // Invalidate all session-related queries since a new session affects all lists
+      queryClient.invalidateQueries({ queryKey: ['sessions'] });
+    },
+  });
+
+  const initializeNewSession = useMutation<
+    { sessionId: string; profileId: string },
+    Error,
+    {
+      sessionId: string;
+      userId: string;
+      characterId: string;
+      title: string;
+      contentPolicy: SessionContentPolicy;
+      profileData: Omit<ProfileCdo, 'sessionId' | 'userId'>;
+    }
+  >({
+    mutationFn: async (variables) => {
+      const url = genApiUrl(MODULE_NAME, 'initializeNewSession');
+      const response = await apiClient.post<{ sessionId: string; profileId: string }>(url, variables);
+      return response.data;
+    },
+    onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['sessions'] });
     },
   });
@@ -55,34 +79,19 @@ export const useSessionApi = () => {
       enabled: !!userId && !!characterId,
     });
 
-  const getSession = (sessionId: string) =>
+  const getSession = (sessionId: string, viewerId?: string) =>
     useQuery<SessionResponse, Error>({
-      queryKey: ['sessions', 'detail', 'getSession', sessionId], // Hierarchical structure
+      queryKey:
+        viewerId === undefined
+          ? ['sessions', 'detail', 'getSession', sessionId]
+          : viewerQueryKey(['sessions', 'detail', 'getSession', sessionId], viewerId),
       queryFn: async () => {
         const url = genApiUrl(MODULE_NAME, 'getSession', [sessionId]);
         const response = await apiClient.get<SessionResponse>(url);
         return response.data;
       },
-      enabled: !!sessionId,
+      enabled: !!sessionId && (viewerId === undefined || !!viewerId),
     });
-
-  /**
-   * Updates session on new message. Called frequently.
-   * Now efficiently invalidates both the specific session AND related lists.
-   */
-  const updateSessionOnNewMessage = useMutation<void, Error, { sessionId: string; latestCharMessage: string }>({
-    mutationFn: async (variables) => {
-      const url = genApiUrl(MODULE_NAME, 'updateSessionOnNewMessage');
-      await apiClient.put(url, variables);
-    },
-    onSuccess: (_, variables) => {
-      // Invalidate the specific session detail
-      queryClient.invalidateQueries({ queryKey: ['sessions', 'detail', 'getSession', variables.sessionId] });
-
-      // Also invalidate all session lists since the "latest message" affects list ordering/preview
-      queryClient.invalidateQueries({ queryKey: ['sessions', 'list'] });
-    },
-  });
 
   /**
    * Updates session on new message. Called frequently.
@@ -181,11 +190,11 @@ export const useSessionApi = () => {
 
   return {
     createSession: createSession.mutateAsync,
+    initializeNewSession: initializeNewSession.mutateAsync,
     getSessionsByUserId,
     getSession,
     initSessionProfileId: initSessionProfileId.mutateAsync,
     updateSession: updateSession.mutateAsync,
-    updateSessionOnNewMessage: updateSessionOnNewMessage.mutateAsync,
     updateSessionUserNote: updateSessionUserNote.mutateAsync,
     updateSessionTitle: updateSessionTitle.mutateAsync,
     updateSessionContentPolicy: updateSessionContentPolicy.mutateAsync,

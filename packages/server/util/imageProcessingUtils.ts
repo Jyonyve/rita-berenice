@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 // server/util/imageProcessor.ts
 // sharp 0.35 ships dual ESM/CJS type definitions without the legacy `export =`
 // namespace, so the processor type is imported as a named type instead of `sharp.Sharp`.
@@ -5,7 +6,6 @@ import sharp, { type Sharp } from 'sharp';
 import fs from 'fs';
 import path from 'path';
 import multer from 'multer';
-import { randomUUID } from 'node:crypto';
 import {
   LIMIT_5MB,
   RUNTIME_CHARACTER_IMAGE_DIR,
@@ -19,14 +19,15 @@ import {
   getUnsupportedImageError,
   ImageFormat,
 } from '@rita-berenice/shared/config';
+import { withDatabaseJobLock } from '../db/postgresClient.js';
 import { flowLogger } from './jsonlLogger.js';
 import {
   appendImageAssetVersion,
   deleteImageAsset,
-  getImageAsset,
-  getCharacterImageStorageDir,
+  listPortraitVersions,
+  portraitManifestPath,
+  readActivePortrait,
   getLoreImageStorageDir,
-  getProfileImageStorageDir,
   getUserImageStorageDir,
   isObjectImageStorageConfigured,
   putImageAsset,
@@ -157,272 +158,173 @@ export const processUserAvatar = async (
   return appendImageAssetVersion(runtimePath, version);
 };
 
-/**
- * Processes character portrait image
- * - Client sends already cropped WebP from canvas
- * - Server converts to lossless WebP with 5:7 aspect ratio
- */
-export const processCharacterImage = async (
-  buffer: Buffer,
-  characterId: string,
-  emotionKey: number,
-  options: Partial<ImageProcessOptions> = {},
-): Promise<string> => {
-  // Use shared config
-  const config: ImageProcessOptions = {
-    format: IMAGE_PROCESSING_CONFIG.CHARACTER_PORTRAIT.format,
-    aspectRatio: ASPECT_RATIO_STRINGS.CHARACTER,
-    ...options,
-  };
+const getPortraitExtension = async (buffer: Buffer): Promise<string> => {
+  const image = sharp(buffer, { failOn: 'warning' });
+  const metadata = await image.metadata();
+  const format = metadata.format === 'heif' && metadata.compression === 'av1' ? 'avif' : metadata.format;
+  const extension = `.${format}`;
+  if (!SUPPORTED_IMAGE_EXTENSIONS.includes(extension)) throw new Error(getUnsupportedImageError());
 
-  const uploadDir = getCharacterImageStorageDir(characterId);
-  ensureDirectoryExists(uploadDir);
-
-  const fileName = `${characterId}_${emotionKey}.${config.format}`;
-  const filePath = path.join(uploadDir, fileName);
-
-  let processor = sharp(buffer);
-
-  // Calculate dimensions for aspect ratio if specified
-  if (config.aspectRatio) {
-    const dimensions = IMAGE_PROCESSING_CONFIG.CHARACTER_PORTRAIT.dimensions;
-    processor = processor.resize(dimensions.width, dimensions.height, {
-      fit: 'cover',
-      position: 'center',
-    });
-  }
-
-  // Apply the configured lossless runtime format
-  processor = applyFormat(processor, config.format);
-
-  if (isObjectImageStorageConfigured()) {
-    await putImageAsset(`${RUNTIME_CHARACTER_IMAGE_DIR}/${characterId}/${fileName}`, await processor.toBuffer());
-  } else {
-    await processor.toFile(filePath);
-  }
-
-  return `${RUNTIME_CHARACTER_IMAGE_DIR}/${characterId}/${fileName}`;
+  // Decode to validate the pixel data. Store the original bytes below.
+  await image.stats();
+  return extension;
 };
 
+const originalPortraitPaths = (assetBase: string) =>
+  SUPPORTED_IMAGE_EXTENSIONS.map((extension) => `${assetBase}_original${extension}`);
+
+// Generation files are invisible to discovery until the manifest is atomically replaced.
+const replacePortraitAssets = async (
+  assetBase: string,
+  portrait: Buffer,
+  extension: string,
+  avatar?: Buffer,
+): Promise<{ portraitPath: string; avatarPath?: string }> => {
+  const digest = createHash('sha256').update(portrait).digest('hex');
+  const avatarDigest = avatar && createHash('sha256').update(avatar).digest('hex');
+  const version = createHash('sha256')
+    .update(digest + (avatarDigest ?? ''))
+    .digest('hex');
+  const generation = `${assetBase}_version_${version}`;
+  const portraitPath = `${generation}_original${extension}`;
+  const previous = await readActivePortrait(assetBase);
+  const avatarPath = avatar ? `${generation}_a.webp` : undefined;
+
+  await putImageAsset(portraitPath, portrait);
+  if (avatarPath && avatar) await putImageAsset(avatarPath, avatar);
+  await putImageAsset(
+    portraitManifestPath(assetBase),
+    Buffer.from(
+      JSON.stringify({
+        portrait: path.posix.basename(portraitPath),
+        avatar: avatarPath ? path.posix.basename(avatarPath) : previous?.avatar,
+      }),
+    ),
+    'application/json',
+  );
+
+  return { portraitPath, avatarPath };
+};
+
+const portraitWrites = new Map<string, Promise<unknown>>();
+
+const serializePortraitWrite = async <T>(key: string, write: () => Promise<T>): Promise<T> => {
+  if (isObjectImageStorageConfigured()) return withDatabaseJobLock(`portrait:${key}`, write);
+
+  const previous = portraitWrites.get(key);
+  const current = previous ? previous.catch(() => undefined).then(write) : write();
+  portraitWrites.set(key, current);
+  try {
+    return await current;
+  } finally {
+    if (portraitWrites.get(key) === current) portraitWrites.delete(key);
+  }
+};
+
+export const processCharacterImage = async (buffer: Buffer, characterId: string, emotionKey: number): Promise<string> =>
+  serializePortraitWrite(`character:${characterId}:${emotionKey}`, async () => {
+    // Previous single-portrait transform:
+    // const { width, height } = IMAGE_PROCESSING_CONFIG.CHARACTER_PORTRAIT.dimensions;
+    // const processor = sharp(buffer).resize(width, height, { fit: 'cover', position: 'center' });
+    // const output = await applyFormat(processor, IMAGE_PROCESSING_CONFIG.CHARACTER_PORTRAIT.format).toBuffer();
+    const extension = await getPortraitExtension(buffer);
+    const assetBase = `${RUNTIME_CHARACTER_IMAGE_DIR}/${characterId}/${characterId}_${emotionKey}`;
+    return (await replacePortraitAssets(assetBase, buffer, extension)).portraitPath;
+  });
+
 /** Processes and replaces a full portrait and its required square avatar as one asset pair. */
+const writeCharacterImagePair = async (
+  portraitBuffer: Buffer,
+  avatarBuffer: Buffer,
+  characterId: string,
+  emotionKey: number,
+): Promise<{ portraitPath: string; avatarPath: string }> => {
+  // Previous portrait transform:
+  // const portraitConfig = IMAGE_PROCESSING_CONFIG.CHARACTER_PORTRAIT;
+  // const { width, height } = portraitConfig.dimensions;
+  // const portraitOutput = await applyFormat(
+  //   sharp(portraitBuffer).resize(width, height, { fit: 'cover', position: 'center' }),
+  //   portraitConfig.format,
+  // ).toBuffer();
+  const avatarConfig = IMAGE_PROCESSING_CONFIG.CHARACTER_AVATAR;
+
+  const extension = await getPortraitExtension(portraitBuffer);
+  const portraitAssetBase = `${RUNTIME_CHARACTER_IMAGE_DIR}/${characterId}/${characterId}_${emotionKey}`;
+
+  const avatarOutput = await applyFormat(
+    sharp(avatarBuffer).resize(avatarConfig.dimensions.width, avatarConfig.dimensions.height, {
+      fit: 'cover',
+      position: 'center',
+    }),
+    avatarConfig.format,
+  ).toBuffer();
+
+  const { portraitPath, avatarPath } = await replacePortraitAssets(
+    portraitAssetBase,
+    portraitBuffer,
+    extension,
+    avatarOutput,
+  );
+  return { portraitPath, avatarPath: avatarPath! };
+};
+
 export const processCharacterImagePair = async (
   portraitBuffer: Buffer,
   avatarBuffer: Buffer,
   characterId: string,
   emotionKey: number,
-): Promise<{ portraitPath: string; avatarPath: string }> => {
-  const portraitConfig = IMAGE_PROCESSING_CONFIG.CHARACTER_PORTRAIT;
-  const avatarConfig = IMAGE_PROCESSING_CONFIG.CHARACTER_AVATAR;
-  const uploadDir = getCharacterImageStorageDir(characterId);
-  ensureDirectoryExists(uploadDir);
-
-  const portraitFileName = `${characterId}_${emotionKey}.${portraitConfig.format}`;
-  const avatarFileName = `${characterId}_${emotionKey}_a.${avatarConfig.format}`;
-  const portraitFilePath = path.join(uploadDir, portraitFileName);
-  const avatarFilePath = path.join(uploadDir, avatarFileName);
-  const portraitRuntimePath = `${RUNTIME_CHARACTER_IMAGE_DIR}/${characterId}/${portraitFileName}`;
-  const avatarRuntimePath = `${RUNTIME_CHARACTER_IMAGE_DIR}/${characterId}/${avatarFileName}`;
-  const portraitDimensions = portraitConfig.dimensions;
-
-  const [portraitOutput, avatarOutput] = await Promise.all([
-    applyFormat(
-      sharp(portraitBuffer).resize(portraitDimensions.width, portraitDimensions.height, {
-        fit: 'cover',
-        position: 'center',
-      }),
-      portraitConfig.format,
-    ).toBuffer(),
-    applyFormat(
-      sharp(avatarBuffer).resize(avatarConfig.dimensions.width, avatarConfig.dimensions.height, {
-        fit: 'cover',
-        position: 'center',
-      }),
-      avatarConfig.format,
-    ).toBuffer(),
-  ]);
-
-  if (isObjectImageStorageConfigured()) {
-    const previousAssets = await Promise.all([getImageAsset(portraitRuntimePath), getImageAsset(avatarRuntimePath)]);
-
-    const writeResults = await Promise.allSettled([
-      putImageAsset(portraitRuntimePath, portraitOutput),
-      putImageAsset(avatarRuntimePath, avatarOutput),
-    ]);
-    const failedWrite = writeResults.find((result): result is PromiseRejectedResult => result.status === 'rejected');
-
-    if (failedWrite) {
-      for (const [index, runtimePath] of [portraitRuntimePath, avatarRuntimePath].entries()) {
-        const previousAsset = previousAssets[index];
-        if (previousAsset) {
-          await putImageAsset(runtimePath, previousAsset.body, previousAsset.contentType);
-        } else {
-          await deleteImageAsset(runtimePath);
-        }
-      }
-      throw failedWrite.reason;
-    }
-
-    return { portraitPath: portraitRuntimePath, avatarPath: avatarRuntimePath };
-  }
-
-  const token = randomUUID();
-  const targets = [portraitFilePath, avatarFilePath];
-  const temporaryPaths = targets.map((target) => `${target}.${token}.tmp`);
-  const backupPaths = targets.map((target) => `${target}.${token}.bak`);
-  const hadExistingTarget = targets.map((target) => fs.existsSync(target));
-  const backedUpTargets = targets.map(() => false);
-  const committedTargets = targets.map(() => false);
-
-  await Promise.all([
-    fs.promises.writeFile(temporaryPaths[0], portraitOutput),
-    fs.promises.writeFile(temporaryPaths[1], avatarOutput),
-  ]);
-
-  try {
-    for (let index = 0; index < targets.length; index += 1) {
-      if (hadExistingTarget[index]) {
-        fs.renameSync(targets[index], backupPaths[index]);
-        backedUpTargets[index] = true;
-      }
-    }
-    for (let index = 0; index < targets.length; index += 1) {
-      fs.renameSync(temporaryPaths[index], targets[index]);
-      committedTargets[index] = true;
-    }
-  } catch (error) {
-    for (let index = 0; index < targets.length; index += 1) {
-      if (committedTargets[index] && fs.existsSync(targets[index])) fs.unlinkSync(targets[index]);
-    }
-    for (let index = 0; index < targets.length; index += 1) {
-      if (backedUpTargets[index] && fs.existsSync(backupPaths[index])) {
-        fs.renameSync(backupPaths[index], targets[index]);
-      }
-    }
-    throw error;
-  } finally {
-    for (const temporaryPath of temporaryPaths) {
-      if (fs.existsSync(temporaryPath)) fs.unlinkSync(temporaryPath);
-    }
-    for (const backupPath of backupPaths) {
-      if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
-    }
-  }
-
-  return {
-    portraitPath: `${RUNTIME_CHARACTER_IMAGE_DIR}/${characterId}/${portraitFileName}`,
-    avatarPath: `${RUNTIME_CHARACTER_IMAGE_DIR}/${characterId}/${avatarFileName}`,
-  };
-};
+): Promise<{ portraitPath: string; avatarPath: string }> =>
+  serializePortraitWrite(`character:${characterId}:${emotionKey}`, () =>
+    writeCharacterImagePair(portraitBuffer, avatarBuffer, characterId, emotionKey),
+  );
 
 /** Processes and replaces a session profile portrait and avatar as one asset pair. */
-export const processProfileImagePair = async (
+const writeProfileImagePair = async (
   portraitBuffer: Buffer,
   avatarBuffer: Buffer,
   profileId: string,
 ): Promise<{ portraitPath: string; avatarPath: string }> => {
-  const portraitConfig = IMAGE_PROCESSING_CONFIG.PROFILE_PORTRAIT;
+  // Previous portrait transform:
+  // const portraitConfig = IMAGE_PROCESSING_CONFIG.PROFILE_PORTRAIT;
+  // const { width, height } = portraitConfig.dimensions;
+  // const portraitOutput = await applyFormat(
+  //   sharp(portraitBuffer).resize(width, height, { fit: 'cover', position: 'center' }),
+  //   portraitConfig.format,
+  // ).toBuffer();
   const avatarConfig = IMAGE_PROCESSING_CONFIG.PROFILE_AVATAR;
-  const uploadDir = getProfileImageStorageDir(profileId);
-  ensureDirectoryExists(uploadDir);
 
   // Match character asset naming. The current single pair is Neutral (emotion key 0).
-  const portraitFileName = `${profileId}_0.${portraitConfig.format}`;
-  const avatarFileName = `${profileId}_0_a.${avatarConfig.format}`;
-  const portraitFilePath = path.join(uploadDir, portraitFileName);
-  const avatarFilePath = path.join(uploadDir, avatarFileName);
-  const portraitRuntimePath = `${RUNTIME_PROFILE_IMAGE_DIR}/${profileId}/${portraitFileName}`;
-  const avatarRuntimePath = `${RUNTIME_PROFILE_IMAGE_DIR}/${profileId}/${avatarFileName}`;
+  const extension = await getPortraitExtension(portraitBuffer);
+  const portraitAssetBase = `${RUNTIME_PROFILE_IMAGE_DIR}/${profileId}/${profileId}_0`;
 
-  const [portraitOutput, avatarOutput] = await Promise.all([
-    applyFormat(
-      sharp(portraitBuffer).resize(portraitConfig.dimensions.width, portraitConfig.dimensions.height, {
-        fit: 'cover',
-        position: 'center',
-      }),
-      portraitConfig.format,
-    ).toBuffer(),
-    applyFormat(
-      sharp(avatarBuffer).resize(avatarConfig.dimensions.width, avatarConfig.dimensions.height, {
-        fit: 'cover',
-        position: 'center',
-      }),
-      avatarConfig.format,
-    ).toBuffer(),
-  ]);
+  const avatarOutput = await applyFormat(
+    sharp(avatarBuffer).resize(avatarConfig.dimensions.width, avatarConfig.dimensions.height, {
+      fit: 'cover',
+      position: 'center',
+    }),
+    avatarConfig.format,
+  ).toBuffer();
 
-  if (isObjectImageStorageConfigured()) {
-    const previousAssets = await Promise.all([getImageAsset(portraitRuntimePath), getImageAsset(avatarRuntimePath)]);
-    const writeResults = await Promise.allSettled([
-      putImageAsset(portraitRuntimePath, portraitOutput),
-      putImageAsset(avatarRuntimePath, avatarOutput),
-    ]);
-    const failedWrite = writeResults.find((result): result is PromiseRejectedResult => result.status === 'rejected');
-
-    if (failedWrite) {
-      for (const [index, runtimePath] of [portraitRuntimePath, avatarRuntimePath].entries()) {
-        const previousAsset = previousAssets[index];
-        if (previousAsset) {
-          await putImageAsset(runtimePath, previousAsset.body, previousAsset.contentType);
-        } else {
-          await deleteImageAsset(runtimePath);
-        }
-      }
-      throw failedWrite.reason;
-    }
-
-    return { portraitPath: portraitRuntimePath, avatarPath: avatarRuntimePath };
-  }
-
-  const token = randomUUID();
-  const targets = [portraitFilePath, avatarFilePath];
-  const temporaryPaths = targets.map((target) => `${target}.${token}.tmp`);
-  const backupPaths = targets.map((target) => `${target}.${token}.bak`);
-  const hadExistingTarget = targets.map((target) => fs.existsSync(target));
-  const backedUpTargets = targets.map(() => false);
-  const committedTargets = targets.map(() => false);
-
-  await Promise.all([
-    fs.promises.writeFile(temporaryPaths[0], portraitOutput),
-    fs.promises.writeFile(temporaryPaths[1], avatarOutput),
-  ]);
-
-  try {
-    for (let index = 0; index < targets.length; index += 1) {
-      if (hadExistingTarget[index]) {
-        fs.renameSync(targets[index], backupPaths[index]);
-        backedUpTargets[index] = true;
-      }
-    }
-    for (let index = 0; index < targets.length; index += 1) {
-      fs.renameSync(temporaryPaths[index], targets[index]);
-      committedTargets[index] = true;
-    }
-  } catch (error) {
-    for (let index = 0; index < targets.length; index += 1) {
-      if (committedTargets[index] && fs.existsSync(targets[index])) fs.unlinkSync(targets[index]);
-    }
-    for (let index = 0; index < targets.length; index += 1) {
-      if (backedUpTargets[index] && fs.existsSync(backupPaths[index])) {
-        fs.renameSync(backupPaths[index], targets[index]);
-      }
-    }
-    throw error;
-  } finally {
-    for (const temporaryPath of temporaryPaths) {
-      if (fs.existsSync(temporaryPath)) fs.unlinkSync(temporaryPath);
-    }
-    for (const backupPath of backupPaths) {
-      if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
-    }
-  }
-
-  return { portraitPath: portraitRuntimePath, avatarPath: avatarRuntimePath };
+  const { portraitPath, avatarPath } = await replacePortraitAssets(
+    portraitAssetBase,
+    portraitBuffer,
+    extension,
+    avatarOutput,
+  );
+  return { portraitPath, avatarPath: avatarPath! };
 };
+
+export const processProfileImagePair = async (
+  portraitBuffer: Buffer,
+  avatarBuffer: Buffer,
+  profileId: string,
+): Promise<{ portraitPath: string; avatarPath: string }> =>
+  serializePortraitWrite(`profile:${profileId}`, () => writeProfileImagePair(portraitBuffer, avatarBuffer, profileId));
 
 /**
  * Processes lore image
  * - Client sends already cropped WebP from canvas
- * - Server converts to lossless WebP with 5:7 aspect ratio
+ * - Server converts to the runtime format without resizing the selected crop
  */
 export const processLoreImage = async (
   buffer: Buffer,
@@ -481,19 +383,24 @@ export const deleteUserAvatar = async (userId: string): Promise<void> => {
  * Deletes character portrait files
  * Checks current format first, then legacy formats for backward compatibility
  */
-export const deleteCharacterImage = async (characterId: string, emotionKey: number): Promise<void> => {
-  const currentFormat = IMAGE_PROCESSING_CONFIG.CHARACTER_PORTRAIT.format;
-  const formats = getDeletionFormats(currentFormat);
+export const deleteCharacterImage = async (characterId: string, emotionKey: number): Promise<void> =>
+  serializePortraitWrite(`character:${characterId}:${emotionKey}`, async () => {
+    const currentFormat = IMAGE_PROCESSING_CONFIG.CHARACTER_PORTRAIT.format;
+    const formats = getDeletionFormats(currentFormat);
 
-  for (const suffix of ['', '_a']) {
-    for (const format of formats) {
-      await deleteImageAsset(
-        `${RUNTIME_CHARACTER_IMAGE_DIR}/${characterId}/${characterId}_${emotionKey}${suffix}.${format}`,
-      );
+    const assetBase = `${RUNTIME_CHARACTER_IMAGE_DIR}/${characterId}/${characterId}_${emotionKey}`;
+    for (const runtimePath of originalPortraitPaths(assetBase)) await deleteImageAsset(runtimePath);
+    for (const suffix of ['', '_a']) {
+      for (const format of formats) {
+        await deleteImageAsset(
+          `${RUNTIME_CHARACTER_IMAGE_DIR}/${characterId}/${characterId}_${emotionKey}${suffix}.${format}`,
+        );
+      }
     }
-  }
-  flowLogger.info('imageProcessingUtils', 'characterImage.deleted', { characterId, emotionKey });
-};
+    await deleteImageAsset(portraitManifestPath(assetBase));
+    for (const runtimePath of await listPortraitVersions(assetBase)) await deleteImageAsset(runtimePath);
+    flowLogger.info('imageProcessingUtils', 'characterImage.deleted', { characterId, emotionKey });
+  });
 
 /**
  * Deletes lore image files

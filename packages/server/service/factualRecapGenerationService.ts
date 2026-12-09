@@ -16,6 +16,8 @@ import { StructuredOutputValidationError } from '../util/structuredOutputUtils.j
 import { llmService } from './llmService.js';
 import {
   buildFactualClaimExtractionMessages,
+  factualTermDictionaryInstructions,
+  serializeFactualTermDictionary,
   buildFactualClaimSource,
   extractFactualClaims,
   factualClaimAuditIssueSchema,
@@ -502,12 +504,16 @@ export const generateClaimBasedFactualRecap = async (
   turns: ChatTurn[],
   userId: string,
   modelInfo: AiModelInfo,
-  options: { audit?: boolean } = {},
+  options: { audit?: boolean; terms?: ReadonlyMap<string, string> } = {},
 ): Promise<GeneratedFactualRecap> => {
+  const { terms } = options;
   let extraction: Awaited<ReturnType<typeof extractFactualClaims>>;
   try {
-    extraction = await runFactualStage('claim_extraction', modelInfo, buildFactualClaimExtractionMessages(turns), () =>
-      extractFactualClaims(turns, modelInfo, userId),
+    extraction = await runFactualStage(
+      'claim_extraction',
+      modelInfo,
+      buildFactualClaimExtractionMessages(turns, terms),
+      () => extractFactualClaims(turns, modelInfo, userId, terms),
     );
   } catch (error) {
     const failedCheck = classifyFactualExtractionFailure(error);
@@ -520,16 +526,17 @@ export const generateClaimBasedFactualRecap = async (
           [],
           () =>
             llmService.repairStructuredLlmOutput(error, userId, factualClaimExtractionSchema, {
-              requiredSchema: factualClaimExtractionInstructions,
+              requiredSchema: `${factualClaimExtractionInstructions}\n${factualTermDictionaryInstructions}\nCanonical dictionary (Korean, official English): ${serializeFactualTermDictionary(terms ?? new Map())}`,
               repairModelInfo: modelInfo,
               reasoningEffort: 'medium',
             }),
           'claim_extraction',
         ),
+        terms,
       );
     } else {
       const extractionRetryMessages = [
-        ...buildFactualClaimExtractionMessages(turns),
+        ...buildFactualClaimExtractionMessages(turns, terms),
         buildChatCompletion(
           'user',
           'The prior extraction failed a generic machine check. Start again from the original source. Copy only the explicit evidenceId strings supplied with passages; set the required quote field to null because the server resolves evidence text from the handle. Keep a compact inventory (usually 24-36; never more than 64), and ensure each term candidate koreanTerm occurs verbatim in its cited passage. The failure code identifies only the violated constraint and supplies no story answer.\n' +
@@ -541,7 +548,7 @@ export const generateClaimBasedFactualRecap = async (
           reasoningEffort: 'medium',
         }),
       );
-      extraction = resolveFactualClaimExtraction(turns, retry);
+      extraction = resolveFactualClaimExtraction(turns, retry, terms);
     }
   }
   return generateClaimBasedFactualRecapFromExtraction(turns, userId, modelInfo, extraction, options);
@@ -551,6 +558,7 @@ export const generateCanonicalFactualRecap = async (
   turns: ChatTurn[],
   userId: string,
   modelInfo: AiModelInfo = RECAP_INNER_OPENROUTER_MODEL,
+  terms?: ReadonlyMap<string, string>,
 ): Promise<GeneratedFactualRecap> => {
   if (!hasRecapModelBudget()) {
     const ordered = validateFactualRecapSourceTurns(turns);
@@ -561,14 +569,14 @@ export const generateCanonicalFactualRecap = async (
         kind: 'factual',
         inputVersion: `${FACTUAL_RECAP_GENERATION_CONTRACT_VERSION}:${canonicalHash(ordered)}`,
       },
-      () => generateCanonicalFactualRecap(turns, userId, modelInfo),
+      () => generateCanonicalFactualRecap(turns, userId, modelInfo, terms),
     );
   }
   const safeModelInfo = {
     ...modelInfo,
     maxTokens: getSafeMaxTokens(modelInfo.model, modelInfo.maxTokens),
   } as AiModelInfo;
-  return generateClaimBasedFactualRecap(validateFactualRecapSourceTurns(turns), userId, safeModelInfo);
+  return generateClaimBasedFactualRecap(validateFactualRecapSourceTurns(turns), userId, safeModelInfo, { terms });
 };
 
 export const renderCanonicalFactualRecap = (generated: GeneratedFactualRecap): string => {

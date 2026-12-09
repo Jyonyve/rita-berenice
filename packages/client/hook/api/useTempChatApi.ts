@@ -3,6 +3,7 @@ import { ApiRequestConfig, apiClient, genApiUrl } from '../../util/clientApiHelp
 import { TempChatResponse } from '@rita-berenice/shared/api';
 import { MODULE_NAMES } from '@rita-berenice/shared/config';
 import { TempChatTurn } from '@rita-berenice/shared/domain';
+import { viewerQueryKey } from '../../util/viewerQueryKey.js';
 
 /**
  * A client-side hook for interacting with the TEMP_CHAT API endpoints.
@@ -14,7 +15,11 @@ export const useTempChatApi = () => {
    * Saves a temporary chat turn object.
    * REFACTORED: Now expects an object { tempTurnId: string; updatedAt: string } from the server.
    */
-  const saveTempChatTurn = useMutation<{ tempTurnId: string; updatedAt: string }, Error, TempChatTurn>({
+  const saveTempChatTurn = useMutation<
+    { tempTurnId: string; updatedAt: string },
+    Error,
+    TempChatTurn & { createOnly?: boolean }
+  >({
     mutationFn: async (tempData) => {
       const url = genApiUrl(MODULE_NAMES.TEMP, 'saveTempChatTurn');
       const response = await apiClient.post<{ tempTurnId: string; updatedAt: string }>(url, tempData);
@@ -34,16 +39,16 @@ export const useTempChatApi = () => {
   /**
    * Fetches a temporary chat turn.
    */
-  const getTempChatTurn = (sessionId: string, sequence: number) =>
+  const getTempChatTurn = (sessionId: string, sequence: number, userId: string) =>
     useQuery<TempChatResponse, Error>({
-      queryKey: ['tempChat', 'detail', 'getTempChatTurn', sessionId, sequence],
+      queryKey: viewerQueryKey(['tempChat', 'detail', 'getTempChatTurn', sessionId, sequence], userId),
       queryFn: async () => {
         const url = genApiUrl(MODULE_NAMES.TEMP, 'getTempChatTurn', [sessionId, sequence]);
         const requestConfig: ApiRequestConfig = { _suppressToast: true, _suppress404Error: true };
         const response = await apiClient.get<TempChatResponse>(url, requestConfig);
         return response.data;
       },
-      enabled: !!sessionId && sequence >= 0,
+      enabled: !!sessionId && !!userId && sequence >= 0,
       retry: false,
     });
 
@@ -59,6 +64,8 @@ export const useTempChatApi = () => {
       queryClient.invalidateQueries({
         queryKey: ['tempChat', 'detail', 'getTempChatTurn', variables.sessionId, variables.sequence],
       });
+      void queryClient.invalidateQueries({ queryKey: ['sessions', 'detail', 'getSession', variables.sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ['sessions', 'list'] });
     },
   });
 

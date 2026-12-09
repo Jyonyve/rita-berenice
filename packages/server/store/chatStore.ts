@@ -1,23 +1,34 @@
 import { invalidateFactualRecaps } from './factualRecapInvalidation.js';
 import { recapStore } from './recapStore.js';
-import { and, asc, desc, eq, gte, inArray, lt, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, inArray, lt, sql } from 'drizzle-orm';
+import { lockSessionForMessageSummary, refreshSessionMessageSummary } from './sessionMessageSummary.js';
 import { ChatResponse, Metadata } from '@rita-berenice/shared/api';
-import { ApiError, ChatTurn, ChatTurnCdo, DisplayTurn } from '@rita-berenice/shared/domain';
+import {
+  ApiError,
+  ChatTurn,
+  ChatTurnCdo,
+  DisplayTurn,
+  type ProfileInfo,
+  type SessionInfo,
+} from '@rita-berenice/shared/domain';
 import {
   chatTurnToMetadata,
   createBasicChatTurn,
   isResponseEditAllowed,
   serializeChatEntries,
+  buildProfileId,
 } from '@rita-berenice/shared/util';
 import { DEFAULT_LOADING_BATCH_TURN_COUNT, RECENT_CHAT_TURN } from '@rita-berenice/shared/config';
 import { getDatabase } from '../db/postgresClient.js';
 import {
   chatTurns as chatTurnTable,
+  tempChatTurns,
   memoryEmbeddings,
   finalizationJobs,
   backgroundJobs,
   recapEditIntents,
   sessions,
+  profiles,
 } from '../db/schema.js';
 import {
   deleteMemoryEmbeddings,
@@ -29,6 +40,7 @@ import { embeddingJobService } from '../service/embeddingJobService.js';
 import { chatTurnToDocument } from '../util/documentUtils.js';
 import { RagTraceContext } from '../util/ragTraceUtils.js';
 import { FilterCriteria } from '../util/schemaUtils.js';
+import { findHistoricalTrackerRepairReference } from '../util/trackerEditUtils.js';
 
 const emptyResponse = (): ChatResponse => ({ chatTurns: [], displayTurns: [] });
 
@@ -88,10 +100,53 @@ const toResponse = (items: ChatTurn[], displayOnly = false): ChatResponse => ({
   displayTurns: items.map(toDisplayTurn),
 });
 
+const enqueueChatTurnEmbedding = async (
+  turn: ChatTurn,
+  db?: import('../util/durableBackgroundQueue.js').DurableQueueDatabase,
+): Promise<void> => {
+  await embeddingJobService.enqueue(
+    {
+      sourceType: 'chat',
+      sourceId: turn.chatTurnId,
+      expectedSourceUpdatedAt: turn.updatedAt,
+      userId: turn.userId,
+      characterId: turn.characterId,
+      sessionId: turn.sessionId,
+      content: chatTurnToDocument(turn),
+      metadata: chatTurnToMetadata(turn) as unknown as Metadata,
+    },
+    db,
+  );
+};
+
+const displayWithTrackerRepair = async (sessionId: string, turns: ChatTurn[], activePresetId?: string) => {
+  const eligible = activePresetId ? turns.filter((turn) => !turn.response.tracker && turn.response.generationId) : [];
+  const rows = eligible.length
+    ? await getDatabase()
+        .select({ data: tempChatTurns.data })
+        .from(tempChatTurns)
+        .where(
+          and(
+            eq(tempChatTurns.sessionId, sessionId),
+            inArray(
+              tempChatTurns.sequence,
+              eligible.map((turn) => turn.sequence),
+            ),
+          ),
+        )
+    : [];
+  const bySequence = new Map(rows.map((row) => [row.data.sequence, row.data]));
+  return turns.map((turn) => {
+    const tracker = findHistoricalTrackerRepairReference(turn, bySequence.get(turn.sequence), activePresetId);
+    return tracker ? { ...turn, response: { ...turn.response, tracker } } : turn;
+  });
+};
+
 export interface StoreChatTurnOptions {
   enqueueEmbedding?: boolean;
   insertOnly?: boolean;
   expectedUpdatedAt?: string;
+  expectedTracker?: NonNullable<ChatTurn['response']['tracker']>;
   invalidateRecaps?: boolean;
   deactivateExistingEmbedding?: boolean;
   /** Preserve auxiliary response tracker edits that do not change the narrative source version. */
@@ -142,6 +197,11 @@ const upsertTurn = async (turn: ChatTurn, options: StoreChatTurnOptions = {}): P
             eq(chatTurnTable.chatTurnId, turn.chatTurnId),
             eq(chatTurnTable.userId, turn.userId),
             eq(chatTurnTable.updatedAt, options.expectedUpdatedAt!),
+            ...(options.expectedTracker
+              ? [
+                  sql`${chatTurnTable.data}->'response'->'tracker' IS NOT DISTINCT FROM ${JSON.stringify(options.expectedTracker)}::jsonb`,
+                ]
+              : []),
           ),
         )
         .returning({ id: chatTurnTable.chatTurnId });
@@ -200,7 +260,18 @@ const upsertTurn = async (turn: ChatTurn, options: StoreChatTurnOptions = {}): P
     });
     if (options.invalidateRecaps) resumeInvalidatedRelationshipRecaps();
   } else if (options.insertOnly) {
-    await getDatabase().insert(chatTurnTable).values(values).onConflictDoNothing();
+    await getDatabase().transaction(async (tx) => {
+      const session = await lockSessionForMessageSummary(tx, turn.sessionId, turn.userId);
+      const rows = await tx
+        .insert(chatTurnTable)
+        .values(values)
+        .onConflictDoNothing()
+        .returning({ id: chatTurnTable.chatTurnId });
+      if (!rows.length) throw new ApiError(409, 'This turn already exists. Use the edit endpoint to update it.');
+      await refreshSessionMessageSummary(tx, session);
+      if (options.enqueueEmbedding !== false) await enqueueChatTurnEmbedding(turn, tx);
+    });
+    return;
   } else {
     const rows = await getDatabase()
       .insert(chatTurnTable)
@@ -214,17 +285,7 @@ const upsertTurn = async (turn: ChatTurn, options: StoreChatTurnOptions = {}): P
     if (!rows.length) throw new ApiError(403, 'Chat turn belongs to another session or user.');
   }
   if (options.enqueueEmbedding === false) return;
-
-  await embeddingJobService.enqueue({
-    sourceType: 'chat',
-    sourceId: turn.chatTurnId,
-    expectedSourceUpdatedAt: turn.updatedAt,
-    userId: turn.userId,
-    characterId: turn.characterId,
-    sessionId: turn.sessionId,
-    content: chatTurnToDocument(turn),
-    metadata: chatTurnToMetadata(turn) as unknown as Metadata,
-  });
+  await enqueueChatTurnEmbedding(turn);
 };
 
 export const chatStore = {
@@ -235,6 +296,124 @@ export const chatStore = {
 
   storeChatTurns: async (turns: ChatTurn[]): Promise<void> => {
     for (const turn of turns) await upsertTurn(turn);
+  },
+
+  /** Inserts a copied session, its cloned profile, and turns atomically without overwriting a target. */
+  duplicateSessionWithChatTurns: async (
+    sourceSessionId: string,
+    targetSessionInfo: SessionInfo,
+    turns: ChatTurn[],
+    options: { enqueueEmbeddings?: boolean } = {},
+  ): Promise<{ profileId: string }> => {
+    if (sourceSessionId === targetSessionInfo.sessionId)
+      throw new ApiError(400, 'Source and target sessions must differ.');
+    const targetProfileId = buildProfileId(targetSessionInfo.sessionId, targetSessionInfo.userId);
+    const now = new Date().toISOString();
+    const storedSession: SessionInfo = {
+      ...targetSessionInfo,
+      profileId: targetProfileId,
+      createdAt: targetSessionInfo.createdAt || now,
+      updatedAt: now,
+    };
+
+    await getDatabase().transaction(async (tx) => {
+      const [source] = await tx
+        .select({
+          data: sessions.data,
+          userId: sessions.userId,
+          characterId: sessions.characterId,
+          profileId: sessions.profileId,
+        })
+        .from(sessions)
+        .where(eq(sessions.sessionId, sourceSessionId));
+      if (!source) throw new ApiError(404, `Source session '${sourceSessionId}' not found.`);
+      if (
+        source.userId !== storedSession.userId ||
+        source.characterId !== storedSession.characterId ||
+        source.data.userId !== source.userId ||
+        source.data.characterId !== source.characterId ||
+        source.profileId !== source.data.profileId ||
+        source.data.userId !== storedSession.userId ||
+        source.data.characterId !== storedSession.characterId
+      ) {
+        throw new ApiError(403, 'Target session owner and character must match the source session.');
+      }
+      const [existingTarget] = await tx
+        .select({ sessionId: sessions.sessionId })
+        .from(sessions)
+        .where(eq(sessions.sessionId, storedSession.sessionId));
+      if (existingTarget) throw new ApiError(409, `Target session '${storedSession.sessionId}' already exists.`);
+      const [sourceProfile] = await tx
+        .select({ data: profiles.data, profileId: profiles.profileId, userId: profiles.userId })
+        .from(profiles)
+        .where(eq(profiles.sessionId, sourceSessionId));
+      if (!sourceProfile) throw new ApiError(409, `Source session '${sourceSessionId}' has no profile to duplicate.`);
+      if (
+        sourceProfile.userId !== source.userId ||
+        sourceProfile.data.userId !== source.userId ||
+        sourceProfile.data.sessionId !== sourceSessionId ||
+        sourceProfile.profileId !== source.data.profileId
+      ) {
+        throw new ApiError(409, `Source session '${sourceSessionId}' profile does not match its stored owner and ID.`);
+      }
+
+      const targetProfile: ProfileInfo = {
+        ...sourceProfile.data,
+        profileId: targetProfileId,
+        sessionId: storedSession.sessionId,
+        userId: storedSession.userId,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await tx.insert(sessions).values({
+        sessionId: storedSession.sessionId,
+        userId: storedSession.userId,
+        characterId: storedSession.characterId,
+        profileId: targetProfileId,
+        status: storedSession.status,
+        data: storedSession,
+        createdAt: storedSession.createdAt,
+        updatedAt: storedSession.updatedAt,
+      });
+      await tx.insert(profiles).values({
+        profileId: targetProfile.profileId,
+        sessionId: targetProfile.sessionId,
+        userId: targetProfile.userId,
+        showName: targetProfile.showName,
+        data: targetProfile,
+        createdAt: targetProfile.createdAt,
+        updatedAt: targetProfile.updatedAt,
+      });
+      for (const turn of turns) {
+        if (
+          turn.sessionId !== storedSession.sessionId ||
+          turn.userId !== storedSession.userId ||
+          turn.characterId !== storedSession.characterId ||
+          turn.profileId !== targetProfileId
+        ) {
+          throw new ApiError(400, 'A copied chat turn does not match the target session identity.');
+        }
+      }
+      if (turns.length > 0) {
+        await tx.insert(chatTurnTable).values(
+          turns.map((turn) => ({
+            chatTurnId: turn.chatTurnId,
+            sessionId: turn.sessionId,
+            characterId: turn.characterId,
+            profileId: turn.profileId,
+            userId: turn.userId,
+            sequence: turn.sequence,
+            data: turn,
+            createdAt: turn.createdAt || now,
+            updatedAt: turn.updatedAt || now,
+          })),
+        );
+      }
+    });
+    if (options.enqueueEmbeddings !== false) {
+      for (const turn of turns) await enqueueChatTurnEmbedding(turn);
+    }
+    return { profileId: targetProfileId };
   },
 
   getChatTurn: async (chatTurnId: string): Promise<ChatResponse> => {
@@ -269,16 +448,36 @@ export const chatStore = {
 
   // Queries directly instead of narrowing `getAllChatTurns`: going through it would build the
   // documents/metadatas payload for every turn first, only to throw it away here.
-  getAllDisplayTurns: async (sessionId: string): Promise<ChatResponse> => {
+  getAllDisplayTurns: async (sessionId: string, activePresetId?: string): Promise<ChatResponse> => {
     const rows = await getDatabase()
       .select({ data: chatTurnTable.data })
       .from(chatTurnTable)
       .where(eq(chatTurnTable.sessionId, sessionId))
       .orderBy(asc(chatTurnTable.sequence));
-    return toResponse(
-      rows.map((row) => row.data),
-      true,
-    );
+    const turns = rows.map((row) => row.data);
+    const eligibleTurns = activePresetId
+      ? turns.filter((turn) => !turn.response.tracker && turn.response.generationId)
+      : [];
+    const tempRows = eligibleTurns.length
+      ? await getDatabase()
+          .select({ data: tempChatTurns.data })
+          .from(tempChatTurns)
+          .where(
+            and(
+              eq(tempChatTurns.sessionId, sessionId),
+              inArray(
+                tempChatTurns.sequence,
+                eligibleTurns.map((turn) => turn.sequence),
+              ),
+            ),
+          )
+      : [];
+    const tempBySequence = new Map(tempRows.map((row) => [row.data.sequence, row.data]));
+    const displayTurns = turns.map((turn) => {
+      const tracker = findHistoricalTrackerRepairReference(turn, tempBySequence.get(turn.sequence), activePresetId);
+      return tracker ? { ...turn, response: { ...turn.response, tracker } } : turn;
+    });
+    return toResponse(displayTurns, true);
   },
 
   /**
@@ -289,16 +488,25 @@ export const chatStore = {
    */
   getDisplayTurnsBeforeSequence: async (
     sessionId: string,
-    beforeSequence: number,
+    beforeSequence: number | undefined,
     limit: number = DEFAULT_LOADING_BATCH_TURN_COUNT,
+    activePresetId?: string,
   ): Promise<ChatResponse> => {
     const rows = await getDatabase()
       .select({ data: chatTurnTable.data })
       .from(chatTurnTable)
-      .where(and(eq(chatTurnTable.sessionId, sessionId), lt(chatTurnTable.sequence, beforeSequence)))
+      .where(
+        and(
+          eq(chatTurnTable.sessionId, sessionId),
+          beforeSequence === undefined ? undefined : lt(chatTurnTable.sequence, beforeSequence),
+        ),
+      )
       .orderBy(desc(chatTurnTable.sequence))
       .limit(limit);
-    return toResponse(rows.map((row) => row.data).reverse(), true);
+    return toResponse(
+      await displayWithTrackerRepair(sessionId, rows.map((row) => row.data).reverse(), activePresetId),
+      true,
+    );
   },
 
   getChatTurnBySequence: async (sessionId: string, sequence: number): Promise<ChatResponse> => {
@@ -393,7 +601,12 @@ export const chatStore = {
   updateChatTurn: async (
     chatTurnId: string,
     updates: Partial<Pick<ChatTurn, 'request' | 'response'>>,
-  ): Promise<{ chatTurnId: string }> => {
+    expectedUpdatedAt: string,
+    options: {
+      expectedTracker?: NonNullable<ChatTurn['response']['tracker']>;
+      preserveTracker?: boolean;
+    } = {},
+  ): Promise<{ chatTurnId: string; updatedAt: string }> => {
     const existing = await getDatabase().query.chatTurns.findFirst({
       where: eq(chatTurnTable.chatTurnId, chatTurnId),
     });
@@ -418,7 +631,8 @@ export const chatStore = {
     updatedTurn.createdAt = existing.data.createdAt;
     updatedTurn.updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString();
     await upsertTurn(updatedTurn, {
-      expectedUpdatedAt: existing.updatedAt,
+      expectedUpdatedAt,
+      ...options,
       invalidateRecaps: true,
       deactivateExistingEmbedding: true,
       enqueueEmbedding: false,
@@ -426,13 +640,14 @@ export const chatStore = {
     const { finalizationJobService } = await import('../service/finalizationJobService.js');
     finalizationJobService.invalidate(updatedTurn.sessionId, updatedTurn.sequence);
     await finalizationJobService.enqueue(updatedTurn);
-    return { chatTurnId };
+    return { chatTurnId, updatedAt: updatedTurn.updatedAt };
   },
 
   /** Persist only auxiliary tracker corrections without changing source timestamps or embeddings. */
   updateChatTurnTracker: async (
     chatTurnId: string,
     expectedUpdatedAt: string,
+    expectedTracker: ChatTurn['response']['tracker'],
     tracker: ChatTurn['response']['tracker'],
   ): Promise<{ chatTurnId: string }> => {
     if (!tracker) throw new ApiError(400, 'A tracker value is required.');
@@ -443,7 +658,13 @@ export const chatStore = {
       .set({
         data: sql`jsonb_set(${chatTurnTable.data}, '{response,tracker}', ${JSON.stringify(tracker)}::jsonb, true)`,
       })
-      .where(and(eq(chatTurnTable.chatTurnId, chatTurnId), eq(chatTurnTable.updatedAt, expectedUpdatedAt)))
+      .where(
+        and(
+          eq(chatTurnTable.chatTurnId, chatTurnId),
+          eq(chatTurnTable.updatedAt, expectedUpdatedAt),
+          sql`nullif(${chatTurnTable.data}->'response'->'tracker', 'null'::jsonb) IS NOT DISTINCT FROM ${expectedTracker === undefined ? null : JSON.stringify(expectedTracker)}::jsonb`,
+        ),
+      )
       .returning({ id: chatTurnTable.chatTurnId });
     if (!rows.length) {
       const exists = await getDatabase().query.chatTurns.findFirst({
@@ -461,7 +682,7 @@ export const chatStore = {
    * renumbering) along with their embeddings. Runs as a single transaction so a mid-run
    * failure leaves nothing partially deleted.
    *
-   * Deliberately leaves temp_chat_turns untouched: any temp row at or after fromSequence
+   * Deliberately retains temporary candidates: any temp row at or after fromSequence
    * survives as an orphan. This is what lets reroll work with no extra machinery - the
    * caller deletes from (target turn - 1) onward, so the preceding turn's original temp
    * candidates survive and resurface as "the next temp turn after the latest fixed turn"
@@ -470,7 +691,7 @@ export const chatStore = {
    */
   deleteChatTurnsFromSequence: async (sessionId: string, fromSequence: number): Promise<{ deletedCount: number }> => {
     const deletedChatTurnIds = await getDatabase().transaction(async (tx) => {
-      await tx.select({ id: sessions.sessionId }).from(sessions).where(eq(sessions.sessionId, sessionId)).for('update');
+      const session = await lockSessionForMessageSummary(tx, sessionId);
       const targets = await tx
         .select({ chatTurnId: chatTurnTable.chatTurnId, userId: chatTurnTable.userId })
         .from(chatTurnTable)
@@ -498,6 +719,20 @@ export const chatStore = {
         await tx.delete(chatTurnTable).where(inArray(chatTurnTable.chatTurnId, chatTurnIds));
       }
 
+      // Keep the reopened candidates, but fence pending writes and retire later previews.
+      const tempVersion = sql`date_trunc('milliseconds', ${tempChatTurns.updatedAt}) + interval '1 millisecond'`;
+      await tx
+        .update(tempChatTurns)
+        .set({
+          updatedAt: tempVersion,
+          data: sql`jsonb_set(
+            case when ${gt(tempChatTurns.sequence, fromSequence)} then ${tempChatTurns.data} - 'sessionPreviewSetNo'
+            else ${tempChatTurns.data} end, '{updatedAt}',
+            to_jsonb(to_char((${tempVersion}) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+          )`,
+        })
+        .where(and(eq(tempChatTurns.sessionId, sessionId), gte(tempChatTurns.sequence, fromSequence)));
+      await refreshSessionMessageSummary(tx, session);
       return chatTurnIds;
     });
 

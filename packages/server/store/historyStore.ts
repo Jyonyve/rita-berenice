@@ -13,7 +13,7 @@ import {
 import { embeddingJobService } from '../service/embeddingJobService.js';
 import { historyToDocument } from '../util/documentUtils.js';
 import { FilterCriteria } from '../util/schemaUtils.js';
-import { getHistoryImageUrl } from '../util/imageStorageUtils.js';
+import { getHistoryImageUrls } from '../util/imageStorageUtils.js';
 import { RagTraceContext } from '../util/ragTraceUtils.js';
 
 const emptyResponse = (): HistoryResponse => ({
@@ -24,19 +24,29 @@ const emptyResponse = (): HistoryResponse => ({
   historyImageUrls: {},
 });
 
-const toResponse = async (items: HistoryInfo[]): Promise<HistoryResponse> => {
-  const imageEntries = await Promise.all(
-    items.map(async (item) => [item.historyId, await getHistoryImageUrl(item.characterId, item.historyId)] as const),
-  );
+export const buildHistoryResponse = async (
+  items: HistoryInfo[],
+  includeImages = true,
+  loadImages = getHistoryImageUrls,
+): Promise<HistoryResponse> => {
+  const imageEntries = includeImages
+    ? await Promise.all(
+        [...new Set(items.map((item) => item.characterId))].map(async (characterId) =>
+          loadImages(
+            characterId,
+            items.filter((item) => item.characterId === characterId).map((item) => item.historyId),
+          ),
+        ),
+      )
+    : [];
+  const historyImageUrls = Object.assign({}, ...imageEntries);
 
   return {
     historyInfo: items[0] ?? ({} as HistoryInfo),
     historyContent: items[0]?.content ?? '',
     historyInfos: items,
     historyContents: items.map((item) => item.content),
-    historyImageUrls: Object.fromEntries(
-      imageEntries.filter((entry): entry is readonly [string, string] => Boolean(entry[1])),
-    ),
+    historyImageUrls,
   };
 };
 
@@ -51,6 +61,7 @@ export const buildHistoryScopeWhere = (characterId: string, creatorUserId: strin
 export const historyStore = {
   storeHistory: async (historyInfo: HistoryInfo): Promise<{ historyId: string }> => {
     const now = new Date().toISOString();
+    const updatedAt = historyInfo.updatedAt || now;
     const storedRows = await getDatabase()
       .insert(histories)
       .values({
@@ -60,7 +71,7 @@ export const historyStore = {
         category: historyInfo.category,
         data: historyInfo,
         createdAt: historyInfo.createdAt || now,
-        updatedAt: historyInfo.updatedAt || now,
+        updatedAt,
       })
       .onConflictDoUpdate({
         target: histories.historyId,
@@ -70,7 +81,7 @@ export const historyStore = {
           userId: historyInfo.userId,
           category: historyInfo.category,
           data: historyInfo,
-          updatedAt: historyInfo.updatedAt || now,
+          updatedAt,
         },
       })
       .returning({ historyId: histories.historyId });
@@ -84,6 +95,7 @@ export const historyStore = {
       characterId: historyInfo.characterId,
       content: historyToDocument(historyInfo),
       metadata: historyToMetadata(historyInfo) as unknown as Metadata,
+      expectedSourceUpdatedAt: updatedAt,
     });
     return { historyId: historyInfo.historyId };
   },
@@ -101,7 +113,7 @@ export const historyStore = {
     const row = await getDatabase().query.histories.findFirst({
       where: and(eq(histories.historyId, historyId), eq(histories.userId, ownerUserId)),
     });
-    return row ? await toResponse([row.data]) : emptyResponse();
+    return row ? await buildHistoryResponse([row.data]) : emptyResponse();
   },
 
   getHistories: async (characterId: string, ownerUserId?: string): Promise<HistoryResponse> => {
@@ -113,7 +125,22 @@ export const historyStore = {
           ? and(eq(histories.characterId, characterId), eq(histories.userId, ownerUserId))
           : eq(histories.characterId, characterId),
       );
-    return await toResponse(rows.map((row) => row.data));
+    return await buildHistoryResponse(rows.map((row) => row.data));
+  },
+
+  getHistoriesText: async (characterId: string, ownerUserId?: string): Promise<HistoryResponse> => {
+    const rows = await getDatabase()
+      .select({ data: histories.data })
+      .from(histories)
+      .where(
+        ownerUserId
+          ? and(eq(histories.characterId, characterId), eq(histories.userId, ownerUserId))
+          : eq(histories.characterId, characterId),
+      );
+    return await buildHistoryResponse(
+      rows.map((row) => row.data),
+      false,
+    );
   },
 
   deleteHistory: async (historyId: string): Promise<void> => {
@@ -154,7 +181,10 @@ export const historyStore = {
       .where(buildHistoryScopeWhere(characterId, creatorUserId, sourceIds))
       .limit(sourceIds.length);
     const byId = new Map(rows.map((row) => [row.data.historyId, row.data]));
-    return await toResponse(sourceIds.map((sourceId) => byId.get(sourceId)).filter(Boolean) as HistoryInfo[]);
+    return await buildHistoryResponse(
+      sourceIds.map((sourceId) => byId.get(sourceId)).filter(Boolean) as HistoryInfo[],
+      false,
+    );
   },
 
   // Mirrors chatStore.queryChatTurnsByKeywords / recapStore.queryRecapsByKeywords: a
@@ -181,7 +211,10 @@ export const historyStore = {
       .where(buildHistoryScopeWhere(characterId, creatorUserId, sourceIds))
       .limit(sourceIds.length);
     const byId = new Map(rows.map((row) => [row.data.historyId, row.data]));
-    return toResponse(sourceIds.map((sourceId) => byId.get(sourceId)).filter(Boolean) as HistoryInfo[]);
+    return buildHistoryResponse(
+      sourceIds.map((sourceId) => byId.get(sourceId)).filter(Boolean) as HistoryInfo[],
+      false,
+    );
   },
 
   clearCollectionCache: (): void => {},

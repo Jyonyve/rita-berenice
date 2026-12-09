@@ -33,8 +33,33 @@ export const buildTrackerSrcDoc = (html: string, name: string, theme?: Theme): s
 };
 
 export const getTrackerDefinition = (tracker: ConversationTracker) => {
-  const definition = getTrackerPreset(tracker.preset.id);
-  return definition?.version === tracker.preset.version ? definition : undefined;
+  const id = tracker.preset?.id;
+  const version = tracker.preset?.version;
+  if (typeof id !== 'string' || !id || typeof version !== 'string' || !version) return undefined;
+  return getTrackerPreset(id, version);
+};
+
+export const resolveRenderableTrackerValues = (
+  tracker: ConversationTracker,
+  definition: NonNullable<ReturnType<typeof getTrackerDefinition>>,
+): Record<string, string> | undefined => {
+  const values = tracker.values;
+  if (tracker.status !== 'complete' || !values || typeof values !== 'object' || Array.isArray(values)) return undefined;
+  if (validateTrackerValues(definition, values)) return values;
+
+  const isLegacyPreset = definition.id === 'starter-original-legacy' || definition.id === 'starter-spinoff-legacy';
+  if (!isLegacyPreset) return undefined;
+  const keys = definition.fields.map(({ key }) => key).sort();
+  if (Object.keys(values).sort().join('\0') !== keys.join('\0')) return undefined;
+  const normalized: Record<string, string> = {};
+  for (const key of keys) {
+    const value = values[key];
+    if (typeof value === 'string') normalized[key] = value;
+    else if (typeof value === 'boolean') normalized[key] = String(value);
+    else if (typeof value === 'number' && Number.isFinite(value)) normalized[key] = String(value);
+    else return undefined;
+  }
+  return validateTrackerValues(definition, normalized) ? normalized : undefined;
 };
 
 export const ConversationTrackerDisplay = ({ tracker }: { tracker: ConversationTracker }) => {
@@ -42,17 +67,17 @@ export const ConversationTrackerDisplay = ({ tracker }: { tracker: ConversationT
   const observerRef = useRef<ResizeObserver>(undefined);
   const theme = useTheme();
   const definition = getTrackerDefinition(tracker);
+  const renderableValues = definition ? resolveRenderableTrackerValues(tracker, definition) : undefined;
   const html =
-    definition && tracker.status === 'complete' && tracker.values && validateTrackerValues(definition, tracker.values)
-      ? renderTrackerTemplate(definition, tracker.values, {
+    definition && renderableValues
+      ? renderTrackerTemplate(definition, renderableValues, {
           characterName: tracker.characterName,
           userName: tracker.userName,
         })
       : '';
 
-  const isLegacyPreset =
-    tracker.preset.id === 'starter-original-legacy' || tracker.preset.id === 'starter-spinoff-legacy';
-  const srcDoc = html ? buildTrackerSrcDoc(html, tracker.preset.name, theme) : '';
+  const isLegacyPreset = definition?.id === 'starter-original-legacy' || definition?.id === 'starter-spinoff-legacy';
+  const srcDoc = html ? buildTrackerSrcDoc(html, definition?.name ?? '', theme) : '';
 
   const measureFrame = useCallback(() => {
     const frame = frameRef.current;

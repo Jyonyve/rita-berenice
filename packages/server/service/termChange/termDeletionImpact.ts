@@ -83,6 +83,8 @@ export interface DeletionImpactContext {
    * rather than defaulting it would turn an absent hash into a fabricated one.
    */
   preDeletionTermMapHashes?: ReadonlyMap<string, string>;
+  /** Previous session-first dictionaries whose recorded hash is still exact evidence for this deletion. */
+  historicalPreDeletionTermMapHashes?: ReadonlyMap<string, string>;
   /**
    * Phase 6. The scopes whose term map this delete **provably changes**, keyed the same way.
    *
@@ -412,7 +414,8 @@ export const classifyDeletionImpact = (
   const provesDerivationByTermMapHash =
     candidate.scopeId !== undefined &&
     candidate.lineage?.termMapHash !== undefined &&
-    candidate.lineage.termMapHash === context.preDeletionTermMapHashes?.get(candidate.scopeId);
+    (candidate.lineage.termMapHash === context.preDeletionTermMapHashes?.get(candidate.scopeId) ||
+      candidate.lineage.termMapHash === context.historicalPreDeletionTermMapHashes?.get(candidate.scopeId));
   const derivationProven = provesDerivation || provesDerivationByTermMapHash;
 
   // 4. Lineage that positively excludes the term. The artifact was built from a term map that did not

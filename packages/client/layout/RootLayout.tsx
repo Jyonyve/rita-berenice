@@ -30,6 +30,12 @@ import { LoreManagerDialog } from '../page/lore/LoreManagerDialog.js';
 import { getImageViewerPaperSx } from '../style/imageViewerStyles.js';
 import { ProfileForm } from '../page/character/ProfileForm.tsx';
 
+export class RouteLoadError extends Error {
+  constructor(cause: unknown) {
+    super('Failed to load route module', { cause });
+  }
+}
+
 interface LoginModalProps {
   loginOpen: boolean;
   handleCloseLogin: () => void;

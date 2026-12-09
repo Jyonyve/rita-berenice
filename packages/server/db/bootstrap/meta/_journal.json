@@ -8,6 +8,13 @@
       "when": 1793770447206,
       "tag": "0000_fresh_install_schema",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1793770447207,
+      "tag": "0001_document_operation_recovery",
+      "breakpoints": true
     }
   ]
 }

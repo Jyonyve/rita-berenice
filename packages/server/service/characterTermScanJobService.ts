@@ -3,16 +3,20 @@ import { getDatabase, withDatabaseJobLock } from '../db/postgresClient.js';
 import { characters } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
 import { createHash } from 'node:crypto';
-import { CharacterInfo } from '@rita-berenice/shared/domain';
+import { characterTermScanTimestampsMatch, type CharacterTermScanSource } from '../util/characterTermScanUtils.js';
 import { termStore } from '../store/termStore.js';
 import { BackgroundJobQueue, BackgroundJobSnapshot } from '../util/backgroundJobQueue.js';
 import { createOperationLogger, serializeError } from '../util/jsonlLogger.js';
 import { llmService } from './llmService.js';
+import { buildCharacterTermScanSource } from '../util/characterTermScanUtils.js';
+
+export { buildCharacterTermScanSource } from '../util/characterTermScanUtils.js';
 
 export interface CharacterTermScanJobInput {
   characterId: string;
   userId: string;
   sourceText: string;
+  sourceUpdatedAt: string;
 }
 
 export interface CharacterTermScanJobResult {
@@ -25,43 +29,73 @@ export type CharacterTermScanJobSnapshot = BackgroundJobSnapshot<CharacterTermSc
 
 type CharacterTermScanWorker = (input: CharacterTermScanJobInput) => Promise<CharacterTermScanJobResult>;
 
-export const buildCharacterTermScanSource = (
-  character: Pick<CharacterInfo, 'name' | 'showName' | 'title' | 'worldIntroduction' | 'description' | 'instruction'>,
-): string =>
-  [
-    character.name,
-    character.showName,
-    character.title,
-    character.worldIntroduction,
-    character.description,
-    character.instruction,
-  ]
-    .map((value) => value?.trim())
-    .filter(Boolean)
-    .join('\n\n');
+export interface CharacterTermScanCurrentSource {
+  userId: string;
+  updatedAt: string | Date;
+  data: CharacterTermScanSource;
+}
+
+export const matchesCharacterTermScanSource = (
+  input: CharacterTermScanJobInput,
+  current: CharacterTermScanCurrentSource | undefined,
+): boolean =>
+  Boolean(
+    current &&
+      current.userId === input.userId &&
+      characterTermScanTimestampsMatch(current.updatedAt, input.sourceUpdatedAt) &&
+      buildCharacterTermScanSource(current.data) === input.sourceText,
+  );
+
+export interface CharacterTermScanWorkerDependencies {
+  readCurrent: (characterId: string) => Promise<CharacterTermScanCurrentSource | undefined>;
+  extract: (sourceText: string, userId: string) => Promise<Array<{ koreanTerm: string; englishTerm: string }>>;
+  storeIfCurrent: (
+    input: CharacterTermScanJobInput,
+    mappings: Array<{ koreanTerm: string; englishTerm: string }>,
+  ) => Promise<{ sourceCurrent: boolean; resolvedTerms: Map<string, string> }>;
+}
+
+export const createCharacterTermScanWorker =
+  (dependencies: CharacterTermScanWorkerDependencies): CharacterTermScanWorker =>
+  async (input) => {
+    const current = await dependencies.readCurrent(input.characterId);
+    if (!matchesCharacterTermScanSource(input, current))
+      return { characterId: input.characterId, extractedTermCount: 0, resolvedTermCount: 0 };
+    const extractedTerms = await dependencies.extract(input.sourceText, input.userId);
+    const applied = await dependencies.storeIfCurrent(input, extractedTerms);
+    return {
+      characterId: input.characterId,
+      extractedTermCount: extractedTerms.length,
+      resolvedTermCount: applied.sourceCurrent ? applied.resolvedTerms.size : 0,
+    };
+  };
 
 const scanCharacterTerms: CharacterTermScanWorker = async (input) => {
   // Character creation has no chat turn to inherit a provider from, so the model is chosen from
   // the keys this user has registered. Pinned to OpenAI, this call failed outright for anyone
   // who chats on Google or OpenRouter.
-  const utilityModelInfo = await llmService.resolveUserUtilityModelInfo(input.userId);
-  const extractedTerms = await llmService.extractCharacterTerms(input.sourceText, input.userId, utilityModelInfo);
-  // The source text is handed to the store so admission can require every stored candidate to occur
-  // in the character text it was extracted from.
-  const resolvedTerms = await termStore.storeMissingCharacterTermMappings(
-    input.characterId,
-    extractedTerms,
-    input.sourceText,
-  );
-  return {
-    characterId: input.characterId,
-    extractedTermCount: extractedTerms.length,
-    resolvedTermCount: resolvedTerms.size,
-  };
+  return createCharacterTermScanWorker({
+    readCurrent: async (characterId) => {
+      const row = await getDatabase().query.characters.findFirst({ where: eq(characters.characterId, characterId) });
+      return row ? { userId: row.userId, updatedAt: row.updatedAt, data: row.data } : undefined;
+    },
+    extract: async (sourceText, userId) => {
+      const utilityModelInfo = await llmService.resolveUserUtilityModelInfo(userId);
+      return llmService.extractCharacterTerms(sourceText, userId, utilityModelInfo);
+    },
+    storeIfCurrent: (jobInput, mappings) =>
+      termStore.storeMissingCharacterTermMappingsIfCurrent(
+        jobInput.characterId,
+        jobInput.userId,
+        jobInput.sourceUpdatedAt,
+        jobInput.sourceText,
+        mappings,
+      ),
+  })(input);
 };
 
 const buildJobId = (input: CharacterTermScanJobInput): string =>
-  `character-term-scan:${input.characterId}:${createHash('sha256').update(input.sourceText).digest('hex')}`;
+  `character-term-scan:${input.characterId}:${input.sourceUpdatedAt}:${createHash('sha256').update(input.sourceText).digest('hex')}`;
 
 export const createCharacterTermScanJobService = (worker: CharacterTermScanWorker = scanCharacterTerms) => {
   const latestJobIdsByCharacter = new Map<string, string>();
@@ -109,20 +143,7 @@ export const createCharacterTermScanJobService = (worker: CharacterTermScanWorke
 
 const durableQueue = new DurableBackgroundQueue<CharacterTermScanJobInput, CharacterTermScanJobResult>(
   'character-term-scan',
-  (input) =>
-    withDatabaseJobLock(`character-term-scan:${input.characterId}`, async () => {
-      const current = await getDatabase().query.characters.findFirst({
-        where: eq(characters.characterId, input.characterId),
-      });
-      if (
-        !current ||
-        current.userId !== input.userId ||
-        buildCharacterTermScanSource(current.data) !== input.sourceText
-      ) {
-        return { characterId: input.characterId, extractedTermCount: 0, resolvedTermCount: 0 };
-      }
-      return scanCharacterTerms(input);
-    }),
+  (input) => withDatabaseJobLock(`character-term-scan:${input.characterId}`, () => scanCharacterTerms(input)),
 );
 export const characterTermScanJobService = {
   enqueue: (input: CharacterTermScanJobInput) => durableQueue.enqueue(buildJobId(input), input),

@@ -27,7 +27,7 @@ import { Controller, useForm } from 'react-hook-form';
 import { GlassButton, ImageCropModal, SolidMetallicButton } from '../../layout/component/index.js';
 import { AdultSwitch } from '../../layout/component/AdultSwitch.js';
 import { innerSpacing } from '../../style/index.js';
-import { getGenderSelectLabel, getLangText } from '../../util/translateUtils.js';
+import { getGenderSelectLabel, formatLang, getLangText } from '../../util/translateUtils.js';
 import { ProfilePreviewList } from './ProfilePreviewList.jsx';
 import { useResponsive } from '../../hook/useResponsive.js';
 import {
@@ -40,9 +40,12 @@ import {
 import { ProfileInfo, ProfileCdo, SessionContentPolicy } from '@rita-berenice/shared/domain';
 import { useProfileApi } from '../../hook/api/useProfileApi.js';
 import { useToast } from '../../provider/ToastProvider.js';
+import { useLanguage } from '../../provider/LanguageProvider.js';
 import { cleanupBlobUrl, processCroppedImage } from '../../util/cropImageUtils.js';
-import { getClientErrorMessage } from '../../util/clientApiHelpers.js';
-import { getCharacterCropAspect, getCharacterCropOutputSize, type CharacterCropStage } from './characterImageCrop.js';
+import { apiClient, genApiUrl, getClientErrorMessage } from '../../util/clientApiHelpers.js';
+import { isEditorConflict, profileEditPayload, reconcileProfile } from './editorVersion.js';
+import { getCharacterCropAspect, getCharacterCropOutputSize } from './characterImageCrop.js';
+import { mobileVisualViewportDialogSx } from '../../style/mobileDialogStyles.js';
 
 const profileDialogSx: SxProps<Theme> = (theme) => ({
   '& .MuiBackdrop-root': {
@@ -90,7 +93,11 @@ export interface ProfileFormProps {
   avatarUrl?: string;
   open?: boolean; // For modal mode (edit)
   onClose?: () => void; // For modal mode (edit)
-  onSubmit: (profileData: ProfileCdo | ProfileInfo, contentPolicy?: SessionContentPolicy) => Promise<void>;
+  onSubmit: (
+    profileData: ProfileCdo | ProfileInfo,
+    contentPolicy?: SessionContentPolicy,
+    sessionTitle?: string,
+  ) => Promise<void>;
   showTemplateSelector?: boolean; // Only for create mode
 }
 
@@ -109,30 +116,44 @@ export const ProfileForm: FC<ProfileFormProps> = ({
     handleSubmit,
     control,
     reset,
+    getValues,
     formState: { isSubmitting, errors },
   } = useForm<ProfileCdo>({ defaultValues: getInitialFormData(userId, profile), mode: 'onBlur' });
 
   const { isSmallScreen } = useResponsive();
   const { addToast } = useToast();
+  const { lang } = useLanguage();
+  const submitInFlight = useRef(false);
+  const baseProfileRef = useRef(profile);
+  const identityGenerationRef = useRef(0);
+  const [conflict, setConflict] = useState(false);
+  const [latest, setLatest] = useState<ProfileInfo>();
+  const [isSavingProfile, setIsSavingProfile] = useState(false);
+  const [submitError, setSubmitError] = useState<string>();
+  const isSubmitPending = isSubmitting || isSavingProfile;
   const { uploadProfileImage } = useProfileApi();
   const [isTemplateModalOpen, setIsTemplateModalOpen] = useState(false);
   const [selectedTemplate, setSelectedTemplate] = useState<ProfileInfo>();
   const [contentPolicy, setContentPolicy] = useState<SessionContentPolicy>('general');
+  const [sessionTitle, setSessionTitle] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const profileScrollRef = useRef<HTMLDivElement>(null);
   const [cropModalOpen, setCropModalOpen] = useState(false);
-  const [cropStage, setCropStage] = useState<CharacterCropStage>('portrait');
   const [pendingImageFile, setPendingImageFile] = useState<File>();
-  const [pendingPortraitCrop, setPendingPortraitCrop] = useState<{
-    file: File;
-    previewUrl: string;
-  }>();
   const [modalImageUrl, setModalImageUrl] = useState('');
   const [localPortraitUrl, setLocalPortraitUrl] = useState(portraitUrl);
   const [localAvatarUrl, setLocalAvatarUrl] = useState(avatarUrl);
   const [isUploadingImage, setIsUploadingImage] = useState(false);
 
   useEffect(() => {
-    reset(getInitialFormData(userId, profile));
+    if (baseProfileRef.current?.profileId !== profile?.profileId) {
+      identityGenerationRef.current += 1;
+      baseProfileRef.current = profile;
+      setConflict(false);
+      setLatest(undefined);
+      setSubmitError(undefined);
+      reset(getInitialFormData(userId, profile));
+    }
   }, [userId, profile, reset]);
 
   useEffect(() => {
@@ -157,16 +178,65 @@ export const ProfileForm: FC<ProfileFormProps> = ({
   };
 
   const onFormSubmit = async (data: ProfileCdo): Promise<void> => {
-    await onSubmit(data, mode === 'create' ? contentPolicy : undefined);
+    if (submitInFlight.current) return;
+    submitInFlight.current = true;
+    const generation = identityGenerationRef.current;
+    setIsSavingProfile(true);
+    setSubmitError(undefined);
+    try {
+      await onSubmit(
+        mode === 'edit' && baseProfileRef.current ? profileEditPayload(baseProfileRef.current, data) : data,
+        mode === 'create' ? contentPolicy : undefined,
+        mode === 'create' ? sessionTitle.trim() : undefined,
+      );
+    } catch (error) {
+      if (generation !== identityGenerationRef.current) return;
+      if (isEditorConflict(error)) {
+        setConflict(true);
+        setLatest(undefined);
+        return;
+      }
+      setSubmitError(getClientErrorMessage(error, getLangText(LANG_KEYS.I18N_PROFILE_SAVE_FAILED)));
+    } finally {
+      submitInFlight.current = false;
+      setIsSavingProfile(false);
+    }
   };
 
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    if (mode !== 'edit' || !open || !viewport) return;
+    let previousHeight = viewport.height;
+    let frame = 0;
+    const onResize = () => {
+      const shrinking = viewport.scale === 1 && viewport.height < previousHeight;
+      previousHeight = viewport.height;
+      window.cancelAnimationFrame(frame);
+      if (!shrinking) return;
+      frame = window.requestAnimationFrame(() => {
+        const content = profileScrollRef.current;
+        const field = document.activeElement;
+        if (!content || !(field instanceof HTMLElement) || !content.contains(field)) return;
+        const bounds = content.getBoundingClientRect();
+        const fieldBounds = field.getBoundingClientRect();
+        if (fieldBounds.bottom > bounds.bottom) {
+          content.scrollTop += fieldBounds.bottom - bounds.bottom;
+        } else if (fieldBounds.top < bounds.top) {
+          content.scrollTop -= bounds.top - fieldBounds.top;
+        }
+      });
+    };
+    viewport.addEventListener('resize', onResize);
+    return () => {
+      viewport.removeEventListener('resize', onResize);
+      window.cancelAnimationFrame(frame);
+    };
+  }, [mode, open]);
+
   const resetCropFlow = () => {
-    cleanupBlobUrl(pendingPortraitCrop?.previewUrl);
     setPendingImageFile(undefined);
-    setPendingPortraitCrop(undefined);
     setModalImageUrl('');
     setCropModalOpen(false);
-    setCropStage('portrait');
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
@@ -174,11 +244,11 @@ export const ProfileForm: FC<ProfileFormProps> = ({
     const file = event.target.files?.[0];
     if (!file) return;
     if (!SUPPORTED_IMAGE_MIMETYPES.includes(file.type as never)) {
-      addToast('Unsupported image type.', 'error');
+      addToast(getLangText(LANG_KEYS.I18N_UNSUPPORTED_IMAGE), 'error');
       return;
     }
     if (file.size > LIMIT_5MB) {
-      addToast('Image must be 5 MB or smaller.', 'error');
+      addToast(getLangText(LANG_KEYS.I18N_IMAGE_SIZE), 'error');
       return;
     }
 
@@ -187,10 +257,9 @@ export const ProfileForm: FC<ProfileFormProps> = ({
       if (typeof target?.result !== 'string') return;
       setPendingImageFile(file);
       setModalImageUrl(target.result);
-      setCropStage('portrait');
       setCropModalOpen(true);
     };
-    reader.onerror = () => addToast('Could not read the image.', 'error');
+    reader.onerror = () => addToast(getLangText(LANG_KEYS.I18N_IMAGE_READ_FAILED), 'error');
     reader.readAsDataURL(file);
   };
 
@@ -198,40 +267,31 @@ export const ProfileForm: FC<ProfileFormProps> = ({
     if (!pendingImageFile || !profile?.profileId) return;
     const croppedImage = processCroppedImage(croppedBlob, pendingImageFile.name);
 
-    if (cropStage === 'portrait') {
-      cleanupBlobUrl(pendingPortraitCrop?.previewUrl);
-      setPendingPortraitCrop(croppedImage);
-      setModalImageUrl(croppedImage.previewUrl);
-      setCropStage('avatar');
-      return;
-    }
+    // Previously the 5:7 canvas crop provided the portrait file and the avatar crop source.
 
-    if (!pendingPortraitCrop) throw new Error('Portrait crop is required before avatar crop.');
+    const portraitPreview = URL.createObjectURL(pendingImageFile);
     setIsUploadingImage(true);
     try {
       const formData = new FormData();
-      formData.append('image', pendingPortraitCrop.file);
+      formData.append('image', pendingImageFile);
       formData.append('avatar', croppedImage.file);
       formData.append('profileId', profile.profileId);
       await uploadProfileImage(formData);
 
       cleanupBlobUrl(localPortraitUrl);
       cleanupBlobUrl(localAvatarUrl);
-      setLocalPortraitUrl(pendingPortraitCrop.previewUrl);
+      setLocalPortraitUrl(portraitPreview);
       setLocalAvatarUrl(croppedImage.previewUrl);
-      setPendingPortraitCrop(undefined);
-      addToast('Profile portrait and avatar saved.', 'success');
+      addToast(getLangText(LANG_KEYS.I18N_PROFILE_IMAGES_SAVED), 'success');
     } catch (error) {
       cleanupBlobUrl(croppedImage.previewUrl);
-      cleanupBlobUrl(pendingPortraitCrop.previewUrl);
-      setPendingPortraitCrop(undefined);
-      addToast(getClientErrorMessage(error, 'Could not save profile images.'), 'error');
+      cleanupBlobUrl(portraitPreview);
+      addToast(getClientErrorMessage(error, getLangText(LANG_KEYS.I18N_PROFILE_IMAGES_FAILED)), 'error');
     } finally {
       setIsUploadingImage(false);
       setPendingImageFile(undefined);
       setModalImageUrl('');
       setCropModalOpen(false);
-      setCropStage('portrait');
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
@@ -241,6 +301,71 @@ export const ProfileForm: FC<ProfileFormProps> = ({
   // Create the form content
   const formContent = (
     <Box id={formId} component="form" onSubmit={handleSubmit(onFormSubmit)} noValidate>
+      {conflict && (
+        <Box role="alert">
+          <Typography color="error">{getLangText(LANG_KEYS.I18N_EDIT_CONFLICT, lang)}</Typography>
+          <GlassButton
+            type="button"
+            onClick={async () => {
+              const generation = identityGenerationRef.current;
+              try {
+                const response = await apiClient.get(
+                  genApiUrl('profile', 'getProfile', [baseProfileRef.current?.profileId ?? '']),
+                );
+                if (
+                  generation === identityGenerationRef.current &&
+                  baseProfileRef.current?.profileId === response.data.profileInfo?.profileId
+                ) {
+                  setLatest(response.data.profileInfo);
+                }
+              } catch {
+                if (generation !== identityGenerationRef.current) return;
+                setSubmitError(getLangText(LANG_KEYS.I18N_LATEST_FAILED));
+              }
+            }}
+          >
+            {getLangText(LANG_KEYS.I18N_REVIEW_LATEST)}
+          </GlassButton>
+          {latest && (
+            <>
+              <Box sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 240, overflow: 'auto' }}>
+                {(
+                  [
+                    ['showName', LANG_KEYS.SHOWNAME],
+                    ['name', LANG_KEYS.NAME],
+                    ['gender', LANG_KEYS.GENDER],
+                    ['title', LANG_KEYS.TITLE],
+                    ['description', LANG_KEYS.DESCRIPTION],
+                  ] as const
+                ).map(([field, label]) => (
+                  <Box key={field}>
+                    <strong>{getLangText(label)}</strong>
+                    <Typography component="div" sx={{ whiteSpace: 'pre-wrap' }}>
+                      {latest[field]}
+                    </Typography>
+                  </Box>
+                ))}
+              </Box>
+              <GlassButton
+                type="button"
+                onClick={() => {
+                  if (baseProfileRef.current) reset(reconcileProfile(baseProfileRef.current, getValues(), latest));
+                  baseProfileRef.current = latest;
+                  setConflict(false);
+                  setLatest(undefined);
+                }}
+              >
+                {getLangText(LANG_KEYS.I18N_CONTINUE_DRAFT)}
+              </GlassButton>
+            </>
+          )}
+        </Box>
+      )}
+      {submitError && (
+        <Typography role="alert" color="error">
+          {submitError}
+        </Typography>
+      )}
       {mode === 'create' && (
         <Box
           sx={{
@@ -298,7 +423,7 @@ export const ProfileForm: FC<ProfileFormProps> = ({
                 <Box
                   component="img"
                   src={localPortraitUrl}
-                  alt={`${profile.showName} portrait`}
+                  alt={formatLang(LANG_KEYS.I18N_PORTRAIT_ALT, { name: profile.showName })}
                   sx={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 'inherit' }}
                 />
               ) : (
@@ -306,7 +431,7 @@ export const ProfileForm: FC<ProfileFormProps> = ({
               )}
               <Avatar
                 src={localAvatarUrl}
-                alt={`${profile.showName} avatar`}
+                alt={formatLang(LANG_KEYS.I18N_AVATAR_ALT, { name: profile.showName })}
                 sx={{
                   position: 'absolute',
                   right: -8,
@@ -446,6 +571,8 @@ export const ProfileForm: FC<ProfileFormProps> = ({
           <TextField
             fullWidth
             label={getLangText(LANG_KEYS.SESSION_TITLE)}
+            value={sessionTitle}
+            onChange={(event) => setSessionTitle(event.target.value)}
             sx={{ gridColumn: { xs: '1 / -1', sm: 'auto' } }}
           />
           <FormControlLabel
@@ -464,7 +591,8 @@ export const ProfileForm: FC<ProfileFormProps> = ({
             colorVariant="gold"
             type="submit"
             variant="outlined"
-            disabled={isSubmitting}
+            disabled={isSubmitPending}
+            loading={isSubmitPending}
             sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
           >
             {getLangText(LANG_KEYS.START_NEW_SESSION)}
@@ -479,7 +607,7 @@ export const ProfileForm: FC<ProfileFormProps> = ({
           onClose={handleCloseTemplateModal}
           fullWidth
           maxWidth="sm"
-          sx={profileDialogSx}
+          sx={[profileDialogSx, mobileVisualViewportDialogSx]}
         >
           <DialogTitle sx={{ typography: 'subtitle1', px: 2, py: 1 }}>
             {getLangText(LANG_KEYS.CHOOSE_EXISTING_PROFILE)}
@@ -513,11 +641,9 @@ export const ProfileForm: FC<ProfileFormProps> = ({
           open={cropModalOpen}
           onClose={resetCropFlow}
           onCropComplete={handleCropComplete}
-          aspect={getCharacterCropAspect(cropStage)}
-          outputSize={getCharacterCropOutputSize(cropStage)}
-          title={getLangText(
-            cropStage === 'portrait' ? LANG_KEYS.CROP_PROFILE_PORTRAIT : LANG_KEYS.CROP_PROFILE_AVATAR,
-          )}
+          aspect={getCharacterCropAspect()}
+          outputSize={getCharacterCropOutputSize()}
+          title={getLangText(LANG_KEYS.CROP_PROFILE_AVATAR)}
         />
       )}
     </Box>
@@ -527,7 +653,7 @@ export const ProfileForm: FC<ProfileFormProps> = ({
   if (mode === 'edit') {
     const handleModalClose = (event: {}, reason: 'backdropClick' | 'escapeKeyDown') => {
       // This will prevent the modal from closing when the backdrop is clicked
-      if (reason && reason === 'backdropClick') {
+      if (submitInFlight.current || reason === 'backdropClick') {
         return;
       }
 
@@ -543,19 +669,38 @@ export const ProfileForm: FC<ProfileFormProps> = ({
         fullWidth
         maxWidth="sm"
         scroll="paper"
-        sx={profileDialogSx}
+        sx={[profileDialogSx, mobileVisualViewportDialogSx]}
       >
         <DialogTitle sx={{ typography: 'subtitle1', px: 2, py: 1 }}>{getLangText(LANG_KEYS.EDIT_PROFILE)}</DialogTitle>
-        <DialogContent dividers sx={{ p: 1, overflow: 'hidden' }}>
+        <DialogContent
+          ref={profileScrollRef}
+          dividers
+          sx={{
+            p: 1,
+            overflowX: 'hidden',
+            overflowY: 'auto',
+            WebkitOverflowScrolling: 'touch',
+            overscrollBehaviorY: 'contain',
+            touchAction: 'pan-y',
+            minHeight: 0,
+          }}
+        >
           {formContent}
         </DialogContent>
         <DialogActions sx={{ p: 1 }}>
           {onClose && (
-            <GlassButton onClick={onClose} disabled={isSubmitting}>
+            <GlassButton onClick={onClose} disabled={isSubmitPending}>
               {getLangText(LANG_KEYS.CANCEL)}
             </GlassButton>
           )}
-          <GlassButton colorVariant="silver" variant="outlined" type="submit" form={formId} disabled={isSubmitting}>
+          <GlassButton
+            colorVariant="silver"
+            variant="outlined"
+            type="submit"
+            form={formId}
+            disabled={isSubmitPending}
+            loading={isSubmitPending}
+          >
             {getLangText(LANG_KEYS.UPDATE)}
           </GlassButton>
         </DialogActions>

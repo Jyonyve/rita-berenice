@@ -73,7 +73,7 @@ export function isWorldLore(cdo: WorldLoreCdo | MiscLoreCdo): cdo is WorldLoreCd
 export const createBasicCharacterInfo = (cdo: CharacterCdo): CharacterInfo => {
   const now = new Date().toISOString();
   const characterId = buildCharacterId(cdo.name);
-  const variant = characterId.split('_')[1];
+  const variant = characterId.split('_').at(-1) ?? '';
   return {
     ...cdo,
     characterId,

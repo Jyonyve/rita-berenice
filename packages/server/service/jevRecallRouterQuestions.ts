@@ -46,10 +46,17 @@ export const JEV_RECALL_ROUTER_STATE_LIMITS = {
   fieldChars: 600,
 } as const;
 
-const truncate = (value: string): string =>
-  value.length > JEV_RECALL_ROUTER_STATE_LIMITS.fieldChars
-    ? value.slice(0, JEV_RECALL_ROUTER_STATE_LIMITS.fieldChars)
-    : value;
+const truncate = (value: string): string => {
+  const limit = JEV_RECALL_ROUTER_STATE_LIMITS.fieldChars;
+  if (value.length <= limit) return value;
+  // Keep the beginning for context and the ending where the user's actual question or
+  // instruction commonly appears, while staying within the existing character/token budget.
+  const marker = '\n[…middle omitted…]\n';
+  const available = limit - marker.length;
+  const headLength = Math.ceil(available / 2);
+  const tailLength = available - headLength;
+  return `${value.slice(0, headLength)}${marker}${value.slice(-tailLength)}`;
+};
 
 /** Deterministic, bounded state. Last three non-empty turns; trimmed names/terms; deduped entries. */
 export const buildJevRecallRouterState = (input: JevRecallRouterStateInput): JevRecallRouterState => {
@@ -95,9 +102,6 @@ export const JEV_RECALL_ROUTER_QUESTION = {
     },
   },
 } as const;
-
-/** Simple candidate ceilings; the evaluation selects exactly one from development output only. */
-export const JEV_RECALL_ROUTER_CEILING_CANDIDATES = [0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5] as const;
 
 /**
  * The ceiling accepted from the stage-4 pristine holdout (zero hybrid->fast errors, 73% fast

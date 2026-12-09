@@ -3,6 +3,12 @@ import { apiClient, genApiUrl, type ApiRequestConfig } from '../../util/clientAp
 import { MODULE_NAMES } from '@rita-berenice/shared/config';
 import { ProfileCdo, ProfileInfo } from '@rita-berenice/shared/domain';
 import { ProfileResponse } from '@rita-berenice/shared/api';
+import { viewerQueryKey } from '../../util/viewerQueryKey.js';
+import {
+  invalidateStoredProfileQueries,
+  profileByIdQueryKey,
+  profileBySessionQueryKey,
+} from './profileQueryInvalidation.js';
 
 /**
  * A client-side hook for interacting with the PROFILE API endpoints.
@@ -14,21 +20,14 @@ export const useProfileApi = () => {
   /**
    * Creates or updates a user profile.
    */
-  const storeProfile = useMutation<{ profileId: string }, Error, ProfileInfo | ProfileCdo>({
+  const storeProfile = useMutation<{ profileId: string; updatedAt: string }, Error, ProfileInfo | ProfileCdo>({
     mutationFn: async (profileData) => {
       const url = genApiUrl(MODULE_NAME, 'storeProfile');
-      const response = await apiClient.post<{ profileId: string }>(url, profileData);
+      const requestConfig: ApiRequestConfig = { _suppressToast: true };
+      const response = await apiClient.post<{ profileId: string; updatedAt: string }>(url, profileData, requestConfig);
       return response.data;
     },
-    onSuccess: (data, variables) => {
-      // Invalidate the specific profile
-      queryClient.invalidateQueries({
-        queryKey: ['profiles', 'detail', 'getProfile', data.profileId],
-      });
-
-      // Invalidate all profile lists since a new/updated profile affects all lists
-      queryClient.invalidateQueries({ queryKey: ['profiles', 'list'] });
-    },
+    onSuccess: (data, variables) => invalidateStoredProfileQueries(queryClient, data.profileId, variables.sessionId),
   });
 
   const uploadProfileImage = useMutation<
@@ -69,7 +68,7 @@ export const useProfileApi = () => {
 
   const getProfile = (profileId: string) =>
     useQuery<ProfileResponse, Error>({
-      queryKey: ['profiles', 'detail', 'getProfile', profileId], // Hierarchical structure
+      queryKey: profileByIdQueryKey(profileId), // Hierarchical structure
       queryFn: async () => {
         const url = genApiUrl(MODULE_NAME, 'getProfile', [profileId]);
         const response = await apiClient.get<ProfileResponse>(url);
@@ -78,15 +77,18 @@ export const useProfileApi = () => {
       enabled: !!profileId,
     });
 
-  const getProfileBySessionId = (sessionId: string) =>
+  const getProfileBySessionId = (sessionId: string, viewerId?: string) =>
     useQuery<ProfileResponse, Error>({
-      queryKey: ['profiles', 'detail', 'getProfileBySessionId', sessionId], // Hierarchical structure
+      queryKey:
+        viewerId === undefined
+          ? profileBySessionQueryKey(sessionId)
+          : viewerQueryKey(profileBySessionQueryKey(sessionId), viewerId),
       queryFn: async () => {
         const url = genApiUrl(MODULE_NAME, 'getProfileBySessionId', [sessionId]);
         const response = await apiClient.get<ProfileResponse>(url);
         return response.data;
       },
-      enabled: !!sessionId,
+      enabled: !!sessionId && (viewerId === undefined || !!viewerId),
     });
 
   const getProfilesByShowName = (showName: string) =>

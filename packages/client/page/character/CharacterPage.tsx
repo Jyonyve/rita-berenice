@@ -6,7 +6,12 @@ import { GlassButton, GlassCard, GlassPaper, GlassPortraitSlider } from '../../l
 import { useAuth } from '../../provider/AuthProvider.jsx';
 import { useToast } from '../../provider/ToastProvider.jsx';
 import { routeConstants } from '../../routeConstants.js';
-import { containerSpacing } from '../../style/index.js';
+import {
+  containerSpacing,
+  getLandscapeColumnSx,
+  getLandscapeGridSpacingSx,
+  landscapeLayout,
+} from '../../style/index.js';
 import { getCharacterImageArray } from '../../util/portraitUtils.js';
 import { getLangAlertText, getLangText } from '../../util/translateUtils.js';
 import { SessionPreviewList } from './SessionPreviewList.jsx';
@@ -41,7 +46,11 @@ const CharacterPage: FC<{
     navigate(`/${routeConstants.CHAT}/${sessionId}`);
   };
 
-  const handleStartNewSession = async (profileCdo: ProfileCdo, contentPolicy: SessionContentPolicy = 'general') => {
+  const handleStartNewSession = async (
+    profileCdo: ProfileCdo,
+    contentPolicy: SessionContentPolicy = 'general',
+    sessionTitle = '',
+  ) => {
     if (import.meta.env.VITE_APP_MODE === 'static') {
       addToast(getLangAlertText(LANG_KEYS.STATIC_SESSION_DISABLE), 'error');
       return;
@@ -53,7 +62,7 @@ const CharacterPage: FC<{
 
     navigate(`/${routeConstants.CHAT}`, {
       replace: true,
-      state: { characterId: characterId, profileData: profileCdo, contentPolicy },
+      state: { characterId: characterId, profileData: profileCdo, contentPolicy, sessionTitle },
     });
   };
 
@@ -73,6 +82,8 @@ const CharacterPage: FC<{
 
   // Portrait: pick default or first available
   const portraits = getCharacterImageArray(portraitUrls);
+  const landscapeColumnWidth = (percent: number) =>
+    `calc(${percent}% - var(--Grid-columnSpacing, 0px) * ${percent / 100})`;
 
   // If editing, show the form instead of the display
   if (isEditing) {
@@ -91,7 +102,7 @@ const CharacterPage: FC<{
 
   return (
     <GlassPaper key="character-page" className="paper">
-      <Grid container spacing={containerSpacing}>
+      <Grid container spacing={containerSpacing} sx={getLandscapeGridSpacingSx(landscapeLayout.gridSpacing)}>
         {/* Left Column */}
         <Grid
           size={{ xs: 12, md: 4 }}
@@ -106,6 +117,11 @@ const CharacterPage: FC<{
             display: 'flex',
             flexDirection: 'column',
             gap: 2,
+            ...getLandscapeColumnSx(landscapeLayout.portraitColumnPercent, {
+              gap: 1,
+              flexBasis: landscapeColumnWidth(landscapeLayout.portraitColumnPercent),
+              maxWidth: landscapeColumnWidth(landscapeLayout.portraitColumnPercent),
+            }),
             alignItems: 'center',
             justifyContent: 'center',
           }}
@@ -125,10 +141,16 @@ const CharacterPage: FC<{
         </Grid>
 
         {/* Right Column */}
-        <Grid size={{ xs: 12, md: 8 }}>
-          <Box display="flex" flexDirection="column" gap={2}>
+        <Grid
+          size={{ xs: 12, md: 8 }}
+          sx={getLandscapeColumnSx(landscapeLayout.contentColumnPercent, {
+            flexBasis: landscapeColumnWidth(landscapeLayout.contentColumnPercent),
+            maxWidth: landscapeColumnWidth(landscapeLayout.contentColumnPercent),
+          })}
+        >
+          <Box display="flex" flexDirection="column" gap={2} sx={{ [landscapeLayout.mediaQuery]: { gap: 1 } }}>
             {/* Character identity */}
-            <GlassCard variant="outlined">
+            <GlassCard variant="outlined" compactLandscapeContent>
               <Box sx={{ mt: 1, ml: 1 }}>
                 {/* Title with inline edit button */}
                 <Box display="flex" alignItems="center" gap={1}>
@@ -158,7 +180,7 @@ const CharacterPage: FC<{
             </GlassCard>
 
             {characterInfo.worldIntroduction && (
-              <GlassCard variant="outlined">
+              <GlassCard variant="outlined" compactLandscapeContent>
                 <Typography variant="subtitle1" color="text.secondary" mb={1}>
                   {getLangText(LANG_KEYS.WORLD_INTRODUCTION)}
                 </Typography>
@@ -166,7 +188,7 @@ const CharacterPage: FC<{
               </GlassCard>
             )}
 
-            <GlassCard variant="outlined">
+            <GlassCard variant="outlined" compactLandscapeContent>
               <Typography variant="subtitle1" color="text.secondary" mb={1}>
                 {getLangText(LANG_KEYS.DESCRIPTION)}
               </Typography>
@@ -176,7 +198,7 @@ const CharacterPage: FC<{
             {isLoggedIn && (
               <>
                 {/* Session List Card */}
-                <GlassCard variant="outlined">
+                <GlassCard variant="outlined" compactLandscapeContent>
                   <Typography variant="subtitle1" color="text.secondary">
                     {getLangText('SESSIONS_WITH_CHARACTER')}
                   </Typography>
@@ -191,7 +213,7 @@ const CharacterPage: FC<{
                 </GlassCard>
                 {/* Profile Card */}
                 <CharacterLoreHistoryTabs characterId={characterId} onHistory={handleHistory} />
-                <GlassCard variant="outlined">
+                <GlassCard variant="outlined" compactLandscapeContent>
                   <ProfileForm userId={userId} onSubmit={handleStartNewSession} mode="create" showTemplateSelector />
                 </GlassCard>
               </>

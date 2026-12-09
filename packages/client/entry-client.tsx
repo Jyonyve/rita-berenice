@@ -8,13 +8,20 @@ import Session from 'supertokens-auth-react/recipe/session/index.js';
 import { routeConstants } from './routeConstants.js';
 import { API_KEY_SETUP_PARAM, API_KEY_SETUP_VALUE } from './page/user/apiKeyConfig.js';
 import { superTokenUiStyle } from './style/superTokensUi.js';
+import { koreanAuthTranslations } from './authTranslations.js';
 import { createEmotionCache } from './util/index.js';
 import { initializeApiClient } from './util/clientApiHelpers.js';
-import { initializeTranslationLanguage } from './util/translateUtils.js';
+import { initializeTranslationLanguage, toBrowserLanguage } from './util/translateUtils.js';
 import { AppProviders } from './AppProviders.js';
 import { App } from './App.js';
 
+const initialLanguage = initializeTranslationLanguage();
+
 SuperTokens.init({
+  languageTranslations: {
+    defaultLanguage: toBrowserLanguage(initialLanguage),
+    translations: { ko: koreanAuthTranslations },
+  },
   appInfo: {
     appName: APPNAME,
     websiteDomain: import.meta.env.VITE_APP_DOMAIN,
@@ -46,9 +53,6 @@ SuperTokens.init({
 
 // Install session-aware API handling before the first render can start authenticated queries.
 initializeApiClient();
-
-// CSR-only bootstrap, synchronously: stored user language > browser language > default.
-initializeTranslationLanguage();
 
 function ClientApp() {
   const clientSideEmotionCache = createEmotionCache();

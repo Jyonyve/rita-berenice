@@ -69,30 +69,37 @@ export interface TermChangeFormProblem {
  * them after a round trip. The server still validates independently: this is a usability affordance,
  * not the fence.
  */
-export const termChangeFormProblems = (characterId: string, values: TermChangeFormValues): TermChangeFormProblem[] => {
+export const termChangeFormProblems = (
+  characterId: string,
+  values: TermChangeFormValues,
+  lang: LangCode = 'eng',
+): TermChangeFormProblem[] => {
   const problems: TermChangeFormProblem[] = [];
   if (characterId.trim().length === 0) {
-    problems.push({ field: 'operation', message: 'No character is selected.' });
+    problems.push({ field: 'operation', message: formatLang(LANG_KEYS.TERM_MANAGER_NO_CHARACTER, undefined, lang) });
   }
   if (values.koreanTerm.trim().length === 0) {
-    problems.push({ field: 'koreanTerm', message: 'Enter the Korean term this canonical row belongs to.' });
+    problems.push({ field: 'koreanTerm', message: formatLang(LANG_KEYS.TERM_MANAGER_ENTER_KOREAN, undefined, lang) });
   }
   if (!needsEnglishSpelling(values.operation)) return problems;
   const english = values.canonicalEnglishTerm.trim();
   if (english.length === 0) {
-    problems.push({ field: 'canonicalEnglishTerm', message: 'Enter the canonical English spelling.' });
+    problems.push({
+      field: 'canonicalEnglishTerm',
+      message: formatLang(LANG_KEYS.TERM_MANAGER_ENTER_ENGLISH, undefined, lang),
+    });
     return problems;
   }
   if (english.toLowerCase() === values.koreanTerm.trim().toLowerCase()) {
     problems.push({
       field: 'canonicalEnglishTerm',
-      message: 'The canonical English spelling must differ from the Korean term.',
+      message: formatLang(LANG_KEYS.TERM_MANAGER_DIFFERENT_ENGLISH, undefined, lang),
     });
   }
   if (values.operation === 'merge' && values.duplicateKoreanTerm.trim() === values.koreanTerm.trim()) {
     problems.push({
       field: 'duplicateKoreanTerm',
-      message: 'The duplicate Korean term must differ from the Korean term.',
+      message: formatLang(LANG_KEYS.TERM_MANAGER_DIFFERENT_DUPLICATE, undefined, lang),
     });
   }
   return problems;
@@ -169,6 +176,7 @@ export interface TermPreviewRow {
 }
 
 export interface TermPreviewSummary {
+  deletionNotices: ReadonlyMap<string, { phase: number; text: string; detail?: string }>;
   headline: string;
   /** Groups the plan will change, in the order the server reported them. */
   changing: TermPreviewRow[];
@@ -203,25 +211,25 @@ export interface TermDeletionInventorySummary {
 }
 
 /** A short readable label for an artifact kind, without leaking the enum's snake_case. */
-const ARTIFACT_KIND_LABELS: Record<string, string> = {
-  canonical_term_row: 'canonical term rows',
-  chat_turn_authoritative_text: 'raw conversation text',
-  chat_turn_derived: 'generated turn fields',
-  recap_authoritative_summary: 'imported episode summaries',
-  recap_flags: 'recap flags',
-  recap_content: 'recap narratives',
-  lore_authored: 'authored lore',
-  historical_audit: 'historical audit records',
-  embedding_metadata: 'embedding metadata',
-  embedding_vector: 'embedding vectors',
-  embedding_index_record: 'derived index rows',
-  enrichment_cache_entry: 'enrichment cache lines',
-  pending_job: 'queued jobs',
+const ARTIFACT_KIND_KEYS: Record<string, LangKey> = {
+  canonical_term_row: LANG_KEYS.TERM_ARTIFACT_CANONICAL_TERM_ROW,
+  chat_turn_authoritative_text: LANG_KEYS.TERM_ARTIFACT_CHAT_TURN_AUTHORITATIVE_TEXT,
+  chat_turn_derived: LANG_KEYS.TERM_ARTIFACT_CHAT_TURN_DERIVED,
+  recap_authoritative_summary: LANG_KEYS.TERM_ARTIFACT_RECAP_AUTHORITATIVE_SUMMARY,
+  recap_flags: LANG_KEYS.TERM_ARTIFACT_RECAP_FLAGS,
+  recap_content: LANG_KEYS.TERM_ARTIFACT_RECAP_CONTENT,
+  lore_authored: LANG_KEYS.TERM_ARTIFACT_LORE_AUTHORED,
+  historical_audit: LANG_KEYS.TERM_ARTIFACT_HISTORICAL_AUDIT,
+  embedding_metadata: LANG_KEYS.TERM_ARTIFACT_EMBEDDING_METADATA,
+  embedding_vector: LANG_KEYS.TERM_ARTIFACT_EMBEDDING_VECTOR,
+  embedding_index_record: LANG_KEYS.TERM_ARTIFACT_EMBEDDING_INDEX_RECORD,
+  enrichment_cache_entry: LANG_KEYS.TERM_ARTIFACT_ENRICHMENT_CACHE_ENTRY,
+  pending_job: LANG_KEYS.TERM_ARTIFACT_PENDING_JOB,
 };
+const artifactKindLabel = (kind: string, lang: LangCode = 'eng'): string =>
+  ARTIFACT_KIND_KEYS[kind] ? formatLang(ARTIFACT_KIND_KEYS[kind], undefined, lang) : kind.replace(/_/g, ' ');
 
-const artifactKindLabel = (kind: string): string => ARTIFACT_KIND_LABELS[kind] ?? kind.replace(/_/g, ' ');
-
-const deletionInventoryOf = (preview: TermChangePreview): TermDeletionInventorySummary | undefined => {
+const deletionInventoryOf = (preview: TermChangePreview, lang?: LangCode): TermDeletionInventorySummary | undefined => {
   const inventory = preview.deletionImpact?.inventory;
   // Absent inventory means this preview did not run Phase 4. Non-delete operations have no inventory by
   // design, so returning undefined keeps the screen from implying a delete-time audit happened for a correction.
@@ -230,10 +238,10 @@ const deletionInventoryOf = (preview: TermChangePreview): TermDeletionInventoryS
     totalEnumerated: inventory.totalEnumerated,
     found: inventory.entries
       .filter((entry) => entry.enumerated > 0)
-      .map((entry) => ({ kind: entry.kind, enumerated: entry.enumerated, label: artifactKindLabel(entry.kind) })),
+      .map((entry) => ({ kind: entry.kind, enumerated: entry.enumerated, label: artifactKindLabel(entry.kind, lang) })),
     notInventoried: inventory.entries
       .filter((entry) => !entry.loaded)
-      .map((entry) => ({ kind: entry.kind, label: artifactKindLabel(entry.kind) })),
+      .map((entry) => ({ kind: entry.kind, label: artifactKindLabel(entry.kind, lang) })),
   };
 };
 
@@ -265,12 +273,68 @@ export interface TermDeletionLegacyScopeSummary {
 const legacyPropagationOf = (preview: TermChangePreview): TermDeletionLegacyScopeSummary | undefined =>
   preview.deletionImpact?.legacyPropagation ?? undefined;
 
-const rowOf = (group: TermChangePreview['groups'][number]): TermPreviewRow => ({
+const GROUP_TITLE_KEYS: Record<string, LangKey> = {
+  term_rows: LANG_KEYS.TERM_GROUP_TERM_ROWS_TITLE,
+  chat_turn_derived: LANG_KEYS.TERM_GROUP_CHAT_TURN_DERIVED_TITLE,
+  chat_turn_authoritative_text: LANG_KEYS.TERM_GROUP_CHAT_TURN_AUTHORITATIVE_TEXT_TITLE,
+  recap_flags: LANG_KEYS.TERM_GROUP_RECAP_FLAGS_TITLE,
+  recap_content: LANG_KEYS.TERM_GROUP_RECAP_CONTENT_TITLE,
+  recap_authoritative_summary: LANG_KEYS.TERM_GROUP_RECAP_AUTHORITATIVE_SUMMARY_TITLE,
+  embedding_metadata: LANG_KEYS.TERM_GROUP_EMBEDDING_METADATA_TITLE,
+  embedding_content: LANG_KEYS.TERM_GROUP_EMBEDDING_CONTENT_TITLE,
+  embedding_index_deactivate: LANG_KEYS.TERM_GROUP_EMBEDDING_INDEX_DEACTIVATE_TITLE,
+  embedding_index_regenerate: LANG_KEYS.TERM_GROUP_EMBEDDING_INDEX_REGENERATE_TITLE,
+  lore_derived: LANG_KEYS.TERM_GROUP_LORE_DERIVED_TITLE,
+  pending_jobs: LANG_KEYS.TERM_GROUP_PENDING_JOBS_TITLE,
+};
+
+const GROUP_COPY_KEYS: LangKey[] = [
+  LANG_KEYS.TERM_SKIP_1,
+  LANG_KEYS.TERM_SKIP_2,
+  LANG_KEYS.TERM_SKIP_3,
+  LANG_KEYS.TERM_SKIP_4,
+  LANG_KEYS.TERM_SKIP_5,
+  LANG_KEYS.TERM_SKIP_6,
+  LANG_KEYS.TERM_SKIP_7,
+
+  LANG_KEYS.TERM_GROUP_TERM_ROWS_TITLE,
+  LANG_KEYS.TERM_GROUP_TERM_ROWS_DESCRIPTION,
+  LANG_KEYS.TERM_GROUP_CHAT_TURN_DERIVED_TITLE,
+  LANG_KEYS.TERM_GROUP_CHAT_TURN_DERIVED_DESCRIPTION,
+  LANG_KEYS.TERM_GROUP_CHAT_TURN_AUTHORITATIVE_TEXT_TITLE,
+  LANG_KEYS.TERM_GROUP_CHAT_TURN_AUTHORITATIVE_TEXT_DESCRIPTION,
+  LANG_KEYS.TERM_GROUP_RECAP_FLAGS_TITLE,
+  LANG_KEYS.TERM_GROUP_RECAP_FLAGS_DESCRIPTION,
+  LANG_KEYS.TERM_GROUP_RECAP_CONTENT_TITLE,
+  LANG_KEYS.TERM_GROUP_RECAP_CONTENT_DESCRIPTION,
+  LANG_KEYS.TERM_GROUP_RECAP_AUTHORITATIVE_SUMMARY_TITLE,
+  LANG_KEYS.TERM_GROUP_RECAP_AUTHORITATIVE_SUMMARY_DESCRIPTION,
+  LANG_KEYS.TERM_GROUP_EMBEDDING_METADATA_TITLE,
+  LANG_KEYS.TERM_GROUP_EMBEDDING_METADATA_DESCRIPTION,
+  LANG_KEYS.TERM_GROUP_EMBEDDING_CONTENT_TITLE,
+  LANG_KEYS.TERM_GROUP_EMBEDDING_CONTENT_DESCRIPTION,
+  LANG_KEYS.TERM_GROUP_EMBEDDING_INDEX_DEACTIVATE_TITLE,
+  LANG_KEYS.TERM_GROUP_EMBEDDING_INDEX_DEACTIVATE_DESCRIPTION,
+  LANG_KEYS.TERM_GROUP_EMBEDDING_INDEX_REGENERATE_TITLE,
+  LANG_KEYS.TERM_GROUP_EMBEDDING_INDEX_REGENERATE_DESCRIPTION,
+  LANG_KEYS.TERM_GROUP_LORE_DERIVED_TITLE,
+  LANG_KEYS.TERM_GROUP_LORE_DERIVED_DESCRIPTION,
+  LANG_KEYS.TERM_GROUP_PENDING_JOBS_TITLE,
+  LANG_KEYS.TERM_GROUP_PENDING_JOBS_DESCRIPTION,
+  LANG_KEYS.TERM_GROUP_CREATE_TITLE,
+  LANG_KEYS.TERM_GROUP_CREATE_DESCRIPTION,
+];
+const localizeGroupCopy = (text: string, lang: LangCode = 'eng'): string => {
+  const key = GROUP_COPY_KEYS.find((candidate) => formatLang(candidate, undefined, 'eng') === text);
+  return key ? formatLang(key, undefined, lang) : text;
+};
+
+const rowOf = (group: TermChangePreview['groups'][number], lang?: LangCode): TermPreviewRow => ({
   group: group.group,
-  title: group.title,
-  description: group.description,
+  title: localizeGroupCopy(group.title, lang),
+  description: localizeGroupCopy(group.description, lang),
   applicable: group.applicable,
-  skipReason: group.skipReason,
+  skipReason: group.skipReason ? localizeGroupCopy(group.skipReason, lang) : undefined,
   updateCount: group.updateCount,
   requiresPaidReembed: group.requiresPaidReembed,
   destructive: group.destructive,
@@ -282,21 +346,217 @@ const rowOf = (group: TermChangePreview['groups'][number]): TermPreviewRow => ({
   })),
 });
 
+/** Translate only exact known server contracts; unknown or changed messages remain visible verbatim. */
+export const localizePlanNotice = (line: string, lang: LangCode = 'eng'): string => {
+  const fixed: LangKey[] = [
+    LANG_KEYS.TERM_NOTICE_NO_DELETE,
+    LANG_KEYS.TERM_NOTICE_NO_CORRECT,
+    LANG_KEYS.TERM_NOTICE_NO_REPLACE,
+    LANG_KEYS.TERM_NOTICE_ROFAN,
+    LANG_KEYS.TERM_NOTICE_BACKFILL,
+  ];
+  const key = fixed.find((candidate) => formatLang(candidate, undefined, 'eng') === line);
+  if (key) return formatLang(key, undefined, lang);
+  const patterns: Array<[RegExp, LangKey, string[]]> = [
+    [
+      /^(\d+) generated value\(s\) still contain the removed spelling\. A delete does not choose a replacement spelling, so review them by hand or correct the term instead\. If this is an ordinary noun that was never a proper name, confirm that instead: its occurrences are ordinary prose and do not need rewriting\.$/,
+      LANG_KEYS.TERM_NOTICE_ORPHAN,
+      ['count'],
+    ],
+    [
+      /^(\d+) generated value\(s\) contain "(.+)"\. You confirmed this is an ordinary noun rather than a proper name, so those occurrences are ordinary prose and are deliberately left unchanged\. Only the canonical row is removed\.$/,
+      LANG_KEYS.TERM_NOTICE_ORDINARY,
+      ['count', 'spellings'],
+    ],
+    [
+      /^(\d+) embedding row\(s\) would need regeneration because their authoritative content changed\. Confirm the paid re-embed to continue\.$/,
+      LANG_KEYS.TERM_NOTICE_REEMBED,
+      ['count'],
+    ],
+    [
+      /^The plan needs (\d+) paid embedding call\(s\), which is above the confirmed ceiling of (\d+)\.$/,
+      LANG_KEYS.TERM_NOTICE_CALL_LIMIT,
+      ['count', 'limit'],
+    ],
+    [
+      /^The character already stores (.+) with the canonical spelling "(.+)", and no generated value needs changing\. There is nothing to create\.$/,
+      LANG_KEYS.TERM_NOTICE_ALREADY_EXISTS,
+      ['term', 'spelling'],
+    ],
+    [
+      /^(\d+) session-scope row\(s\) for (.+) are left on their stored spelling because session scopes are excluded\. The character would then resolve the same Korean term to two different spellings, so this is rarely what you want\.$/,
+      LANG_KEYS.TERM_NOTICE_SESSIONS,
+      ['count', 'term'],
+    ],
+    [
+      /^The plan rewrites (\d+) generated value\(s\), which is above the confirmed ceiling of (\d+)\. Review the samples and raise the ceiling deliberately if the change really is this large\.$/,
+      LANG_KEYS.TERM_NOTICE_FIELD_LIMIT,
+      ['count', 'limit'],
+    ],
+  ];
+  for (const [pattern, noticeKey, names] of patterns) {
+    const match = pattern.exec(line);
+    if (match)
+      return formatLang(noticeKey, Object.fromEntries(names.map((name, index) => [name, match[index + 1]!])), lang);
+  }
+  return line;
+};
+
+// Compare the complete server paragraph before replacing it. A changed policy or new warning
+// with a familiar heading still reaches the reviewer verbatim.
+const deletionNoticesFor = (
+  preview: TermChangePreview,
+  lang: LangCode = 'eng',
+): TermPreviewSummary['deletionNotices'] => {
+  const notices = new Map<string, { phase: number; text: string; detail?: string }>();
+  const impact = preview.deletionImpact;
+  if (preview.operation !== 'delete' || !impact) return notices;
+
+  // The delete dialog already has inventory, scope totals, index work and cost summaries.
+  const parts = (language: LangCode, phase: number, dialog = false): string => {
+    const copy = (key: LangKey, params?: Record<string, string | number>) => formatLang(key, params, language);
+    const { totals, legacyPropagation: legacy } = impact;
+    if (phase === 2) {
+      return [
+        copy(LANG_KEYS.TERM_NOTICE_IMPACT, totals.byDisposition),
+        copy(totals.costIsFullyKnown ? LANG_KEYS.TERM_NOTICE_IMPACT_KNOWN : LANG_KEYS.TERM_NOTICE_IMPACT_UNKNOWN, {
+          count: totals.knownPaidCallEstimate,
+        }),
+        copy(LANG_KEYS.TERM_NOTICE_IMPACT_LINEAGE, {
+          count: impact.artifacts.filter((artifact) => artifact.provenance === 'unknown').length,
+        }),
+      ].join(' ');
+    }
+    if (phase === 4) {
+      const inventory = deletionInventoryOf(preview, language);
+      if (!inventory) return '';
+      const found = inventory.found.map(({ enumerated, label }) => `${enumerated} ${label}`).join(', ');
+      return [
+        copy(dialog ? LANG_KEYS.TERM_NOTICE_INVENTORY_DETAIL : LANG_KEYS.TERM_NOTICE_INVENTORY, {
+          total: inventory.totalEnumerated,
+          kinds: inventory.found.length,
+          found: found ? (language === 'eng' ? `: ${found}` : ` (${found})`) : '',
+        }),
+        ...(inventory.notInventoried.length
+          ? [
+              copy(LANG_KEYS.TERM_NOTICE_INVENTORY_UNKNOWN, {
+                items: inventory.notInventoried.map(({ label }) => label).join(', '),
+              }),
+              copy(LANG_KEYS.TERM_NOTICE_INVENTORY_CACHE),
+            ]
+          : [copy(LANG_KEYS.TERM_MANAGER_ALL_LOADED).trimStart()]),
+      ].join(' ');
+    }
+    if (phase === 6) {
+      if (!legacy) return dialog ? '' : copy(LANG_KEYS.TERM_NOTICE_LEGACY_NONE);
+      const scopes = legacy.scopes.map((scope) =>
+        copy(LANG_KEYS.TERM_NOTICE_LEGACY_SCOPE, {
+          type:
+            language === 'eng'
+              ? scope.scopeType
+              : copy(scope.scopeType === 'character' ? LANG_KEYS.TERM_SCOPE_CHARACTER : LANG_KEYS.TERM_SCOPE_SESSION),
+          id: scope.scopeId,
+          rows: scope.legacyIndexRecordCount,
+          sources: scope.legacySourceCount,
+          deactivated: scope.deactivatedIndexRecordCount,
+          before: scope.preDeletionTermMapHash,
+          after: scope.postDeletionTermMapHash,
+        }),
+      );
+      return [
+        ...(dialog
+          ? [copy(LANG_KEYS.TERM_NOTICE_LEGACY_POLICY_DETAIL)]
+          : [
+              copy(LANG_KEYS.TERM_NOTICE_LEGACY_POLICY, { rows: legacy.totalLegacyIndexRecords }),
+              copy(LANG_KEYS.TERM_NOTICE_LEGACY_COUNTS, {
+                deactivated: legacy.totalDeactivatedIndexRecords,
+                sources: legacy.totalRegenerationSources,
+              }),
+            ]),
+        copy(LANG_KEYS.TERM_NOTICE_LEGACY_UNTOUCHED),
+        copy(LANG_KEYS.TERM_NOTICE_LEGACY_DETAIL, { scopes: scopes.join('. ') }),
+        copy(LANG_KEYS.TERM_NOTICE_LEGACY_HASH),
+      ].join(' ');
+    }
+
+    const rows = preview.groups.find((group) => group.group === 'embedding_index_deactivate')?.updateCount ?? 0;
+    const sources = preview.totals.expectedIndexRebuildEmbeddingCalls;
+    const { regenerate, targeted_reembed, invalidate } = totals.byDisposition;
+    const deferred = Math.max(0, regenerate + targeted_reembed + invalidate - rows);
+    return [
+      copy(
+        rows
+          ? dialog
+            ? LANG_KEYS.TERM_NOTICE_EXEC_ROWS_DETAIL
+            : LANG_KEYS.TERM_NOTICE_EXEC_ROWS
+          : dialog
+            ? LANG_KEYS.TERM_NOTICE_EXEC_ZERO_DETAIL
+            : LANG_KEYS.TERM_NOTICE_EXEC_ZERO,
+        { rows },
+      ),
+      ...(dialog && !sources
+        ? []
+        : [
+            copy(
+              sources
+                ? dialog
+                  ? LANG_KEYS.TERM_NOTICE_EXEC_REBUILD_DETAIL
+                  : LANG_KEYS.TERM_NOTICE_EXEC_REBUILD
+                : LANG_KEYS.TERM_NOTICE_EXEC_NO_REBUILD,
+              { sources },
+            ),
+          ]),
+      copy(deferred ? LANG_KEYS.TERM_NOTICE_EXEC_DEFERRED : LANG_KEYS.TERM_NOTICE_EXEC_NO_DEFERRED, {
+        count: deferred,
+      }),
+      copy(LANG_KEYS.TERM_NOTICE_EXEC_UNTOUCHED),
+      ...(dialog && !sources && !preview.totals.paidEmbeddingCallsFullyKnown
+        ? []
+        : [
+            copy(
+              sources
+                ? dialog
+                  ? LANG_KEYS.TERM_NOTICE_EXEC_COST_DETAIL
+                  : LANG_KEYS.TERM_NOTICE_EXEC_COST
+                : LANG_KEYS.TERM_NOTICE_EXEC_COST_ZERO,
+              { sources },
+            ),
+          ]),
+      ...(dialog || preview.totals.paidEmbeddingCallsFullyKnown ? [] : [copy(LANG_KEYS.TERM_NOTICE_EXEC_COST_FLOOR)]),
+    ].join(' ');
+  };
+
+  for (const phase of [2, 6, 5, 4]) {
+    const original = parts('eng', phase);
+    if (original && preview.warnings.includes(original)) {
+      const detail = parts(lang, phase, true);
+      notices.set(original, { phase, text: parts(lang, phase), ...(detail ? { detail } : {}) });
+    }
+  }
+  return notices;
+};
+
 export const summarizePreview = (preview: TermChangePreview, lang?: LangCode): TermPreviewSummary => {
-  const changing = preview.groups.filter((group) => group.updateCount > 0 && group.applicable).map(rowOf);
-  const reportedOnly = preview.groups.filter((group) => group.updateCount > 0 && !group.applicable).map(rowOf);
-  const untouched = preview.groups.filter((group) => group.updateCount === 0).map(rowOf);
+  const deletionNotices = deletionNoticesFor(preview, lang);
+  const changing = preview.groups
+    .filter((group) => group.updateCount > 0 && group.applicable)
+    .map((group) => rowOf(group, lang));
+  const reportedOnly = preview.groups
+    .filter((group) => group.updateCount > 0 && !group.applicable)
+    .map((group) => rowOf(group, lang));
+  const untouched = preview.groups.filter((group) => group.updateCount === 0).map((group) => rowOf(group, lang));
   const created = preview.totals.termRowsCreated;
   return {
-    headline: headlineFor(preview, created),
+    headline: headlineFor(preview, created, lang),
     changing,
     reportedOnly,
     untouched,
-    blocking: preview.blocked,
-    warnings: preview.warnings,
+    blocking: preview.blocked.map((line) => localizePlanNotice(line, lang)),
+    warnings: preview.warnings.map((line) => deletionNotices.get(line)?.text ?? localizePlanNotice(line, lang)),
+    deletionNotices,
     paidCallNotice: paidCallNoticeFor(preview, lang),
     totalUpdates: preview.totals.termRows + preview.totals.fieldUpdates + preview.totals.metadataOnlyEmbeddingRows,
-    deletionInventory: deletionInventoryOf(preview),
+    deletionInventory: deletionInventoryOf(preview, lang),
     legacyPropagation: legacyPropagationOf(preview),
   };
 };
@@ -373,20 +633,23 @@ const paidCallNoticeFor = (preview: TermChangePreview, lang?: LangCode): string 
   return `${parts.join(formatLang(LANG_KEYS.TERM_PLAN_LIST_JOIN, undefined, lang))}${formatLang(LANG_KEYS.TERM_PLAN_PAID_CALL_AUTHORIZES, undefined, lang)}${floor}`;
 };
 
-const headlineFor = (preview: TermChangePreview, created: number): string => {
-  switch (preview.operation) {
-    case 'delete':
-      return `Remove the term for ${preview.koreanTerm}.`;
-    case 'merge':
-      return `Merge ${preview.duplicateKoreanTerm} into ${preview.koreanTerm} as "${preview.toEnglishTerm}".`;
-    case 'create':
-      return created > 0
-        ? `Register ${preview.koreanTerm} as "${preview.toEnglishTerm}". This creates a canonical term row that does not exist yet.`
-        : `${preview.koreanTerm} already has a canonical row; this sets it to "${preview.toEnglishTerm}".`;
-    case 'correct':
-    default:
-      return `Set ${preview.koreanTerm} to the canonical spelling "${preview.toEnglishTerm}".`;
-  }
+const headlineFor = (preview: TermChangePreview, created: number, lang: LangCode = 'eng'): string => {
+  const params = {
+    term: preview.koreanTerm,
+    duplicate: preview.duplicateKoreanTerm ?? '',
+    spelling: preview.toEnglishTerm ?? '',
+  };
+  const key =
+    preview.operation === 'delete'
+      ? LANG_KEYS.TERM_MANAGER_HEAD_DELETE
+      : preview.operation === 'merge'
+        ? LANG_KEYS.TERM_MANAGER_HEAD_MERGE
+        : preview.operation === 'create'
+          ? created > 0
+            ? LANG_KEYS.TERM_MANAGER_HEAD_CREATE
+            : LANG_KEYS.TERM_MANAGER_HEAD_EXISTING
+          : LANG_KEYS.TERM_MANAGER_HEAD_CORRECT;
+  return formatLang(key, params, lang);
 };
 
 export interface ApplyAvailability {
@@ -448,7 +711,9 @@ export const applyAvailability = (
   // localizes this screen renders the blockers themselves through `localizeServerNotice` and uses `fence`
   // only to decide what kind of refusal to announce.
   const reason =
-    fence === 'blocked' && preview ? preview.blocked[0]! : formatLang(APPLY_FENCE_KEYS[fence], undefined, lang);
+    fence === 'blocked' && preview
+      ? localizePlanNotice(preview.blocked[0]!, lang)
+      : formatLang(APPLY_FENCE_KEYS[fence], undefined, lang);
   return { canApply: false, reason, fence };
 };
 
@@ -510,7 +775,14 @@ export const summarizeApplyResult = (
   [
     formatLang(
       LANG_KEYS.TERM_PLAN_APPLIED,
-      { groups: result.appliedGroups.map((group) => `${group.updates} ${group.group}`).join(', ') },
+      {
+        groups: result.appliedGroups
+          .map(
+            (group) =>
+              `${group.updates} ${GROUP_TITLE_KEYS[group.group] ? formatLang(GROUP_TITLE_KEYS[group.group], undefined, lang) : group.group}`,
+          )
+          .join(', '),
+      },
       lang,
     ),
     paidWorkSentence(

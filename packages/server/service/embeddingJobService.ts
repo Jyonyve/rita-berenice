@@ -1,4 +1,5 @@
 import { DurableBackgroundQueue } from '../util/durableBackgroundQueue.js';
+import type { DurableQueueDatabase } from '../util/durableBackgroundQueue.js';
 import { withDatabaseJobLock } from '../db/postgresClient.js';
 import { createHash } from 'node:crypto';
 import { and, desc, eq, sql } from 'drizzle-orm';
@@ -89,7 +90,7 @@ const durableQueue = new DurableBackgroundQueue<ReplaceMemoryEmbeddingInput, Mem
   runMemoryEmbeddingJob,
 );
 export const embeddingJobService = {
-  enqueue: async (input: ReplaceMemoryEmbeddingInput) => {
+  enqueue: async (input: ReplaceMemoryEmbeddingInput, db?: DurableQueueDatabase) => {
     if (input.sourceType === 'recap') {
       const row = await getDatabase().query.recaps.findFirst({ where: eq(recaps.recapId, input.sourceId) });
       if (
@@ -107,6 +108,11 @@ export const embeddingJobService = {
           .digest('hex')
       }`,
       input,
+      {
+        db,
+        deferWake: db !== undefined,
+        ...(input.sessionId ? { requiredSession: { sessionId: input.sessionId, userId: input.userId } } : {}),
+      },
     );
   },
   /**

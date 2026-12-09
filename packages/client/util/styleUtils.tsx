@@ -39,7 +39,7 @@ export const useErrorDialog = (initialMessage?: string) => {
         <DialogContent>{message}</DialogContent>
         <DialogActions>
           <Button onClick={closeDialog} color="primary">
-            Close
+            {getLangText(LANG_KEYS.CLOSE)}
           </Button>
         </DialogActions>
       </Dialog>

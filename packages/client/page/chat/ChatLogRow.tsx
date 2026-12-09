@@ -22,12 +22,15 @@ export interface ChatLogRowProps {
     request: ChatMessage,
     responseText: string,
     trackerValues?: Record<string, string>,
+    editSnapshot?: { updatedAt: string; setNo: number },
   ) => Promise<boolean>;
   onRegenerateResponse: (request?: ChatMessage, note?: string) => Promise<boolean>;
   onContinueResponse: () => void;
   onDeleteTempTurn: () => Promise<void>;
   onUpdateFixedTurn: (
     sequence: number,
+    expectedUpdatedAt: string,
+    expectedTracker: DisplayTurn['response']['tracker'],
     userText: string,
     botText: string,
     trackerValues?: Record<string, string>,

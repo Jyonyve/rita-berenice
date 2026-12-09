@@ -55,9 +55,17 @@ import { loadTermChangeSnapshot } from './termChangeStore.js';
 import {
   confirmTermChangePlan,
   planTermChange,
+  termChangeMutationGroups,
   type TermChangeMutation,
   type TermChangeSnapshot,
 } from './termChangePlan.js';
+import {
+  chatTurnOutboxEntry,
+  createTermChangeRunInput,
+  enqueueTermChangeEmbeddingOutbox,
+  readTermChangeEmbeddingOutbox,
+  type TermChangeEmbeddingOutboxEntry,
+} from './termChangeEmbeddingOutbox.js';
 
 export const TERM_CHANGE_JOB_KIND = 'term-change';
 const RECAP_REEMBED_CAP = 500;
@@ -92,14 +100,10 @@ const parseApplyRequest = (input: unknown): ApplyTermChangeRequest => {
   return parsed.data;
 };
 
-const mutationGroup = (mutation: TermChangeMutation): TermChangeGroup =>
-  mutation.kind === 'term_row_delete' ? 'term_rows' : mutation.group;
-
 const mutationGroupCounts = (mutations: TermChangeMutation[]): Map<TermChangeGroup, number> => {
   const counts = new Map<TermChangeGroup, number>();
   for (const mutation of mutations) {
-    const group = mutationGroup(mutation);
-    counts.set(group, (counts.get(group) ?? 0) + 1);
+    for (const group of termChangeMutationGroups(mutation)) counts.set(group, (counts.get(group) ?? 0) + 1);
   }
   return counts;
 };
@@ -178,15 +182,7 @@ export const auditCharacterTerms = async (characterId: string): Promise<Characte
   };
 };
 
-interface ReembedTarget {
-  sourceId: string;
-  sessionId: string;
-  userId: string;
-  characterId: string;
-  content: string;
-  expectedSourceUpdatedAt: string;
-  metadata: Metadata;
-}
+type ReembedTarget = TermChangeEmbeddingOutboxEntry;
 
 /**
  * The rebuild payloads one run has to enqueue, in the exact shape the durable worker consumes.
@@ -203,7 +199,7 @@ const indexRebuildPayload = (mutations: readonly TermChangeMutation[]): LegacyIn
     )
     .map(({ kind: _kind, group: _group, ...job }) => job);
 
-const writeAll = async (
+export const writeTermChangeMutations = async (
   mutations: TermChangeMutation[],
   planId: string,
   appliedBy: string,
@@ -291,9 +287,28 @@ const writeAll = async (
             sql`${chatTurns.updatedAt} = ${mutation.expectedUpdatedAt}::timestamptz`,
           ),
         )
-        .returning({ chatTurnId: chatTurns.chatTurnId });
+        .returning({
+          chatTurnId: chatTurns.chatTurnId,
+          sessionId: chatTurns.sessionId,
+          userId: chatTurns.userId,
+          characterId: chatTurns.characterId,
+          updatedAt: chatTurns.updatedAt,
+          data: chatTurns.data,
+        });
       if (rows.length !== 1) {
         throw new ApiError(409, `Chat turn ${mutation.chatTurnId} changed since the plan was previewed.`);
+      }
+      if (
+        termChangeMutationGroups(mutation).includes('chat_turn_authoritative_text') &&
+        mutations.some(
+          (item) =>
+            item.kind === 'embedding_reembed' && item.sourceType === 'chat' && item.sourceId === mutation.chatTurnId,
+        )
+      ) {
+        const row = rows[0]!;
+        reembed.push(
+          chatTurnOutboxEntry({ ...row, data: row.data as unknown as import('@rita-berenice/shared/domain').ChatTurn }),
+        );
       }
     }
 
@@ -317,11 +332,12 @@ const writeAll = async (
           data: recaps.data,
         });
       if (rows.length !== 1) throw new ApiError(409, `Recap ${mutation.recapId} changed since the plan was previewed.`);
-      if (mutation.group !== 'recap_content') continue;
+      if (!termChangeMutationGroups(mutation).includes('recap_content')) continue;
       // This recap's vector was built from the text that was just replaced. Record the new text and
       // the new source version so the regeneration can be fenced against any later edit.
       const row = rows[0]!;
       reembed.push({
+        sourceType: 'recap',
         sourceId: row.recapId,
         sessionId: row.sessionId,
         userId: row.userId,
@@ -457,13 +473,16 @@ const writeAll = async (
     //    alongside the run means recovery replays the decision that was already made instead of trying to
     //    re-derive it from data this transaction has destroyed.
     const rebuildPayload = indexRebuildPayload(mutations);
-    const runInput = {
+    const runInput = createTermChangeRunInput({
       planId,
       requestedBy: appliedBy,
       request,
       groups: Object.fromEntries(mutationGroupCounts(mutations)),
       indexRebuilds: rebuildPayload,
-    };
+      // Durable outbox: exact updated source content and its version fence commit atomically with
+      // the correction, before any queue call can fail or the process can stop.
+      reembeds: reembed,
+    });
     await tx
       .insert(backgroundJobs)
       .values({
@@ -506,23 +525,9 @@ const completeRun = async (jobId: string, result: Record<string, unknown>) => {
 };
 
 const queueReembeds = async (targets: ReembedTarget[]): Promise<string[]> => {
-  const queued: string[] = [];
-  for (const target of targets) {
-    // Queued, never run inline: an HTTP request must not hold a connection open across a provider
-    // call, and a queued job is durable and resumable.
-    await embeddingJobService.enqueue({
-      sourceType: 'recap',
-      sourceId: target.sourceId,
-      expectedSourceUpdatedAt: target.expectedSourceUpdatedAt,
-      userId: target.userId,
-      characterId: target.characterId,
-      sessionId: target.sessionId,
-      content: target.content,
-      metadata: target.metadata,
-    });
-    queued.push(target.sourceId);
-  }
-  return queued;
+  // Queued, never run inline: an HTTP request must not hold a connection open across a provider
+  // call, and a queued job is durable and resumable.
+  return enqueueTermChangeEmbeddingOutbox(targets, (target) => embeddingJobService.enqueue(target));
 };
 
 const runPlan = async (
@@ -533,7 +538,7 @@ const runPlan = async (
   appliedBy: string,
   expectedGroups: Set<TermChangeGroup>,
 ) => {
-  const reembedTargets = await writeAll(mutations, planId, appliedBy, request);
+  const reembedTargets = await writeTermChangeMutations(mutations, planId, appliedBy, request);
   const reembedQueued = await queueReembeds(reembedTargets);
   // Phase 6. Enqueued only after `writeAll` has committed, and that ordering is the safety property rather
   // than an incidental detail: the delete's transaction has already deactivated the stale index rows, so the
@@ -558,7 +563,9 @@ const runPlan = async (
   // reviewer deliberately left out, such as raw conversation text, is expected to still contain the
   // old spelling and must not be reported as a failed correction.
   const verificationPlan = await planFor({ ...request, allowPaidReembed: true });
-  const remaining = verificationPlan.mutations.filter((mutation) => expectedGroups.has(mutationGroup(mutation))).length;
+  const remaining = verificationPlan.mutations.filter((mutation) =>
+    termChangeMutationGroups(mutation).some((group) => expectedGroups.has(group)),
+  ).length;
   return { reembedQueued, indexRebuildQueued, remaining };
 };
 
@@ -709,6 +716,8 @@ export interface TermChangeRecoveryDeps {
   ) => Promise<{ reembedQueued: string[]; indexRebuildQueued: LegacyIndexRebuildEnqueueReport }>;
   /** Enqueues the rebuild payload the delete's transaction persisted. */
   enqueueIndexRebuilds: (jobs: readonly LegacyIndexRebuildJob[]) => Promise<LegacyIndexRebuildEnqueueReport>;
+  /** Replays exact source/version/content intents committed with a correction. */
+  enqueueEmbeddingOutbox?: (entries: readonly TermChangeEmbeddingOutboxEntry[]) => Promise<string[]>;
   /** Closes a run record. */
   complete: (jobId: string, result: Record<string, unknown>) => Promise<void>;
   /** Records a failure against a run record, leaving it open for a later attempt. */
@@ -735,6 +744,7 @@ const databaseRecoveryDeps: TermChangeRecoveryDeps = {
       new Set(mutationGroupCounts(mutations).keys()),
     ),
   enqueueIndexRebuilds: (jobs) => enqueueLegacyIndexRebuild(jobs),
+  enqueueEmbeddingOutbox: (entries) => queueReembeds([...entries]),
   complete: completeRun,
   recordError: async (jobId, error) => {
     await getDatabase()
@@ -779,6 +789,16 @@ export const recoverTermChangeRun = async (
   }
   try {
     const request = parseRequest(stored.request);
+    // Replayed before planning: after a committed correction, the current plan can be empty and
+    // cannot reconstruct the exact document/version that still needs a durable embedding job.
+    const embeddingOutbox = readTermChangeEmbeddingOutbox(stored);
+    if (embeddingOutbox.problems.length > 0) {
+      throw new Error(`invalid embedding outbox: ${embeddingOutbox.problems.join(' | ')}`);
+    }
+    const storedReembedQueued =
+      embeddingOutbox.entries.length > 0
+        ? await (deps.enqueueEmbeddingOutbox ?? ((entries) => queueReembeds([...entries])))(embeddingOutbox.entries)
+        : [];
     // Replayed first, so a failure in the re-plan below cannot cost the rebuild work.
     const replayed = storedIndexRebuildJobs(stored);
     const replayedReport =
@@ -796,6 +816,7 @@ export const recoverTermChangeRun = async (
       await deps.complete(row.jobId, {
         recoveredAt: new Date().toISOString(),
         appliedMutations: 0,
+        reembedQueued: storedReembedQueued.length,
         indexRebuildQueued: rebuilds.queued.length,
         indexRebuildAlreadyCompleted: rebuilds.alreadyCompleted.length,
         indexRebuildSkipped: rebuilds.skipped,
@@ -806,9 +827,9 @@ export const recoverTermChangeRun = async (
         // The apply itself has nothing left to do, so the run is only "completed" when the rebuilds it
         // committed to are still outstanding. Reporting `completed` for a run whose rebuilds can never be
         // reproduced would close the only record an operator has.
-        status: outstanding ? 'completed' : 'nothing_to_do',
+        status: outstanding || storedReembedQueued.length > 0 ? 'completed' : 'nothing_to_do',
         appliedMutations: 0,
-        reembedQueued: 0,
+        reembedQueued: storedReembedQueued.length,
         indexRebuildQueued: rebuilds.queued.length,
         indexRebuildAlreadyCompleted: rebuilds.alreadyCompleted.length,
         ...(replayed.problems.length > 0
@@ -816,7 +837,7 @@ export const recoverTermChangeRun = async (
           : {}),
       };
     }
-    const { reembedQueued, indexRebuildQueued } = await deps.applyPlan(
+    const { reembedQueued: replannedReembeds, indexRebuildQueued } = await deps.applyPlan(
       request,
       mutations,
       preview,
@@ -824,9 +845,11 @@ export const recoverTermChangeRun = async (
       stored.planId ?? row.jobId,
     );
     const rebuilds = mergeEnqueueReports(replayedReport, indexRebuildQueued);
+    const allReembedsQueued = Array.from(new Set([...storedReembedQueued, ...replannedReembeds]));
     await deps.complete(row.jobId, {
       recoveredAt: new Date().toISOString(),
       appliedMutations: mutations.length,
+      reembedQueued: allReembedsQueued.length,
       indexRebuildQueued: rebuilds.queued.length,
       indexRebuildAlreadyCompleted: rebuilds.alreadyCompleted.length,
       indexRebuildSkipped: rebuilds.skipped,
@@ -836,7 +859,7 @@ export const recoverTermChangeRun = async (
       characterId: request.characterId,
       status: 'completed',
       appliedMutations: mutations.length,
-      reembedQueued: reembedQueued.length,
+      reembedQueued: allReembedsQueued.length,
       indexRebuildQueued: rebuilds.queued.length,
       indexRebuildAlreadyCompleted: rebuilds.alreadyCompleted.length,
     };

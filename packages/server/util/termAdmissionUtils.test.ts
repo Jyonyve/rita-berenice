@@ -14,7 +14,7 @@ const CHARACTER_SOURCE = `네리안은 벨로라 해안의 아르덴 도서관�
 
 /** One synthetic four-turn window, as the recap candidate extractor receives it. */
 const RECAP_SOURCE = `사용자: 잠시 쉬어갈까요?
-샘플캐릭터: 좋아요. 지도를 다시 살펴보죠.`;
+샘플캐릭터: 좋아요. 이공과 흔한말을 지도로 살펴보죠.`;
 
 const PROPER_NOUN_FIXTURES = [
   { koreanTerm: '네리안', englishTerm: 'Nerian' },

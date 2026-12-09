@@ -9,6 +9,7 @@ import svgr from 'vite-plugin-svgr';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const emotionBabelPluginPath = fileURLToPath(import.meta.resolve('@emotion/babel-plugin'));
 
 export default defineConfig(({ mode }) => {
   const isStaticBuild = mode === 'static';
@@ -57,9 +58,13 @@ export default defineConfig(({ mode }) => {
               );
             },
           });
+          if (isStaticBuild) {
+            // GitHub Pages uses this shell for direct entry to client-side routes.
+            await fs.copyFile(path.join(output.dir, 'index.html'), path.join(output.dir, '404.html'));
+          }
         },
       },
-      react({ jsxImportSource: '@emotion/react', babel: { plugins: ['@emotion/babel-plugin'] } }),
+      react({ jsxImportSource: '@emotion/react', babel: { plugins: [emotionBabelPluginPath] } }),
       svgr(),
     ],
 

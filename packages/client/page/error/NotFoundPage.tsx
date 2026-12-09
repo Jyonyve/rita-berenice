@@ -1,10 +1,13 @@
-// src/client/component/page/NotFoundPage.tsx
-import { Box, Typography, Button } from '@mui/material';
-import { useNavigate } from 'react-router';
+import { Box, Typography } from '@mui/material';
+import { GlassButton } from '../../layout/component/glass/GlassButton.js';
+import { useHref } from 'react-router';
+import { LANG_KEYS } from '@rita-berenice/shared/config';
+import { getLangText } from '../../util/translateUtils.js';
+import { useLanguage } from '../../provider/LanguageProvider.js';
 
 export function NotFoundPage() {
-  const navigate = useNavigate();
-
+  const homeHref = useHref('/');
+  const { lang } = useLanguage();
   return (
     <Box
       display="flex"
@@ -12,17 +15,15 @@ export function NotFoundPage() {
       alignItems="center"
       justifyContent="center"
       minHeight="100vh"
-      bgcolor="#f5f5f5"
+      bgcolor="background.default"
+      color="text.primary"
     >
-      <Typography variant="h1" color="primary" fontWeight={700} fontSize="8rem">
-        404
+      <Typography component="h1" variant="h5" color="textSecondary" mb={2}>
+        {getLangText(LANG_KEYS.PAGE_NOT_FOUND, lang)}
       </Typography>
-      <Typography variant="h5" color="textSecondary" mb={2}>
-        Oops! The page you’re looking for doesn’t exist.
-      </Typography>
-      <Button variant="contained" color="primary" onClick={() => navigate('/')}>
-        Go Home
-      </Button>
+      <GlassButton href={homeHref} component="a">
+        {getLangText(LANG_KEYS.GO_HOME, lang)}
+      </GlassButton>
     </Box>
   );
 }

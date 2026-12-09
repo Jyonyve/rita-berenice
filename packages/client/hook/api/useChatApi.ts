@@ -5,6 +5,8 @@ import { ApiRequestConfig, apiClient, genApiUrl } from '../../util/clientApiHelp
 import { ChatTurn } from '@rita-berenice/shared/domain';
 import { ChatResponse } from '@rita-berenice/shared/api';
 import { MODULE_NAMES } from '@rita-berenice/shared/config';
+import { useAuth } from '../../provider/AuthProvider.js';
+import { viewerQueryKey } from '../../util/viewerQueryKey.js';
 
 /**
  * A client-side hook for interacting with the CHAT and TEMP_CHAT API endpoints.
@@ -12,6 +14,7 @@ import { MODULE_NAMES } from '@rita-berenice/shared/config';
  */
 export const useChatApi = () => {
   const queryClient = useQueryClient();
+  const { userId = '' } = useAuth();
 
   /**
    * Stores a finalized chat turn.
@@ -43,13 +46,20 @@ export const useChatApi = () => {
    */
   const getAllDisplayTurns = (sessionId: string) =>
     useQuery<ChatResponse, Error>({
-      queryKey: ['chat', 'list', 'getAllDisplayTurns', sessionId], // Hierarchical structure
+      queryKey: viewerQueryKey(['chat', 'list', 'getAllDisplayTurns', sessionId, 'full'], userId),
       queryFn: async () => {
         const url = genApiUrl(MODULE_NAMES.CHAT, 'getAllDisplayTurns', [sessionId]);
         const response = await apiClient.get<ChatResponse>(url, { _suppressToast: true } as ApiRequestConfig);
         return response.data;
       },
-      enabled: !!sessionId, // Only run the query if sessionId is available
+      enabled: !!sessionId && !!userId,
+    });
+
+  const getRecentDisplayTurns = (sessionId: string, userId: string) =>
+    useQuery<ChatResponse, Error>({
+      queryKey: ['chat', 'list', 'getAllDisplayTurns', sessionId, userId],
+      queryFn: () => fetchDisplayTurnsBefore(sessionId),
+      enabled: !!sessionId && !!userId,
     });
 
   /**
@@ -57,31 +67,38 @@ export const useChatApi = () => {
    */
   const getChatTurnBySequence = (sessionId: string, sequence: number) =>
     useQuery<ChatResponse, Error>({
-      queryKey: ['chat', 'detail', 'getChatTurnBySequence', sessionId, sequence], // Hierarchical structure
+      queryKey: viewerQueryKey(['chat', 'detail', 'getChatTurnBySequence', sessionId, sequence], userId),
       queryFn: async () => {
         const url = genApiUrl(MODULE_NAMES.CHAT, 'getChatTurnBySequence', [sessionId, sequence]);
         const response = await apiClient.get<ChatResponse>(url);
         return response.data;
       },
-      enabled: !!sessionId && typeof sequence === 'number', // Only run if both are available
+      enabled: !!sessionId && !!userId && typeof sequence === 'number',
     });
 
   /**
    * Edits an already-finalized turn's request and/or response content in place.
    */
   const updateChatTurn = useMutation<
-    { chatTurnId: string },
+    { chatTurnId: string; updatedAt: string },
     Error,
     {
       sessionId: string;
       sequence: number;
+      expectedUpdatedAt: string;
+      expectedTracker?: ChatTurn['response']['tracker'];
       request?: ChatTurn['request'];
       response?: ChatTurn['response'];
     }
   >({
-    mutationFn: async ({ sessionId, sequence, request, response }) => {
+    mutationFn: async ({ sessionId, sequence, expectedUpdatedAt, expectedTracker, request, response }) => {
       const url = genApiUrl(MODULE_NAMES.CHAT, 'updateChatTurn', [sessionId, sequence]);
-      const apiResponse = await apiClient.patch<{ chatTurnId: string }>(url, { request, response });
+      const apiResponse = await apiClient.patch<{ chatTurnId: string; updatedAt: string }>(url, {
+        request,
+        response,
+        expectedUpdatedAt,
+        expectedTracker,
+      });
       return apiResponse.data;
     },
     onSuccess: (data, variables) => {
@@ -112,6 +129,8 @@ export const useChatApi = () => {
       queryClient.invalidateQueries({
         queryKey: ['chat', 'list', 'getAllDisplayTurns', variables.sessionId],
       });
+      void queryClient.invalidateQueries({ queryKey: ['sessions', 'detail', 'getSession', variables.sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ['sessions', 'list'] });
     },
   });
 
@@ -137,7 +156,16 @@ export const useChatApi = () => {
     updateChatTurn: updateChatTurn.mutateAsync,
     deleteChatTurnsFromSequence: deleteChatTurnsFromSequence.mutateAsync,
     getAllDisplayTurns,
+    getRecentDisplayTurns,
     getChatTurnBySequence,
     // queryChatTurns
   };
+};
+
+export const fetchDisplayTurnsBefore = async (sessionId: string, beforeSequence?: number): Promise<ChatResponse> => {
+  const url =
+    beforeSequence === undefined
+      ? genApiUrl(MODULE_NAMES.CHAT, 'getRecentDisplayTurns', [sessionId])
+      : genApiUrl(MODULE_NAMES.CHAT, 'getDisplayTurnsBeforeSequence', [sessionId, beforeSequence]);
+  return (await apiClient.get<ChatResponse>(url, { _suppressToast: true } as ApiRequestConfig)).data;
 };

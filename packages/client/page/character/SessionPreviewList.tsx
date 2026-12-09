@@ -39,7 +39,7 @@ export const SessionPreviewList: FC<{
         <ListItemText
           primary={
             <Typography variant="body2" color="error">
-              {getClientErrorMessage(error, 'Could not load sessions.')}
+              {getClientErrorMessage(error, getLangText(LANG_KEYS.I18N_SESSIONS_FAILED))}
             </Typography>
           }
         />

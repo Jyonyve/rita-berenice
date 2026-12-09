@@ -58,10 +58,14 @@ const HistoryPage: FC<{ historyInfo: HistoryInfo; imageUrl?: string; userId: str
 
         {/* Right Column: Using the correct MUI v7 'size' prop */}
         <Grid size={{ xs: 12, md: 8 }}>
-          <Box display="flex">
+          <Box display="flex" flexDirection="column" gap={2}>
             <GlassCard variant="outlined">
-              <Typography variant="subtitle1" color="text.secondary">
-                {getLangText('SESSIONS_WITH_CHARACTER')}
+              <Typography variant="h4">{historyInfo.title}</Typography>
+              {historyInfo.summary ? <Typography color="text.secondary">{historyInfo.summary}</Typography> : undefined}
+            </GlassCard>
+            <GlassCard variant="outlined">
+              <Typography variant="body1" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                {historyInfo.content || '—'}
               </Typography>
             </GlassCard>
           </Box>

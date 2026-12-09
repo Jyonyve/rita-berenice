@@ -187,6 +187,21 @@ const toLoreValues = (loreInfo: LoreInfo) => ({
   updatedAt: loreInfo.updatedAt,
 });
 
+/** Content upserts must leave the retrieval preference to its dedicated toggle endpoint. */
+export const loreConflictUpdateValues = (values: ReturnType<typeof toLoreValues>) => ({
+  sessionId: values.sessionId,
+  loreType: values.loreType,
+  category: values.category,
+  title: values.title,
+  generatedTitle: values.generatedTitle,
+  content: values.content,
+  source: values.source,
+  keywordList: values.keywordList,
+  topicList: values.topicList,
+  entityList: values.entityList,
+  updatedAt: values.updatedAt,
+});
+
 export const loreStore = {
   storeLore: async (loreInfo: LoreInfo): Promise<{ loreId: string }> => {
     if (
@@ -210,20 +225,7 @@ export const loreStore = {
         .onConflictDoUpdate({
           target: lores.loreId,
           setWhere: eq(lores.userId, loreInfo.userId),
-          set: {
-            sessionId: values.sessionId,
-            loreType: values.loreType,
-            category: values.category,
-            title: values.title,
-            generatedTitle: values.generatedTitle,
-            content: values.content,
-            source: values.source,
-            retrievalEnabled: values.retrievalEnabled,
-            keywordList: values.keywordList,
-            topicList: values.topicList,
-            entityList: values.entityList,
-            updatedAt: values.updatedAt,
-          },
+          set: loreConflictUpdateValues(values),
         })
         .returning({ loreId: lores.loreId });
       if (storedRows.length === 0) {
@@ -242,7 +244,11 @@ export const loreStore = {
       }
     });
 
-    if (shouldEnqueueLoreEmbedding(loreInfo)) await enqueueLoreEmbedding({ ...loreInfo, updatedAt: values.updatedAt });
+    const [storedLore] = await loadLoreInfos(
+      and(eq(lores.loreId, loreInfo.loreId), eq(lores.userId, loreInfo.userId))!,
+    );
+    if (!storedLore) throw new ApiError(404, `Lore '${loreInfo.loreId}' was not found after saving.`);
+    if (shouldEnqueueLoreEmbedding(storedLore)) await enqueueLoreEmbedding(storedLore);
     return { loreId: loreInfo.loreId };
   },
 

@@ -2,7 +2,7 @@
 
 import { useQueryClient, useMutation, useQuery } from '@tanstack/react-query';
 import { apiClient, genApiUrl } from '../../util/clientApiHelpers.js';
-import { MODULE_NAMES } from '@rita-berenice/shared/config';
+import { LANG_KEYS, MODULE_NAMES } from '@rita-berenice/shared/config';
 import { TermResponse } from '@rita-berenice/shared/api';
 import {
   SessionTermCdo,
@@ -16,6 +16,8 @@ import {
   type TermChangePreview,
   type TermChangeRequest,
 } from '@rita-berenice/shared/domain';
+import { useToast } from '../../provider/ToastProvider.tsx';
+import { getLangText } from '../../util/translateUtils.js';
 
 /**
  * A client-side hook for interacting with the canonical term API endpoints.
@@ -23,6 +25,7 @@ import {
 export const useTermApi = () => {
   const MODULE_NAME = MODULE_NAMES.TERM;
   const queryClient = useQueryClient();
+  const { addToast } = useToast();
 
   // --- SESSION TERM MUTATIONS ---
 
@@ -33,6 +36,7 @@ export const useTermApi = () => {
       return response.data;
     },
     onSuccess: (data, variables) => {
+      addToast(`${variables.koreanTerm} · ${getLangText(LANG_KEYS.SAVE_SUCCESS)}`, 'success');
       // Invalidate the specific term lookup
       queryClient.invalidateQueries({
         queryKey: ['sessionTerms', 'detail', 'getTermByKorean', variables.sessionId, variables.koreanTerm],
@@ -72,6 +76,7 @@ export const useTermApi = () => {
       return response.data;
     },
     onSuccess: (data, variables) => {
+      addToast(`${variables.koreanTerm} · ${getLangText(LANG_KEYS.SAVE_SUCCESS)}`, 'success');
       // Invalidate the specific character term lookup
       queryClient.invalidateQueries({
         queryKey: ['characterTerms', 'detail', 'getTermByKorean', variables.characterId, variables.koreanTerm],
@@ -231,6 +236,9 @@ export const useTermApi = () => {
       return response.data;
     },
     onSuccess: async (_result, request) => {
+      if (request.operation === 'delete') {
+        addToast(getLangText(LANG_KEYS.TERM_DELETE_APPLIED), 'success');
+      }
       // The canonical term changed, so every cached term read for this character is now stale.
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['terms', 'inventory', request.characterId] }),

@@ -32,6 +32,20 @@ export const ImageCropModal: FC<ImageCropModalProps> = ({
   const [zoom, setZoom] = useState(1);
   const [croppedAreaPixels, setCroppedAreaPixels] = useState<any>();
   const [isProcessing, setIsProcessing] = useState(false);
+  const [viewportHeight, setViewportHeight] = useState<number>();
+
+  useEffect(() => {
+    if (!open) return;
+    const viewport = window.visualViewport;
+    const update = () => setViewportHeight(viewport?.height ?? window.innerHeight);
+    update();
+    viewport?.addEventListener('resize', update);
+    window.addEventListener('resize', update);
+    return () => {
+      viewport?.removeEventListener('resize', update);
+      window.removeEventListener('resize', update);
+    };
+  }, [open]);
 
   const onCropCompleteHandler = useCallback((croppedArea: any, croppedAreaPixels: any) => {
     setCroppedAreaPixels(croppedAreaPixels);
@@ -69,12 +83,20 @@ export const ImageCropModal: FC<ImageCropModalProps> = ({
       aria-label={title ? undefined : getLangText(LANG_KEYS.CROP_IMAGE)}
       maxWidth="md"
       fullWidth
+      slotProps={{
+        paper: {
+          sx: { maxHeight: viewportHeight ? Math.max(0, viewportHeight - 24) : 'calc(100dvh - 24px)', my: 1.5 },
+        },
+      }}
       slots={{ transition: undefined }}
       transitionDuration={200}
     >
       {title ? <DialogTitle>{title}</DialogTitle> : null}
-      <DialogContent aria-busy={isProcessing}>
-        <Box sx={(theme) => ({ position: 'relative', height: { xs: '50dvh', sm: theme.spacing(50) } })}>
+      <DialogContent
+        aria-busy={isProcessing}
+        sx={{ display: 'flex', minHeight: 0, overflow: 'hidden', height: { xs: '50dvh', sm: 420 }, py: 0.5 }}
+      >
+        <Box sx={{ flex: 1, minHeight: 0, minWidth: 0, position: 'relative' }}>
           <Cropper
             image={imageSrc}
             crop={crop}

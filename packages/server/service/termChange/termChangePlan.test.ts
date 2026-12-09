@@ -32,7 +32,7 @@ const request = (overrides: Partial<Parameters<typeof termChangeRequestSchema.pa
   const merged: Record<string, unknown> = {
     characterId: 'sample_character_abc',
     koreanTerm: '샘플용어',
-    canonicalEnglishTerm: 'SampleTerm',
+    canonicalEnglishTerm: 'Veloria',
     ...overrides,
   };
   return termChangeRequestSchema.parse(
@@ -64,12 +64,12 @@ const snapshot = (overrides: Partial<TermChangeSnapshot> = {}): TermChangeSnapsh
       characterId: 'sample_character_abc',
       sessionId: null,
       koreanTerm: '샘플용어',
-      englishTerm: 'SampleTermOld',
+      englishTerm: 'Velorea',
       data: {
         termId: 'term-character',
         koreanTerm: '샘플용어',
-        initialTerm: 'SampleTermOld',
-        englishTerm: 'SampleTermOld',
+        initialTerm: 'Velorea',
+        englishTerm: 'Velorea',
       },
       updatedAt: '2026-01-01T00:00:00.000Z',
     },
@@ -80,8 +80,8 @@ const snapshot = (overrides: Partial<TermChangeSnapshot> = {}): TermChangeSnapsh
       characterId: 'sample_character_abc',
       sessionId: 'sample_character_abc_0_11111111',
       koreanTerm: '샘플용어',
-      englishTerm: 'SampleTerm',
-      data: { termId: 'term-session', koreanTerm: '샘플용어', initialTerm: 'SampleTerm', englishTerm: 'SampleTerm' },
+      englishTerm: 'Veloria',
+      data: { termId: 'term-session', koreanTerm: '샘플용어', initialTerm: 'Veloria', englishTerm: 'Veloria' },
       updatedAt: '2026-01-01T00:00:00.000Z',
     },
   ],
@@ -98,17 +98,17 @@ const staleTurn = () =>
   turn({
     data: {
       chatTurnId: 'turn-1',
-      summary: 'SampleTermOld watched the core from a distance.',
-      memoryChunk: 'The SampleTermOld core answered sample_character_cares_for_sampletermold quietly.',
+      summary: 'Velorea watched the core from a distance.',
+      memoryChunk: 'The Velorea core answered sample_character_cares_for_velorea quietly.',
       dialogueAct: 'reflect',
-      keywordList: ['sampletermold', 'core'],
+      keywordList: ['velorea', 'core'],
       topicList: ['core_activation'],
-      entityList: ['character:SampleTermOld', 'location:DarkForest'],
-      actionList: ['sample_character_watches_sampletermold'],
-      flagList: ['first_sampletermold_sighting'],
-      relationshipShiftList: ['sample_character-sampletermold:trust_increased'],
+      entityList: ['character:Velorea', 'location:DarkForest'],
+      actionList: ['sample_character_watches_velorea'],
+      flagList: ['first_velorea_sighting'],
+      relationshipShiftList: ['sample_character-velorea:trust_increased'],
       request: { entries: [{ type: 'dialogue', prompt: '샘플용어 코어는 빛났다.' }] },
-      response: { entries: [{ type: 'dialogue', prompt: 'The SampleTermOld core answered.' }] },
+      response: { entries: [{ type: 'dialogue', prompt: 'The Velorea core answered.' }] },
     },
   });
 
@@ -131,8 +131,8 @@ describe('planTermChange: request contract', () => {
   it('refuses a canonical replacement equal to the Korean term', () => {
     const parsed = termChangeRequestSchema.safeParse({
       characterId: 'c',
-      koreanTerm: 'SampleTerm',
-      canonicalEnglishTerm: 'sampleterm',
+      koreanTerm: 'Veloria',
+      canonicalEnglishTerm: 'veloria',
     });
     assert.equal(parsed.success, false);
   });
@@ -143,7 +143,7 @@ describe('planTermChange: request contract', () => {
       characterId: 'c',
       koreanTerm: 'a',
       duplicateKoreanTerm: 'a',
-      canonicalEnglishTerm: 'SampleTerm',
+      canonicalEnglishTerm: 'Veloria',
     });
     assert.equal(parsed.success, false);
   });
@@ -154,14 +154,14 @@ describe('planTermChange: canonical term rows', () => {
     const { preview, mutations } = planTermChange(snapshot({ chatTurns: [staleTurn()] }), request());
     const update = findMutation(mutations, 'term_row_update');
     assert.ok(update && update.kind === 'term_row_update');
-    assert.equal(update.englishTerm, 'SampleTerm');
+    assert.equal(update.englishTerm, 'Veloria');
     // The superseded spelling stays as history and never becomes a second active value.
-    assert.equal(update.data.initialTerm, 'SampleTermOld');
-    assert.equal(update.data.englishTerm, 'SampleTerm');
+    assert.equal(update.data.initialTerm, 'Velorea');
+    assert.equal(update.data.englishTerm, 'Veloria');
     assert.equal(
       preview.affectedScopes.filter((scope) => scope.action === 'keep').length,
       1,
-      'the session row that already says SampleTerm is left alone',
+      'the session row that already says Veloria is left alone',
     );
   });
 
@@ -185,13 +185,13 @@ describe('planTermChange: field-aware propagation', () => {
     const update = findMutation(mutations, 'chat_turn_update');
     assert.ok(update && update.kind === 'chat_turn_update');
     const data = update.data;
-    assert.equal(data.summary, 'SampleTerm watched the core from a distance.');
-    assert.equal(data.memoryChunk, 'The SampleTerm core answered sample_character_cares_for_sampleterm quietly.');
-    assert.deepEqual(data.keywordList, ['sampleterm', 'core']);
-    assert.deepEqual(data.entityList, ['character:SampleTerm', 'location:DarkForest']);
-    assert.deepEqual(data.actionList, ['sample_character_watches_sampleterm']);
-    assert.deepEqual(data.flagList, ['first_sampleterm_sighting']);
-    assert.deepEqual(data.relationshipShiftList, ['sample_character-sampleterm:trust_increased']);
+    assert.equal(data.summary, 'Veloria watched the core from a distance.');
+    assert.equal(data.memoryChunk, 'The Veloria core answered sample_character_cares_for_veloria quietly.');
+    assert.deepEqual(data.keywordList, ['veloria', 'core']);
+    assert.deepEqual(data.entityList, ['character:Veloria', 'location:DarkForest']);
+    assert.deepEqual(data.actionList, ['sample_character_watches_veloria']);
+    assert.deepEqual(data.flagList, ['first_veloria_sighting']);
+    assert.deepEqual(data.relationshipShiftList, ['sample_character-veloria:trust_increased']);
   });
 
   it('never touches the raw conversation unless authoritative text is explicitly included', () => {
@@ -207,7 +207,7 @@ describe('planTermChange: field-aware propagation', () => {
     );
     assert.deepEqual(
       (derived?.data.response as { entries: Array<{ prompt: string }> }).entries[0]?.prompt,
-      'The SampleTermOld core answered.',
+      'The Velorea core answered.',
     );
 
     const reported = excluded.preview.groups.find((group) => group.group === 'chat_turn_authoritative_text');
@@ -215,7 +215,12 @@ describe('planTermChange: field-aware propagation', () => {
     assert.equal(reported?.updateCount, 1, 'the raw occurrence is still reported');
 
     const included = planTermChange(before, request({ includeAuthoritativeSourceText: true }));
-    assert.ok(included.mutations.some((mutation) => mutation.group === 'chat_turn_authoritative_text'));
+    const combined = findTypedMutation(included.mutations, 'chat_turn_update');
+    assert.ok(combined?.changes.some((change) => change.field === 'response.entries'));
+    assert.equal(
+      (combined?.data.response as { entries: Array<{ prompt: string }> }).entries[0]?.prompt,
+      'The Veloria core answered.',
+    );
   });
 
   it('rewrites recap flags but reports imported Rofan summaries instead of rewriting them', () => {
@@ -229,8 +234,8 @@ describe('planTermChange: field-aware propagation', () => {
             userId: 'u1',
             recapType: METADATA_TYPES.RECAP,
             data: {
-              content: 'SampleTermOld remained silent.',
-              flagList: ['sample_character_cares_for_sampletermold'],
+              content: 'Velorea remained silent.',
+              flagList: ['sample_character_cares_for_velorea'],
               type: 'recap',
             },
             updatedAt: '2026-01-01T00:00:00.000Z',
@@ -241,7 +246,7 @@ describe('planTermChange: field-aware propagation', () => {
             characterId: 'sample_character_abc',
             userId: 'u1',
             recapType: METADATA_TYPES.SUMMARY,
-            data: { content: 'SampleTermOld appeared in the episode.', flagList: [], type: 'summary' },
+            data: { content: 'Velorea appeared in the episode.', flagList: [], type: 'summary' },
             updatedAt: '2026-01-01T00:00:00.000Z',
           },
         ],
@@ -250,7 +255,7 @@ describe('planTermChange: field-aware propagation', () => {
     );
     const flags = mutations.find((mutation) => mutation.group === 'recap_flags');
     assert.ok(flags && flags.kind === 'recap_update');
-    assert.deepEqual(flags.data.flagList as string[], ['sample_character_cares_for_sampleterm']);
+    assert.deepEqual(flags.data.flagList as string[], ['sample_character_cares_for_veloria']);
     assert.equal(
       mutations.some((mutation) => mutation.kind === 'recap_update' && mutation.recapId === 'recap-rofan'),
       false,
@@ -273,7 +278,7 @@ describe('planTermChange: field-aware propagation', () => {
     const variants = preview.replacements
       .filter((item) => item.origin === 'noncanonical_variant')
       .map((item) => item.from);
-    assert.ok(variants.includes('SampleTermOld'), `expected SampleTermOld, got ${JSON.stringify(variants)}`);
+    assert.ok(variants.includes('Velorea'), `expected Velorea, got ${JSON.stringify(variants)}`);
   });
 });
 
@@ -296,10 +301,10 @@ describe('planTermChange: re-embedding classification', () => {
             sourceType: 'chat',
             sourceId: 'turn-1',
             contentType: 'primary',
-            content: 'User (u): "샘플용어 코어는 빛났다."\nCharacter (c): "The SampleTermOld core answered."',
+            content: 'User (u): "샘플용어 코어는 빛났다."\nCharacter (c): "The Velorea core answered."',
             contentHash: 'hash',
             metadata: {
-              summary: 'SampleTermOld watched the core from a distance.',
+              summary: 'Velorea watched the core from a distance.',
               memoryChunk: 'x',
               dialogueAct: 'reflect',
             },
@@ -315,7 +320,7 @@ describe('planTermChange: re-embedding classification', () => {
     );
     const update = findMutation(mutations, 'embedding_metadata_update');
     assert.ok(update && update.kind === 'embedding_metadata_update');
-    assert.equal(update.metadata.summary, 'SampleTerm watched the core from a distance.');
+    assert.equal(update.metadata.summary, 'Veloria watched the core from a distance.');
     assert.equal(preview.totals.expectedPaidEmbeddingCalls, 0);
     assert.equal(preview.totals.metadataOnlyEmbeddingRows, 1);
   });
@@ -332,12 +337,12 @@ describe('planTermChange: re-embedding classification', () => {
           characterId: 'sample_character_abc',
           sessionId: null,
           koreanTerm: '샘플캐릭터',
-          englishTerm: 'Sample Character',
+          englishTerm: 'Velorea',
           data: {
             termId: 'term-sample_character',
             koreanTerm: '샘플캐릭터',
-            initialTerm: 'Sample Character',
-            englishTerm: 'Sample Character',
+            initialTerm: 'Velorea',
+            englishTerm: 'Velorea',
           },
           updatedAt: '2026-01-01T00:00:00.000Z',
         },
@@ -350,8 +355,8 @@ describe('planTermChange: re-embedding classification', () => {
           userId: 'u1',
           recapType: METADATA_TYPES.RECAP,
           data: {
-            content: 'Sample Character stayed quiet the whole time.',
-            flagList: ['hanso_apologized'],
+            content: 'Veloria stayed quiet the whole time.',
+            flagList: ['velorea'],
             type: 'recap',
           },
           updatedAt: '2026-01-01T00:00:00.000Z',
@@ -363,7 +368,7 @@ describe('planTermChange: re-embedding classification', () => {
           sourceType: 'recap',
           sourceId: 'recap-1',
           contentType: 'primary',
-          content: 'Sample Character stayed quiet the whole time.',
+          content: 'Veloria stayed quiet the whole time.',
           contentHash: 'hash',
           metadata: {},
           active: true,
@@ -374,7 +379,7 @@ describe('planTermChange: re-embedding classification', () => {
         },
       ],
     };
-    const sample_characterRequest = request({ koreanTerm: '샘플캐릭터', canonicalEnglishTerm: 'Sample Character' });
+    const sample_characterRequest = request({ koreanTerm: '샘플캐릭터', canonicalEnglishTerm: 'Veloria' });
     const { preview, mutations } = planTermChange(snapshot(sample_character), sample_characterRequest);
     assert.equal(mutations.filter((mutation) => mutation.group === 'recap_flags').length, 1);
     assert.equal(mutations.filter((mutation) => mutation.kind === 'embedding_reembed').length, 0);
@@ -391,7 +396,7 @@ describe('planTermChange: re-embedding classification', () => {
           characterId: 'sample_character_abc',
           userId: 'u1',
           recapType: METADATA_TYPES.RELATIONSHIP,
-          data: { content: 'Sample Character grew closer to SampleTermOld.', flagList: [], type: 'relationship' },
+          data: { content: 'Sample Character grew closer to Velorea.', flagList: [], type: 'relationship' },
           updatedAt: '2026-01-01T00:00:00.000Z',
         },
       ],
@@ -401,7 +406,7 @@ describe('planTermChange: re-embedding classification', () => {
           sourceType: 'recap',
           sourceId: 'recap-1',
           contentType: 'primary',
-          content: 'Sample Character grew closer to SampleTermOld.',
+          content: 'Sample Character grew closer to Velorea.',
           contentHash: 'hash',
           metadata: {},
           active: true,
@@ -433,13 +438,13 @@ describe('planTermChange: merge and delete semantics', () => {
     scopeId: 'sample_character_abc',
     characterId: 'sample_character_abc',
     sessionId: null,
-    koreanTerm: '샘플용어',
-    englishTerm: 'SampleTermOld',
+    koreanTerm: '별칭용어',
+    englishTerm: 'Velorea',
     data: {
       termId: 'term-duplicate',
-      koreanTerm: '샘플용어',
-      initialTerm: 'SampleTermOld',
-      englishTerm: 'SampleTermOld',
+      koreanTerm: '별칭용어',
+      initialTerm: 'Velorea',
+      englishTerm: 'Velorea',
     },
     updatedAt: '2026-01-01T00:00:00.000Z',
   };
@@ -447,7 +452,7 @@ describe('planTermChange: merge and delete semantics', () => {
   it('deletes the losing row of a merge and replaces its spelling in generated data', () => {
     const { preview, mutations } = planTermChange(
       snapshot({ termRows: [...snapshot().termRows, duplicate], chatTurns: [staleTurn()] }),
-      request({ operation: 'merge', duplicateKoreanTerm: '샘플용어' }),
+      request({ operation: 'merge', duplicateKoreanTerm: '별칭용어' }),
     );
     assert.ok(
       mutations.some((mutation) => mutation.kind === 'term_row_delete' && mutation.termId === 'term-duplicate'),
@@ -460,16 +465,16 @@ describe('planTermChange: merge and delete semantics', () => {
       (mutation): mutation is Extract<TermChangeMutation, { kind: 'chat_turn_update' }> =>
         mutation.kind === 'chat_turn_update' && mutation.group === 'chat_turn_derived',
     );
-    assert.equal(derived?.data.summary, 'SampleTerm watched the core from a distance.');
+    assert.equal(derived?.data.summary, 'Veloria watched the core from a distance.');
   });
 
   it('never leaves a superseded spelling as an active value after a merge', () => {
     const { preview } = planTermChange(
       snapshot({ termRows: [...snapshot().termRows, duplicate], chatTurns: [staleTurn()] }),
-      request({ operation: 'merge', duplicateKoreanTerm: '샘플용어' }),
+      request({ operation: 'merge', duplicateKoreanTerm: '별칭용어' }),
     );
-    assert.equal(preview.toEnglishTerm, 'SampleTerm');
-    assert.ok(preview.replacements.every((rule) => rule.to === 'SampleTerm'));
+    assert.equal(preview.toEnglishTerm, 'Veloria');
+    assert.ok(preview.replacements.every((rule) => rule.to === 'Veloria'));
   });
 
   it('blocks a delete while generated values still spell the removed term', () => {
@@ -592,7 +597,7 @@ describe('planTermChange: delete preview impact classification (Phase 2)', () =>
     const operations = [
       { operation: 'correct' as const },
       { operation: 'create' as const },
-      { operation: 'merge' as const, duplicateKoreanTerm: '샘플용어' },
+      { operation: 'merge' as const, duplicateKoreanTerm: '별칭용어' },
     ];
     for (const overrides of operations) {
       const { preview } = planTermChange(snapshot({ chatTurns: [staleTurn()] }), request(overrides));
@@ -626,7 +631,7 @@ describe('planTermChange: delete preview artifact inventory (Phase 4)', () => {
     contentType: 'KEYWORD',
     sourceType: 'chat',
     sourceId: 'turn-1',
-    content: 'sampletermold',
+    content: 'velorea',
     contentHash: 'h-idx',
     metadata: {},
     active: true,
@@ -685,7 +690,7 @@ describe('planTermChange: delete preview artifact inventory (Phase 4)', () => {
   });
 
   it('never selects an index row on the strength of its token matching the deleted spelling', () => {
-    // The row's token is `sampletermold`, the very spelling being deleted. That coincidence is not evidence: an
+    // The row's token is `velorea`, the very spelling being deleted. That coincidence is not evidence: an
     // index row holding an ordinary word is a correct keyword, not a corrupted name.
     //
     // Phase 6 changed the outcome for this row, and deliberately not because of the token. It is now reached
@@ -693,7 +698,7 @@ describe('planTermChange: delete preview artifact inventory (Phase 4)', () => {
     // that runs it against an unrelated token and requires the identical result. So the evidence is the scope,
     // and this test's job is to say so.
     const matching = planTermChange(
-      snapshot({ indexRecords: [indexRecord({ content: 'sampletermold', metadata: {} })] }),
+      snapshot({ indexRecords: [indexRecord({ content: 'velorea', metadata: {} })] }),
       deleteRequest,
     );
     const unrelated = planTermChange(
@@ -928,7 +933,7 @@ describe('planTermChange: delete preview artifact inventory (Phase 4)', () => {
             source: 'background_jobs',
             kind: 'embedding',
             status: 'queued',
-            input: { content: 'The SampleTermOld core answered.' },
+            input: { content: 'The Velorea core answered.' },
             updatedAt: '2026-01-01T00:00:00.000Z',
           },
         ],
@@ -971,7 +976,7 @@ describe('planTermChange: stale operational pending jobs', () => {
             source: 'background_jobs',
             kind: 'embedding',
             status: 'queued',
-            input: { content: 'Character (c): "The SampleTermOld core answered."' },
+            input: { content: 'Character (c): "The Velorea core answered."' },
             updatedAt: '2026-01-01T00:00:00.000Z',
           },
           {
@@ -979,7 +984,7 @@ describe('planTermChange: stale operational pending jobs', () => {
             source: 'background_jobs',
             kind: 'embedding',
             status: 'completed',
-            input: { content: 'The SampleTermOld core answered.' },
+            input: { content: 'The Velorea core answered.' },
             updatedAt: '2026-01-01T00:00:00.000Z',
           },
         ],
@@ -1012,7 +1017,7 @@ describe('planTermChange: determinism and fences', () => {
   it('produces a different digest when the current spelling differs', () => {
     const first = planTermChange(base(), request()).preview;
     const corrected = base();
-    corrected.termRows[0]!.englishTerm = 'SampleTerm';
+    corrected.termRows[0]!.englishTerm = 'Veloria';
     corrected.termRows[0]!.updatedAt = '2026-01-03T00:00:00.000Z';
     assert.notEqual(planTermChange(corrected, request()).preview.planId, first.planId);
   });
@@ -1028,7 +1033,7 @@ describe('planTermChange: determinism and fences', () => {
       ...request(),
       apply: true as const,
       planId: preview.planId,
-      canonicalEnglishTerm: 'SampleTerm',
+      canonicalEnglishTerm: 'Veloria',
     };
     assert.deepEqual(confirmTermChangePlan(preview, confirmation), []);
 
@@ -1079,7 +1084,7 @@ describe('planTermChange: determinism and fences', () => {
     };
     assert.deepEqual(confirmTermChangePlan(preview, deleteConfirmation), []);
 
-    const problems = confirmTermChangePlan(preview, { ...deleteConfirmation, canonicalEnglishTerm: 'SampleTerm' });
+    const problems = confirmTermChangePlan(preview, { ...deleteConfirmation, canonicalEnglishTerm: 'Veloria' });
     assert.ok(
       problems.some((problem) => problem.includes('canonicalEnglishTerm must be absent for a delete')),
       `expected the echoed spelling to be refused, got ${JSON.stringify(problems)}`,
@@ -1148,9 +1153,9 @@ describe('planTermChange: group coverage', () => {
         lores: [
           {
             loreId: 'lore-1',
-            title: 'The SampleTermOld core',
-            content: 'SampleTermOld hums.',
-            keywordList: ['sampletermold'],
+            title: 'The Velorea core',
+            content: 'Velorea hums.',
+            keywordList: ['velorea'],
             topicList: [],
             entityList: [],
             updatedAt: '2026-01-01T00:00:00.000Z',
@@ -1168,9 +1173,9 @@ describe('planTermChange: group coverage', () => {
         lores: [
           {
             loreId: 'lore-1',
-            title: 'The SampleTermOld core',
-            content: 'SampleTermOld hums.',
-            keywordList: ['sampletermold'],
+            title: 'The Velorea core',
+            content: 'Velorea hums.',
+            keywordList: ['velorea'],
             topicList: [],
             entityList: [],
             updatedAt: '2026-01-01T00:00:00.000Z',
@@ -1305,13 +1310,13 @@ describe('planTermChange: create', () => {
       termRows: [
         {
           ...snapshot().termRows[0]!,
-          englishTerm: 'SampleTerm',
-          data: { ...snapshot().termRows[0]!.data, englishTerm: 'SampleTerm' },
+          englishTerm: 'Veloria',
+          data: { ...snapshot().termRows[0]!.data, englishTerm: 'Veloria' },
         },
         {
           ...snapshot().termRows[1]!,
-          englishTerm: 'SampleTerm',
-          data: { ...snapshot().termRows[1]!.data, englishTerm: 'SampleTerm' },
+          englishTerm: 'Veloria',
+          data: { ...snapshot().termRows[1]!.data, englishTerm: 'Veloria' },
         },
       ],
     });
@@ -1417,14 +1422,14 @@ describe('planTermChange: delete execution of proved-stale index rows (Phase 5)'
    * map and after it is empty. These are the two hashes the planner recomputes, so a row carrying one of
    * them as recorded lineage is making a provable claim rather than an assertion.
    */
-  const preDeletionHash = computeTermMapHash(new Map([['샘플용어', 'SampleTerm']]));
+  const preDeletionHash = computeTermMapHash(new Map([['샘플용어', 'Velorea']]));
 
   const indexRecord = (overrides: Partial<TermChangeIndexRecordRow> = {}): TermChangeIndexRecordRow => ({
     embeddingId: 'idx-1',
     contentType: 'KEYWORD',
     sourceType: 'chat',
     sourceId: 'turn-1',
-    content: 'sampletermold',
+    content: 'velorea',
     contentHash: 'h-idx',
     metadata: { termMapHash: preDeletionHash },
     active: true,
@@ -1453,7 +1458,7 @@ describe('planTermChange: delete execution of proved-stale index rows (Phase 5)'
   });
 
   it('reaches a legacy index row by scope and generator, never by its token', () => {
-    // The token is `sampletermold`, the very spelling being removed, and there is no recorded lineage at all.
+    // The token is `velorea`, the very spelling being removed, and there is no recorded lineage at all.
     //
     // Phase 6 reaches this row — but on completely different grounds than Phase 2 refused it. It is *not*
     // selected because the token resembles the deleted spelling; a keyword row holding an ordinary word is a
@@ -1461,7 +1466,7 @@ describe('planTermChange: delete execution of proved-stale index rows (Phase 5)'
     // changes, and because the replacement is re-derived from the parent rather than edited. The provenance
     // is what distinguishes the two, so it is asserted directly.
     const withMatchingToken = planTermChange(
-      snapshot({ indexRecords: [indexRecord({ metadata: {}, content: 'sampletermold' })] }),
+      snapshot({ indexRecords: [indexRecord({ metadata: {}, content: 'velorea' })] }),
       deleteRequest,
     );
     const withUnrelatedToken = planTermChange(
@@ -1690,8 +1695,8 @@ describe('planTermChange: delete execution of proved-stale index rows (Phase 5)'
     assert.equal(group.samples.length, 1);
     assert.equal(group.samples[0]!.targetId, 'idx-1');
     assert.equal(group.samples[0]!.field, 'KEYWORD');
-    assert.equal(group.samples[0]!.before.includes('sampletermold'), false);
-    assert.equal(group.samples[0]!.after.includes('sampletermold'), false);
+    assert.equal(group.samples[0]!.before.includes('velorea'), false);
+    assert.equal(group.samples[0]!.after.includes('velorea'), false);
   });
 
   it('folds the deactivation into the plan digest, so a plan reviewed without it cannot be applied', () => {
@@ -1892,7 +1897,7 @@ describe('planTermChange: delete execution of proved-stale index rows (Phase 5)'
     );
     const sample = groupOf(preview, 'embedding_index_regenerate').samples[0]!;
     assert.equal(sample.targetId, 'turn-1');
-    assert.equal(JSON.stringify(sample).includes('sampletermold'), false);
+    assert.equal(JSON.stringify(sample).includes('velorea'), false);
   });
 
   it('skips a rebuild whose parent the snapshot never loaded, leaving the row inactive', () => {

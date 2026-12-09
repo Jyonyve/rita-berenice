@@ -6,11 +6,16 @@ import {
 } from '@rita-berenice/shared/config';
 import { CharacterCdo, CharacterInfo, ApiError } from '@rita-berenice/shared/domain';
 import { createBasicCharacterInfo, isCharacterInfo } from '@rita-berenice/shared/util';
-import { desc, eq, ilike } from 'drizzle-orm';
+import { and, desc, eq, ilike, sql } from 'drizzle-orm';
 import { getDatabase } from '../db/postgresClient.js';
 import { characters } from '../db/schema.js';
 import { handleServiceError } from '../util/serviceHelpers.js';
-import { getCharacterAvatarUrls, getCharacterPortraitUrls } from '../util/imageStorageUtils.js';
+import { getCharacterImageUrls } from '../util/imageStorageUtils.js';
+
+const characterDataWithVersion =
+  sql<CharacterInfo>`jsonb_set(${characters.data}, '{updatedAt}', to_jsonb(to_char(${characters.updatedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')))`.mapWith(
+    (value) => (typeof value === 'string' ? JSON.parse(value) : value),
+  );
 
 const normalizeCharacter = (character: CharacterInfo): CharacterInfo => ({
   ...character,
@@ -19,24 +24,21 @@ const normalizeCharacter = (character: CharacterInfo): CharacterInfo => ({
   localizeDirections: character.localizeDirections ?? DEFAULT_LOCALIZE_DIRECTIONS,
 });
 
-const toResponse = async (rawCharacterInfos: CharacterInfo[]): Promise<CharacterResponse> => {
+export const buildCharacterResponse = async (
+  rawCharacterInfos: CharacterInfo[],
+  includeImages = true,
+  loadImages = getCharacterImageUrls,
+): Promise<CharacterResponse> => {
   const characterInfos = rawCharacterInfos.map(normalizeCharacter);
-  const characterPortraits = Object.fromEntries(
-    await Promise.all(
-      characterInfos.map(async (character) => [
-        character.characterId,
-        await getCharacterPortraitUrls(character.characterId),
-      ]),
-    ),
-  );
-  const characterAvatars = Object.fromEntries(
-    await Promise.all(
-      characterInfos.map(async (character) => [
-        character.characterId,
-        await getCharacterAvatarUrls(character.characterId),
-      ]),
-    ),
-  );
+  const imageResults = includeImages
+    ? await Promise.all(
+        characterInfos.map(
+          async (character) => [character.characterId, await loadImages(character.characterId)] as const,
+        ),
+      )
+    : [];
+  const characterPortraits = Object.fromEntries(imageResults.map(([id, images]) => [id, images.portraits]));
+  const characterAvatars = Object.fromEntries(imageResults.map(([id, images]) => [id, images.avatars]));
 
   return {
     characterInfos,
@@ -83,10 +85,12 @@ export const characterStore = {
   getAllCharacters: async (viewerUserId?: string): Promise<CharacterResponse> => {
     try {
       const rows = await getDatabase()
-        .select({ data: characters.data })
+        .select({
+          data: characterDataWithVersion,
+        })
         .from(characters)
         .orderBy(desc(characters.updatedAt));
-      return await toResponse(
+      return await buildCharacterResponse(
         rows
           .map((row) => row.data)
           .filter(
@@ -104,12 +108,30 @@ export const characterStore = {
   getCharacter: async (characterId: string): Promise<CharacterResponse> => {
     try {
       const [row] = await getDatabase()
-        .select({ data: characters.data })
+        .select({
+          data: characterDataWithVersion,
+        })
         .from(characters)
         .where(eq(characters.characterId, characterId))
         .limit(1);
       if (!row) throw new ApiError(404, `Character '${characterId}' not found.`);
-      return await toResponse([row.data]);
+      return await buildCharacterResponse([row.data]);
+    } catch (error) {
+      handleServiceError(error, `Failed to get character with ID ${characterId}`);
+    }
+  },
+
+  getCharacterText: async (characterId: string): Promise<CharacterResponse> => {
+    try {
+      const [row] = await getDatabase()
+        .select({
+          data: characterDataWithVersion,
+        })
+        .from(characters)
+        .where(eq(characters.characterId, characterId))
+        .limit(1);
+      if (!row) throw new ApiError(404, `Character '${characterId}' not found.`);
+      return await buildCharacterResponse([row.data], false);
     } catch (error) {
       handleServiceError(error, `Failed to get character with ID ${characterId}`);
     }
@@ -117,16 +139,18 @@ export const characterStore = {
 
   /** Resolve a character for a viewer before loading session context or starting generation. */
   getVisibleCharacter: async (characterId: string, viewerUserId: string): Promise<CharacterResponse> =>
-    assertCharacterVisibleToUser(await characterStore.getCharacter(characterId), viewerUserId),
+    assertCharacterVisibleToUser(await characterStore.getCharacterText(characterId), viewerUserId),
 
   getCharactersByShowName: async (showName: string, viewerUserId?: string): Promise<CharacterResponse> => {
     try {
       const rows = await getDatabase()
-        .select({ data: characters.data })
+        .select({
+          data: characterDataWithVersion,
+        })
         .from(characters)
         .where(ilike(characters.showName, `%${showName}%`))
         .orderBy(desc(characters.updatedAt));
-      return await toResponse(
+      return await buildCharacterResponse(
         rows
           .map((row) => row.data)
           .filter(
@@ -144,17 +168,22 @@ export const characterStore = {
   getCharactersByUserId: async (userId: string): Promise<CharacterResponse> => {
     try {
       const rows = await getDatabase()
-        .select({ data: characters.data })
+        .select({
+          data: characterDataWithVersion,
+        })
         .from(characters)
         .where(eq(characters.userId, userId))
         .orderBy(desc(characters.updatedAt));
-      return await toResponse(rows.map((row) => row.data));
+      return await buildCharacterResponse(rows.map((row) => row.data));
     } catch (error) {
       handleServiceError(error, `Failed to get characters by userId '${userId}'`);
     }
   },
 
-  storeCharacter: async (character: CharacterCdo | CharacterInfo): Promise<{ characterId: string }> => {
+  storeCharacter: async (
+    character: CharacterCdo | CharacterInfo,
+    mode: 'create' | 'update' | 'legacy' = 'legacy',
+  ): Promise<{ characterId: string; updatedAt: string }> => {
     const now = new Date().toISOString();
     const baseCharacter = isCharacterInfo(character) ? character : createBasicCharacterInfo(character);
     const updatedCharacter: CharacterInfo = {
@@ -167,26 +196,50 @@ export const characterStore = {
     };
 
     try {
-      await getDatabase()
-        .insert(characters)
-        .values({
-          characterId: updatedCharacter.characterId,
-          userId: updatedCharacter.userId,
-          showName: updatedCharacter.showName,
-          data: updatedCharacter,
-          createdAt: updatedCharacter.createdAt,
-          updatedAt: updatedCharacter.updatedAt,
-        })
-        .onConflictDoUpdate({
-          target: characters.characterId,
-          set: {
+      const db = getDatabase();
+      if (mode !== 'update') {
+        const inserted = await db
+          .insert(characters)
+          .values({
+            characterId: updatedCharacter.characterId,
             userId: updatedCharacter.userId,
             showName: updatedCharacter.showName,
             data: updatedCharacter,
+            createdAt: updatedCharacter.createdAt,
             updatedAt: updatedCharacter.updatedAt,
-          },
-        });
-      return { characterId: updatedCharacter.characterId };
+          })
+          .onConflictDoNothing()
+          .returning({ id: characters.characterId });
+        if (inserted.length)
+          return { characterId: updatedCharacter.characterId, updatedAt: updatedCharacter.updatedAt };
+        if (mode === 'create') throw new ApiError(409, 'Resource already exists.');
+      }
+
+      // Reject clients without a valid version rather than silently overwriting another edit.
+      const expected = isCharacterInfo(character) ? character.updatedAt : undefined;
+      if (mode === 'update' && (!expected || !Number.isFinite(Date.parse(expected))))
+        throw new ApiError(409, 'Edit conflict: reload the latest version.');
+      const next = sql`greatest(date_trunc('milliseconds', statement_timestamp()), date_trunc('milliseconds', ${characters.updatedAt}) + interval '1 millisecond')`;
+      const token = sql`to_char(${next} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+      const stored = await db
+        .update(characters)
+        .set({
+          showName: updatedCharacter.showName,
+          data: sql`jsonb_set(${JSON.stringify(updatedCharacter)}::jsonb, '{updatedAt}', to_jsonb(${token}))`,
+          updatedAt: next,
+        })
+        .where(
+          and(
+            eq(characters.characterId, updatedCharacter.characterId),
+            eq(characters.userId, updatedCharacter.userId),
+            mode === 'update'
+              ? sql`date_trunc('milliseconds', ${characters.updatedAt}) = ${new Date(expected!).toISOString()}::timestamptz`
+              : undefined,
+          ),
+        )
+        .returning({ updatedAt: characters.updatedAt });
+      if (!stored.length) throw new ApiError(409, 'Edit conflict: reload the latest version.');
+      return { characterId: updatedCharacter.characterId, updatedAt: new Date(stored[0].updatedAt).toISOString() };
     } catch (error) {
       handleServiceError(error, `Failed to store character '${updatedCharacter.characterId}'`);
     }
