@@ -162,12 +162,17 @@ test('responses at or below the edit limit allow ordinary edits up to the limit'
 });
 
 test('manual continuation accepts only a concrete temporary response identity', () => {
-  assert.equal(ContinueTempResponseBodySchema.safeParse({ sessionId, sequence: 9, setNo: 2 }).success, true);
-  assert.equal(ContinueTempResponseBodySchema.safeParse({ sessionId, sequence: 9, setNo: -1 }).success, false);
-  assert.equal(
-    ContinueTempResponseBodySchema.safeParse({ sessionId, sequence: 9, setNo: 2, modelName: 'client-model' }).success,
-    false,
-  );
+  const identity = {
+    sessionId,
+    sequence: 9,
+    setNo: 2,
+    continuationId: '00000000-0000-4000-8000-000000000001',
+    expectedUpdatedAt: '2026-01-01T00:00:00.000Z',
+  };
+  assert.equal(ContinueTempResponseBodySchema.safeParse(identity).success, true);
+  assert.equal(ContinueTempResponseBodySchema.safeParse({ ...identity, continuationId: 'invalid' }).success, false);
+  assert.equal(ContinueTempResponseBodySchema.safeParse({ ...identity, setNo: -1 }).success, false);
+  assert.equal(ContinueTempResponseBodySchema.safeParse({ ...identity, modelName: 'client-model' }).success, false);
 });
 
 test('action turns serialize an empty request only with the explicit continue marker', () => {

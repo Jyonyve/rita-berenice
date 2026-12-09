@@ -5,13 +5,20 @@ import { getLangText } from '../../util/translateUtils.js';
 export interface TrackerPresetPickerProps {
   value?: string;
   disabled?: boolean;
+  headerOwned?: boolean;
   onChange: (trackerPresetId?: string) => void;
 }
 
-export const TrackerPresetPicker = ({ value, disabled = false, onChange }: TrackerPresetPickerProps) => (
+export const TrackerPresetPicker = ({
+  value,
+  disabled = false,
+  headerOwned = false,
+  onChange,
+}: TrackerPresetPickerProps) => (
   <FormControl fullWidth size="small">
     <InputLabel id="tracker-preset-label">{getLangText(LANG_KEYS.TRACKER_PRESET)}</InputLabel>
     <Select
+      MenuProps={headerOwned ? { id: 'chat-header-tracker-select' } : undefined}
       labelId="tracker-preset-label"
       value={value ?? ''}
       label={getLangText(LANG_KEYS.TRACKER_PRESET)}

@@ -5,6 +5,7 @@ import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
 import Session from 'supertokens-web-js/recipe/session/index.js';
 import { ApiError } from '@rita-berenice/shared/domain';
 import { RITA_CORRELATION_HEADER } from '@rita-berenice/shared/config';
+import { getCurrentLang, setCurrentLang } from './translateUtils.js';
 import {
   getClientErrorMessage,
   installSessionInterceptors,
@@ -123,6 +124,8 @@ test('session interceptors refresh once and retry a rejected first request', asy
 });
 
 test('terminal session failures emit one toast without a general error duplicate', async (t) => {
+  const previousLanguage = getCurrentLang();
+  setCurrentLang('eng');
   t.mock.method(console, 'error', () => undefined);
   const client = axios.create();
   const toasts: string[] = [];
@@ -152,6 +155,7 @@ test('terminal session failures emit one toast without a general error duplicate
     assert.deepEqual(toasts, ['Your session has expired. Please log in again.']);
   } finally {
     removeInterceptors();
+    setCurrentLang(previousLanguage);
   }
 });
 

@@ -26,6 +26,7 @@ import { FC, memo, useEffect, useRef, useState } from 'react';
 import { GlassButton, GlassCircularProgress, GlassBox } from '../../layout/component/glass/index.js';
 import { getLangText } from '../../util/translateUtils.js';
 import { parseEntriesToText } from '../../util/chatParseUtils.js';
+import { getContinueResponseLabel, getResponseLimitNotice } from './responseLimitCopy.js';
 import { LANG_KEYS, REQUEST_CHARACTER_LIMIT, RESPONSE_EDIT_CHARACTER_LIMIT } from '@rita-berenice/shared/config';
 import { GENERATION_MEMO_CHARACTER_LIMIT } from '@rita-berenice/shared/api';
 import { TempChatTurn, ChatMessageSet } from '@rita-berenice/shared/domain';
@@ -51,6 +52,7 @@ import { ConversationTrackerDisplay } from './ConversationTracker.js';
 import { getResponseDisplayEntries } from './responseDisplay.js';
 import { isResponseEditAllowed, isResponseEditChangeAllowed } from '@rita-berenice/shared/util';
 import { getTrackerDefinition } from './ConversationTracker.js';
+import { resolveRenderableTrackerValues } from './ConversationTracker.js';
 import { validateTrackerValues } from '@rita-berenice/shared/util';
 import {
   shouldHideTempResponse,
@@ -72,6 +74,7 @@ interface TempTurnDisplayProps {
     request: import('@rita-berenice/shared/domain').ChatMessage,
     responseText: string,
     trackerValues?: Record<string, string>,
+    editSnapshot?: { updatedAt: string; setNo: number },
   ) => Promise<boolean>;
   onRegenerate: (request?: import('@rita-berenice/shared/domain').ChatMessage, note?: string) => Promise<boolean>;
   onContinueResponse: () => void;
@@ -113,6 +116,7 @@ export const TempTurnDisplay: FC<TempTurnDisplayProps> = memo(
     const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
     const [isDeleting, setIsDeleting] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
+    const mutationInFlight = useRef(false);
     const [requestEditor, setRequestEditor] = useState<RequestEditorState>({
       mode: 'text',
       text: '',
@@ -121,6 +125,9 @@ export const TempTurnDisplay: FC<TempTurnDisplayProps> = memo(
     });
     const [responseDraft, setResponseDraft] = useState('');
     const [trackerEditValues, setTrackerEditValues] = useState<Record<string, string>>({});
+    const [trackerDirty, setTrackerDirty] = useState(false);
+    const editSnapshot = useRef<{ updatedAt: string; setNo: number } | undefined>(undefined);
+    const [isConfirmingTracker, setIsConfirmingTracker] = useState(false);
     const [isRerollNoteOpen, setIsRerollNoteOpen] = useState(false);
     const [rerollNote, setRerollNote] = useState('');
     const continueChipRef = useRef<HTMLDivElement>(null);
@@ -150,11 +157,28 @@ export const TempTurnDisplay: FC<TempTurnDisplayProps> = memo(
 
     if (!currentSet) return null;
 
-    const handleStartEdit = () => {
+    const handleStartEdit = (confirmTracker = false) => {
       if (!currentSet) return;
+      editSnapshot.current = { updatedAt: tempTurn.updatedAt, setNo: currentSet.setNo };
       setRequestEditor(createRequestEditorState(currentSet.request));
       setResponseDraft(parseEntriesToText(currentSet.response.entries));
-      setTrackerEditValues({ ...(currentSet.response.tracker?.values ?? {}) });
+      const tracker = currentSet.response.tracker;
+      const definition = tracker ? getTrackerDefinition(tracker) : undefined;
+      const values = tracker?.values;
+      setTrackerEditValues(
+        Object.fromEntries(
+          (definition?.fields ?? []).flatMap((field) => {
+            const value = values?.[field.key];
+            return typeof value === 'string'
+              ? [[field.key, value]]
+              : typeof value === 'number' || typeof value === 'boolean'
+                ? [[field.key, String(value)]]
+                : [];
+          }),
+        ),
+      );
+      setTrackerDirty(false);
+      setIsConfirmingTracker(confirmTracker);
       setIsEditing(true);
       onEditStateChange({ isEditing: true, isSaving: false });
     };
@@ -171,7 +195,8 @@ export const TempTurnDisplay: FC<TempTurnDisplayProps> = memo(
       }
     };
     const handleSaveAndExitEdit = async () => {
-      if (isSaving) return;
+      if (mutationInFlight.current) return;
+      mutationInFlight.current = true;
       setIsSaving(true);
       onEditStateChange({ isEditing: true, isSaving: true });
       let saveSucceeded = false;
@@ -181,11 +206,13 @@ export const TempTurnDisplay: FC<TempTurnDisplayProps> = memo(
             onSaveTempTurnText(
               requestEditorToDraft(currentSet, requestEditor, userShowName),
               responseDraft,
-              currentSet.response.tracker ? trackerEditValues : undefined,
+              trackerDirty || isConfirmingTracker ? trackerEditValues : undefined,
+              editSnapshot.current,
             ),
           () => setIsEditing(false),
         );
       } finally {
+        mutationInFlight.current = false;
         setIsSaving(false);
         onEditStateChange({ isEditing: !saveSucceeded, isSaving: false });
       }
@@ -193,11 +220,16 @@ export const TempTurnDisplay: FC<TempTurnDisplayProps> = memo(
     const handlePrevSet = () => changeTempSetNo(currentTempSetNo - 1);
     const handleNextSet = () => changeTempSetNo(currentTempSetNo + 1);
     const handleDelete = async () => {
+      if (mutationInFlight.current) return;
+      mutationInFlight.current = true;
       setIsDeleting(true);
       try {
         await onDelete();
         setIsDeleteDialogOpen(false);
+      } catch {
+        // The request interceptor surfaces the failure. Keep the confirmation available.
       } finally {
+        mutationInFlight.current = false;
         setIsDeleting(false);
       }
     };
@@ -206,11 +238,18 @@ export const TempTurnDisplay: FC<TempTurnDisplayProps> = memo(
     const requestText = requestEditor.mode === 'text' ? requestEditor.text : '';
     const isUserTextOverflow = requestText.length > REQUEST_CHARACTER_LIMIT;
     const isBotEditInvalid = !isResponseEditAllowed(originalBotText, responseDraft);
-    const trackerDefinition =
-      currentSet.response.tracker?.status === 'complete'
-        ? getTrackerDefinition(currentSet.response.tracker)
-        : undefined;
-    const isTrackerEditInvalid = !!trackerDefinition && !validateTrackerValues(trackerDefinition, trackerEditValues);
+    const trackerDefinition = currentSet.response.tracker
+      ? getTrackerDefinition(currentSet.response.tracker)
+      : undefined;
+    const isTrackerEditInvalid =
+      (trackerDirty || isConfirmingTracker) &&
+      !!trackerDefinition &&
+      !validateTrackerValues(trackerDefinition, trackerEditValues);
+    const needsTrackerRepair =
+      !!currentSet.response.tracker &&
+      !!trackerDefinition &&
+      (currentSet.response.tracker.status === 'unavailable' ||
+        !resolveRenderableTrackerValues(currentSet.response.tracker, trackerDefinition));
     const isConversationMode = displayMode === 'conversation';
     const avatarUrl = currentSet.response
       ? getConversationAvatar(characterAvatarUrls, characterPortraitUrls, currentSet.response.emotion)
@@ -265,6 +304,8 @@ export const TempTurnDisplay: FC<TempTurnDisplayProps> = memo(
                 <TextField
                   fullWidth
                   multiline
+                  maxRows={5}
+                  className="chat-turn-editor"
                   label={userShowName}
                   placeholder={getLangText(LANG_KEYS.REQUEST_EDITOR_PLACEHOLDER)}
                   inputRef={requestInputRef}
@@ -313,6 +354,8 @@ export const TempTurnDisplay: FC<TempTurnDisplayProps> = memo(
             <TextField
               fullWidth
               multiline
+              maxRows={5}
+              className="chat-turn-editor"
               label={currentSet.response.showName}
               variant="outlined"
               value={responseDraft}
@@ -334,11 +377,14 @@ export const TempTurnDisplay: FC<TempTurnDisplayProps> = memo(
                 key={field.key}
                 fullWidth
                 multiline={field.presentation !== 'percent'}
+                maxRows={field.presentation === 'percent' ? undefined : 5}
+                className="chat-turn-editor"
                 label={field.label}
                 value={trackerEditValues[field.key] ?? ''}
-                onChange={(event) =>
-                  setTrackerEditValues((current) => ({ ...current, [field.key]: event.target.value }))
-                }
+                onChange={(event) => {
+                  setTrackerDirty(true);
+                  setTrackerEditValues((current) => ({ ...current, [field.key]: event.target.value }));
+                }}
                 disabled={isProcessing || isSaving}
                 inputProps={{ maxLength: 2000, inputMode: field.presentation === 'percent' ? 'decimal' : undefined }}
                 sx={{ mt: 1 }}
@@ -407,9 +453,21 @@ export const TempTurnDisplay: FC<TempTurnDisplayProps> = memo(
           </>
         )}
 
+        {!isEditing && !hideCurrentResponse && needsTrackerRepair ? (
+          <Typography
+            component="button"
+            variant="caption"
+            onClick={() => !isProcessing && handleStartEdit(true)}
+            disabled={isProcessing}
+            sx={{ display: 'block', mt: 0.5, color: 'primary.main', textDecoration: 'underline' }}
+          >
+            {getLangText(LANG_KEYS.TRACKER_REVIEW_ACTION)}
+          </Typography>
+        ) : null}
+
         {!isEditing && currentSet.response?.generationStatus === 'length_limited' ? (
           <Typography variant="caption" color="warning.main" sx={{ display: 'block', mt: 1 }}>
-            {getLangText(LANG_KEYS.RESPONSE_LENGTH_LIMITED)}
+            {getResponseLimitNotice()}
           </Typography>
         ) : null}
 
@@ -469,7 +527,10 @@ export const TempTurnDisplay: FC<TempTurnDisplayProps> = memo(
                   isBotEditInvalid ||
                   isTrackerEditInvalid
                 }
-                title={getLangText(LANG_KEYS.SAVE_CHANGES)}
+                title={getLangText(isConfirmingTracker ? LANG_KEYS.TRACKER_CONFIRM_ACTION : LANG_KEYS.SAVE_CHANGES)}
+                aria-label={getLangText(
+                  isConfirmingTracker ? LANG_KEYS.TRACKER_CONFIRM_ACTION : LANG_KEYS.SAVE_CHANGES,
+                )}
                 color="secondary"
               >
                 <SaveIcon sx={{ fontSize: '14px' }} />
@@ -528,8 +589,8 @@ export const TempTurnDisplay: FC<TempTurnDisplayProps> = memo(
                       size="small"
                       onClick={onContinueResponse}
                       disabled={isProcessing}
-                      title={getLangText(LANG_KEYS.CONTINUE_RESPONSE)}
-                      aria-label={getLangText(LANG_KEYS.CONTINUE_RESPONSE)}
+                      title={getContinueResponseLabel()}
+                      aria-label={getContinueResponseLabel()}
                       sx={{ '&:hover': { color: theme.palette.warning.main } }}
                     >
                       <MoreHorizIcon sx={{ fontSize: '14px' }} />
@@ -538,7 +599,7 @@ export const TempTurnDisplay: FC<TempTurnDisplayProps> = memo(
                   {/* ✅ EDIT ICON - Turns blue on hover */}
                   <IconButton
                     size="small"
-                    onClick={handleStartEdit}
+                    onClick={() => handleStartEdit()}
                     disabled={isProcessing}
                     title={getLangText(LANG_KEYS.EDIT_THIS_TURN)}
                     sx={{
@@ -550,7 +611,6 @@ export const TempTurnDisplay: FC<TempTurnDisplayProps> = memo(
                   >
                     <EditIcon sx={{ fontSize: '14px' }} />
                   </IconButton>
-
                   <IconButton
                     size="small"
                     onClick={() => setIsDeleteDialogOpen(true)}

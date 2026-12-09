@@ -96,10 +96,12 @@ const fixture = async (count = 20) => {
     sql`insert into users values (${userId}, ${`${id}@example.invalid`}, ${userId}, '{}'::jsonb, now(), now())`,
   );
   await db.execute(
-    sql`insert into characters values (${characterId}, ${userId}, 'fixture', '{}'::jsonb, now(), now())`,
+    sql`insert into characters values (${characterId}, ${userId}, 'fixture',
+        ${JSON.stringify({ characterId, userId, name: 'Fixture', visibility: 'private' })}::jsonb, now(), now())`,
   );
   await db.execute(
-    sql`insert into sessions (session_id,user_id,character_id,data,created_at,updated_at) values (${sessionId},${userId},${characterId},'{}'::jsonb,now(),now())`,
+    sql`insert into sessions (session_id,user_id,character_id,data,created_at,updated_at)
+        values (${sessionId},${userId},${characterId},${JSON.stringify({ sessionId, userId, characterId })}::jsonb,now(),now())`,
   );
   const turns = Array.from({ length: count }, (_, sequence) => {
     const message = (role: 'user' | 'assistant') => ({
@@ -154,9 +156,13 @@ const crashAfterEdit = async (turn: ChatTurn, text = 'edited source') => {
   };
   try {
     await assert.rejects(
-      chatStore.updateChatTurn(turn.chatTurnId, {
-        request: { ...turn.request, entries: [{ type: 'dialogue', prompt: text }] },
-      }),
+      chatStore.updateChatTurn(
+        turn.chatTurnId,
+        {
+          request: { ...turn.request, entries: [{ type: 'dialogue', prompt: text }] },
+        },
+        turn.updatedAt,
+      ),
       /simulated post-commit crash/,
     );
   } finally {
@@ -322,6 +328,68 @@ test('restart resumes the transactionally saved finalization input and rejects o
   await finalized.promise;
   assert.equal(enrichCalls, 1);
   assert.equal((await getReadyRecapEditTurns(await intentFor(f.sessionId, 0)))?.at(-1)?.summary, 'recovered latest');
+});
+
+test('resumed finalization refuses to store after character visibility is revoked', { timeout: 15_000 }, async () => {
+  const f = await fixture(4);
+  const ownerId = `fixture-owner-${randomUUID()}`;
+  await db.execute(
+    sql`insert into users values (${ownerId}, ${`${ownerId}@example.invalid`}, ${ownerId}, '{}'::jsonb, now(), now())`,
+  );
+  await db.execute(
+    sql`update characters set user_id = ${ownerId}, data = data || ${JSON.stringify({ userId: ownerId, visibility: 'public' })}::jsonb where character_id = ${f.characterId}`,
+  );
+  const raw = await crashAfterEdit(f.turns[3]!);
+  const [job] = await db.select().from(finalizationJobs).where(eq(finalizationJobs.jobId, raw.chatTurnId));
+  assert.ok(job);
+  const started = barrier();
+  const release = barrier();
+  const finished = barrier();
+  let enrichCalls = 0;
+  let storeCalls = 0;
+  const statuses: string[] = [];
+  let failedHasResult = false;
+  const restart = createFinalizationJobService({
+    ...databaseFinalizationJobDeps,
+    listResumableJobs: async () => [{ jobId: raw.chatTurnId, input: job.input as ChatTurnCdo }],
+    enrichChatTurn: async (source) => {
+      enrichCalls++;
+      started.release();
+      await release.promise;
+      return { ...source, summary: 'must not be stored', memoryChunk: 'must not be stored' };
+    },
+    storeChatTurn: async (...args) => {
+      storeCalls++;
+      return databaseFinalizationJobDeps.storeChatTurn(...args);
+    },
+    persistJob: async (snapshot, input) => {
+      await databaseFinalizationJobDeps.persistJob(snapshot, input);
+      statuses.push(snapshot.status);
+      if (snapshot.status === 'failed') {
+        failedHasResult = Boolean(snapshot.result);
+        finished.release();
+      }
+    },
+  });
+  try {
+    assert.equal(await restart.resumePendingJobs(), 1);
+    await started.promise;
+    await db.execute(
+      sql`update characters set data = jsonb_set(data, '{visibility}', '"private"'::jsonb) where character_id = ${f.characterId}`,
+    );
+    release.release();
+    await finished.promise;
+    assert.equal(enrichCalls, 1);
+    assert.equal(storeCalls, 0);
+    assert.ok(!statuses.includes('completed'));
+    assert.equal(failedHasResult, false);
+    const [persisted] = await db.select().from(finalizationJobs).where(eq(finalizationJobs.jobId, raw.chatTurnId));
+    assert.equal(persisted?.status, 'failed');
+    const [stored] = await db.select().from(chatTurns).where(eq(chatTurns.chatTurnId, raw.chatTurnId));
+    assert.deepEqual(stored?.data, raw);
+  } finally {
+    release.release();
+  }
 });
 
 test('actual PostgreSQL budget admits only three total reservations across independent callers and restarts', async () => {

@@ -20,6 +20,7 @@ import {
   createGenerationFingerprint,
   findGenerationResponse,
   preserveGenerationRetryIdentity,
+  persistVisibleTurn,
   getContinueGrounding,
   mergeResponseContinuation,
   recallMemoriesPreservingRecentTurns,
@@ -361,4 +362,23 @@ test('an empty first-turn history is a normal RAG input and still invokes recall
   assert.equal(recallCount, 1);
   assert.equal(recalled.shortTermHistory.length, 0);
   assert.equal(recalled.relevantLore[0]?.loreId, 'first-turn-lore');
+});
+
+test('visibility denial prevents finalization persistence', async () => {
+  let writes = 0;
+  const turn = {} as ChatTurn;
+  await assert.rejects(
+    persistVisibleTurn(
+      turn,
+      turn,
+      async () => {
+        throw new ApiError(403, 'Denied');
+      },
+      async () => {
+        writes++;
+      },
+    ),
+    ApiError,
+  );
+  assert.equal(writes, 0);
 });

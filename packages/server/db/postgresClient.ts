@@ -60,3 +60,12 @@ export const withDatabaseJobLock = async <T>(key: string, operation: () => Promi
     await client.query('select pg_advisory_lock(hashtextextended($1, 0))', [key]);
     return operation();
   });
+
+export const tryWithDatabaseJobLock = async <T>(key: string, operation: () => Promise<T>): Promise<T | undefined> =>
+  withDedicatedDatabaseClient(async (client) => {
+    const result = await client.query<{ acquired: boolean }>(
+      'select pg_try_advisory_lock(hashtextextended($1, 0)) as acquired',
+      [key],
+    );
+    return result.rows[0]?.acquired ? operation() : undefined;
+  });

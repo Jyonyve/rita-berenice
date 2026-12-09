@@ -18,14 +18,20 @@ import {
   parseSessionId,
 } from '@rita-berenice/shared/util';
 import { getDatabase } from '../db/postgresClient.js';
-import { terms } from '../db/schema.js';
+import { characters, terms } from '../db/schema.js';
 import { llmService } from '../service/llmService.js';
 import {
+  buildCanonicalPromptTermMap,
+  indexCanonicalPromptTerms,
   decideTermAdmission,
   describeTermAdmissionRejection,
+  normalizeKoreanTermKey,
+  isAutomaticSessionTermCandidate,
+  canTranslateAutomaticTerm,
   type TermAdmissionOrigin,
 } from '../util/termAdmissionUtils.js';
 import { flowLogger } from '../util/jsonlLogger.js';
+import { buildCharacterTermScanSource, characterTermScanTimestampsMatch } from '../util/characterTermScanUtils.js';
 
 /**
  * The admission gate.
@@ -150,24 +156,47 @@ const upsert = async (item: CharacterTermInfo | SessionTermInfo): Promise<void> 
   if (!rows.length) throw new ApiError(403, 'The term does not belong to the requested scope.');
 };
 
+const nextScopeVersion = (versions: Map<string, number>, scopeId: string): void => {
+  versions.set(scopeId, (versions.get(scopeId) ?? 0) + 1);
+};
+
 export const termStore = {
+  _persistTerm: upsert,
   _characterTermCache: new Map<string, Map<string, CharacterTermInfo>>(),
   _sessionTermCache: new Map<string, Map<string, SessionTermInfo>>(),
+  _characterTermCacheVersion: new Map<string, number>(),
+  _sessionTermCacheVersion: new Map<string, number>(),
+  _termCacheEpoch: 0,
 
-  _getOrBuildCharacterTermMap: async (characterId: string) => {
+  _getOrBuildCharacterTermMap: async (characterId: string): Promise<Map<string, CharacterTermInfo>> => {
     let cache = termStore._characterTermCache.get(characterId);
     if (!cache) {
+      const epoch = termStore._termCacheEpoch;
+      const version = termStore._characterTermCacheVersion.get(characterId) ?? 0;
       const response = await termStore.getTermsByCharacterId(characterId);
+      if (
+        epoch !== termStore._termCacheEpoch ||
+        version !== (termStore._characterTermCacheVersion.get(characterId) ?? 0)
+      )
+        return termStore._getOrBuildCharacterTermMap(characterId);
+      cache = termStore._characterTermCache.get(characterId);
+      if (cache) return cache;
       cache = new Map(response.characterTermInfos.map((item) => [item.koreanTerm, item]));
       termStore._characterTermCache.set(characterId, cache);
     }
     return cache;
   },
 
-  _getOrBuildSessionTermMap: async (sessionId: string) => {
+  _getOrBuildSessionTermMap: async (sessionId: string): Promise<Map<string, SessionTermInfo>> => {
     let cache = termStore._sessionTermCache.get(sessionId);
     if (!cache) {
+      const epoch = termStore._termCacheEpoch;
+      const version = termStore._sessionTermCacheVersion.get(sessionId) ?? 0;
       const response = await termStore.getTermsBySessionId(sessionId);
+      if (epoch !== termStore._termCacheEpoch || version !== (termStore._sessionTermCacheVersion.get(sessionId) ?? 0))
+        return termStore._getOrBuildSessionTermMap(sessionId);
+      cache = termStore._sessionTermCache.get(sessionId);
+      if (cache) return cache;
       cache = new Map(response.sessionTermInfos.map((item) => [item.koreanTerm, item]));
       termStore._sessionTermCache.set(sessionId, cache);
     }
@@ -190,8 +219,8 @@ export const termStore = {
       createdAt: existing ? input.createdAt : now,
       updatedAt: now,
     };
-    await upsert(item);
-    (await termStore._getOrBuildCharacterTermMap(item.characterId)).set(item.koreanTerm, item);
+    await termStore._persistTerm(item);
+    termStore.invalidateTermScopes([{ type: METADATA_TYPES.CHARACTER, scopeId: item.characterId }]);
     return { termId: item.termId };
   },
 
@@ -211,6 +240,12 @@ export const termStore = {
     const { characterId } = parseSessionId(input.sessionId);
     const englishTerm = isSessionTermInfo(input) ? input.englishTerm : input.initialTerm;
     await admitOrThrow({ koreanTerm: input.koreanTerm, englishTerm }, admission);
+    if (admission.origin === 'automatic') {
+      const registered = await termStore.getExistingTermsForPrompt(input.sessionId);
+      const registeredKeys = new Set([...registered.keys()].map(normalizeKoreanTermKey));
+      if (!isAutomaticSessionTermCandidate(input.koreanTerm, admission.sourceText, registeredKeys))
+        throw new ApiError(400, 'This term is already registered or lacks evidence of use as a proper name.');
+    }
     const now = new Date().toISOString();
     const existing = isSessionTermInfo(input);
     const item: SessionTermInfo = {
@@ -222,8 +257,8 @@ export const termStore = {
       createdAt: existing ? input.createdAt : now,
       updatedAt: now,
     };
-    await upsert(item);
-    (await termStore._getOrBuildSessionTermMap(item.sessionId)).set(item.koreanTerm, item);
+    await termStore._persistTerm(item);
+    termStore.invalidateTermScopes([{ type: METADATA_TYPES.SESSION, scopeId: item.sessionId }]);
     return { termId: item.termId };
   },
 
@@ -277,7 +312,7 @@ export const termStore = {
       termStore.getTermsByCharacterId(characterId),
       termStore.getTermsBySessionId(sessionId),
     ]);
-    return new Map([...character.terms, ...session.terms].map((term) => [term.koreanTerm, term.englishTerm]));
+    return buildCanonicalPromptTermMap(character.terms, session.terms);
   },
 
   ensureAndGetTermsForPrompt: async (
@@ -290,6 +325,7 @@ export const termStore = {
      * read; without it no candidate can be proven grounded and nothing new is stored.
      */
     sourceText?: string,
+    invocationOptions?: Parameters<typeof llmService.translateProperNoun>[3],
   ): Promise<Map<string, string>> => {
     const { characterId } = parseSessionId(sessionId);
     const [characterTerms, sessionTerms] = await Promise.all([
@@ -297,13 +333,23 @@ export const termStore = {
       termStore._getOrBuildSessionTermMap(sessionId),
     ]);
     const result = new Map<string, string>();
-    for (const koreanTerm of new Set(koreanTermsToEnsure.filter(Boolean))) {
-      const existing = sessionTerms.get(koreanTerm) ?? characterTerms.get(koreanTerm);
+    const existingByNormalizedKorean = indexCanonicalPromptTerms<Term>(characterTerms.values(), sessionTerms.values());
+    const sourceKey = sourceText ? normalizeKoreanTermKey(sourceText) : '';
+    for (const [key, term] of existingByNormalizedKorean) {
+      if (sourceKey.includes(key)) result.set(term.koreanTerm, term.englishTerm);
+    }
+    const seen = new Set<string>();
+    for (const koreanTerm of koreanTermsToEnsure) {
+      if (!isAutomaticSessionTermCandidate(koreanTerm, sourceText, seen)) continue;
+      const key = normalizeKoreanTermKey(koreanTerm);
+      seen.add(key);
+      const existing = existingByNormalizedKorean.get(key);
       if (existing) {
-        result.set(koreanTerm, existing.englishTerm);
+        result.set(existing.koreanTerm, existing.englishTerm);
         continue;
       }
-      const initialTerm = await llmService.translateProperNoun(koreanTerm, userId, utilityModelInfo);
+      if (!canTranslateAutomaticTerm(koreanTerm, sourceText)) continue;
+      const initialTerm = await llmService.translateProperNoun(koreanTerm, userId, utilityModelInfo, invocationOptions);
       if (!initialTerm?.trim()) continue;
       const admitted = await termStore
         .storeSessionTerm({ sessionId, koreanTerm, initialTerm }, { origin: 'automatic', sourceText })
@@ -383,6 +429,102 @@ export const termStore = {
     return result;
   },
 
+  storeMissingCharacterTermMappingsIfCurrent: async (
+    characterId: string,
+    userId: string,
+    expectedUpdatedAt: string,
+    expectedSourceText: string,
+    mappings: Array<{ koreanTerm: string; englishTerm: string }>,
+  ): Promise<{ sourceCurrent: boolean; resolvedTerms: Map<string, string> }> => {
+    let changed = false;
+    const outcome = await getDatabase().transaction(async (tx) => {
+      const [character] = await tx
+        .select({ userId: characters.userId, data: characters.data, updatedAt: characters.updatedAt })
+        .from(characters)
+        .where(eq(characters.characterId, characterId))
+        .for('update');
+      if (
+        !character ||
+        character.userId !== userId ||
+        !characterTermScanTimestampsMatch(character.updatedAt, expectedUpdatedAt) ||
+        buildCharacterTermScanSource(character.data) !== expectedSourceText
+      )
+        return { sourceCurrent: false, resolvedTerms: new Map<string, string>() };
+
+      const existingRows = await tx
+        .select()
+        .from(terms)
+        .where(and(eq(terms.characterId, characterId), eq(terms.termType, METADATA_TYPES.CHARACTER)))
+        .for('update');
+      const existingByKorean = new Map(existingRows.map((row) => [row.koreanTerm, row.englishTerm]));
+      const resolvedTerms = new Map<string, string>();
+      for (const mapping of mappings) {
+        const koreanTerm = mapping.koreanTerm.trim();
+        const englishTerm = mapping.englishTerm.trim();
+        if (!koreanTerm || !englishTerm || resolvedTerms.has(koreanTerm)) continue;
+        const existing = existingByKorean.get(koreanTerm);
+        if (existing) {
+          resolvedTerms.set(koreanTerm, existing);
+          continue;
+        }
+        try {
+          admitOrThrow({ koreanTerm, englishTerm }, { origin: 'automatic', sourceText: expectedSourceText });
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 400) continue;
+          throw error;
+        }
+        const now = new Date().toISOString();
+        const item: CharacterTermInfo = {
+          characterId,
+          koreanTerm,
+          englishTerm,
+          initialTerm: englishTerm,
+          termId: buildCharacterTermId(characterId),
+          type: METADATA_TYPES.CHARACTER,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const inserted = await tx
+          .insert(terms)
+          .values({
+            termId: item.termId,
+            termType: item.type,
+            scopeId: characterId,
+            characterId,
+            sessionId: null,
+            koreanTerm,
+            englishTerm,
+            data: item,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .onConflictDoNothing()
+          .returning({ termId: terms.termId });
+        if (inserted.length) {
+          existingByKorean.set(koreanTerm, englishTerm);
+          resolvedTerms.set(koreanTerm, englishTerm);
+          changed = true;
+          continue;
+        }
+        const [raced] = await tx
+          .select({ englishTerm: terms.englishTerm })
+          .from(terms)
+          .where(
+            and(
+              eq(terms.characterId, characterId),
+              eq(terms.termType, METADATA_TYPES.CHARACTER),
+              eq(terms.koreanTerm, koreanTerm),
+            ),
+          );
+        if (raced) resolvedTerms.set(koreanTerm, raced.englishTerm);
+      }
+      return { sourceCurrent: true, resolvedTerms };
+    });
+    if (outcome.sourceCurrent && changed)
+      termStore.invalidateTermScopes([{ type: METADATA_TYPES.CHARACTER, scopeId: characterId }]);
+    return outcome;
+  },
+
   storeMissingSessionTermMappings: async (
     sessionId: string,
     mappings: Array<{ koreanTerm: string; englishTerm: string }>,
@@ -395,11 +537,15 @@ export const termStore = {
       termStore._getOrBuildSessionTermMap(sessionId),
     ]);
     const result = new Map<string, string>();
+    const existingByNormalizedKorean = indexCanonicalPromptTerms<Term>(characterTerms.values(), sessionTerms.values());
+    const seen = new Set<string>();
     for (const mapping of mappings) {
       const koreanTerm = mapping.koreanTerm.trim();
       const englishTerm = mapping.englishTerm.trim();
-      if (!koreanTerm || !englishTerm || result.has(koreanTerm)) continue;
-      const existing = sessionTerms.get(koreanTerm) ?? characterTerms.get(koreanTerm);
+      if (!englishTerm || !isAutomaticSessionTermCandidate(koreanTerm, sourceText, seen)) continue;
+      seen.add(normalizeKoreanTermKey(koreanTerm));
+      const key = normalizeKoreanTermKey(koreanTerm);
+      const existing = existingByNormalizedKorean.get(key);
       if (existing) {
         result.set(koreanTerm, existing.englishTerm);
         continue;
@@ -433,11 +579,15 @@ export const termStore = {
       englishTerm: string;
       disposition: 'existing' | 'accepted' | 'rejected';
     }> = [];
+    const existingByNormalizedKorean = indexCanonicalPromptTerms<Term>(characterTerms.values(), sessionTerms.values());
+    const seen = new Set<string>();
     for (const mapping of mappings) {
       const koreanTerm = mapping.koreanTerm.trim();
       const englishTerm = mapping.englishTerm.trim();
-      if (!koreanTerm || !englishTerm || outcomes.some((item) => item.koreanTerm === koreanTerm)) continue;
-      const existing = sessionTerms.get(koreanTerm) ?? characterTerms.get(koreanTerm);
+      const key = normalizeKoreanTermKey(koreanTerm);
+      if (!key || !englishTerm || seen.has(key)) continue;
+      seen.add(key);
+      const existing = existingByNormalizedKorean.get(key);
       if (existing) {
         outcomes.push({ koreanTerm, englishTerm: existing.englishTerm, disposition: 'existing' });
         continue;
@@ -458,9 +608,11 @@ export const termStore = {
 
   clearCharacterCache: (characterId: string): void => {
     termStore._characterTermCache.delete(characterId);
+    nextScopeVersion(termStore._characterTermCacheVersion, characterId);
   },
   clearSessionCache: (sessionId: string): void => {
     termStore._sessionTermCache.delete(sessionId);
+    nextScopeVersion(termStore._sessionTermCacheVersion, sessionId);
   },
   /**
    * Drops exactly the caches that hold the given scopes, and nothing else.
@@ -477,11 +629,12 @@ export const termStore = {
    */
   invalidateTermScopes: (scopes: readonly { type: string; scopeId: string }[]): void => {
     for (const scope of scopes) {
-      if (scope.type === METADATA_TYPES.SESSION) termStore._sessionTermCache.delete(scope.scopeId);
-      else termStore._characterTermCache.delete(scope.scopeId);
+      if (scope.type === METADATA_TYPES.SESSION) termStore.clearSessionCache(scope.scopeId);
+      else termStore.clearCharacterCache(scope.scopeId);
     }
   },
   clearAllCaches: (): void => {
+    termStore._termCacheEpoch += 1;
     termStore._characterTermCache.clear();
     termStore._sessionTermCache.clear();
   },

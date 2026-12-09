@@ -8,6 +8,7 @@ import {
   Select,
   MenuItem,
   FormHelperText,
+  Alert,
   Chip,
   Stack,
   Avatar,
@@ -28,15 +29,14 @@ import {
   getEmotionSelectLabel,
   getLangAlertText,
   getLangText,
+  formatLang,
   emotionToLangKey,
   getGenderSelectLabel,
 } from '../../util/translateUtils.js';
 import { Swiper, SwiperClass, SwiperSlide } from 'swiper/react';
 import { A11y, EffectFade, Mousewheel, Pagination } from 'swiper/modules';
-import { getImageForEmotion } from '../../util/portraitUtils.js';
 import { ImageCropModal, RomanticTitle, SolidMetallicButton, PortraitWithChip } from '../../layout/component/index.js';
 import {
-  EmotionKey,
   EmotionValue,
   DEFAULT_EMOTION,
   LANG_KEYS,
@@ -49,9 +49,12 @@ import {
 import { UploadedCharacterImage, CharacterInfo, CharacterCdo } from '@rita-berenice/shared/domain';
 import { isCharacterInfo, createBasicCharacterInfo } from '@rita-berenice/shared/util';
 import { cleanupBlobUrl, processCroppedImage } from '../../util/cropImageUtils.js';
-import { getClientErrorMessage } from '../../util/clientApiHelpers.js';
+import { apiClient, genApiUrl, getClientErrorMessage } from '../../util/clientApiHelpers.js';
+import { characterEditPayload, isEditorConflict, reconcileCharacter } from './editorVersion.js';
+import { useLanguage } from '../../provider/LanguageProvider.js';
 import { runRetriableQueue } from '../../util/retriableQueue.js';
-import { getCharacterCropAspect, getCharacterCropOutputSize, type CharacterCropStage } from './characterImageCrop.js';
+import { getCharacterCropAspect, getCharacterCropOutputSize } from './characterImageCrop.js';
+import { getStoredCharacterImageRows } from './storedCharacterImageRows.js';
 import { LoreManagerDialog } from '../lore/LoreManagerDialog.js';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 
@@ -89,6 +92,15 @@ export const CharacterForm: FC<Props> = ({
   onSuccess,
 }) => {
   const { addToast } = useToast();
+  const { lang } = useLanguage();
+  const [conflict, setConflict] = useState(false);
+  const [latest, setLatest] = useState<CharacterInfo>();
+  const savedVersionRef = useRef<string>(undefined);
+  const reconciledCharacterRef = useRef<CharacterInfo>(undefined);
+  const originalCharacterRef = useRef<CharacterInfo>(undefined);
+  const initialIdRef = useRef<string>(undefined);
+  const imagesIdRef = useRef<string>(undefined);
+  const identityGenerationRef = useRef(0);
   const { storeCharacter, uploadCharacterImage, createCharacterFolder, deleteCharacterImage, refreshCharacterImages } =
     useCharacterApi();
   const { storeLore } = useLoreApi();
@@ -96,6 +108,10 @@ export const CharacterForm: FC<Props> = ({
   const characterTermsQuery = termApi.getTermsByCharacterId(characterInfo?.characterId ?? '');
   const [termDraft, setTermDraft] = useState({ koreanTerm: '', englishTerm: '' });
   const [termEdits, setTermEdits] = useState<Record<string, { koreanTerm: string; englishTerm: string }>>({});
+  const [addingCharacterTerm, setAddingCharacterTerm] = useState(false);
+  const [savingCharacterTerms, setSavingCharacterTerms] = useState<Record<string, boolean>>({});
+  const [characterTermError, setCharacterTermError] = useState<string>();
+  const characterTermLocksRef = useRef(new Set<string>());
   const fileInputRef = useRef<HTMLInputElement>(null);
   const swiperRef = useRef<SwiperClass>(undefined);
   const pendingCreateIdentityRef = useRef<Pick<CharacterInfo, 'characterId' | 'variant' | 'createdAt'>>(undefined);
@@ -106,6 +122,7 @@ export const CharacterForm: FC<Props> = ({
     formState: { errors, isSubmitting },
     watch,
     reset,
+    getValues,
   } = useForm<CharacterCdo | CharacterInfo>({
     defaultValues: {
       title: '',
@@ -128,12 +145,7 @@ export const CharacterForm: FC<Props> = ({
   const [uploadedImages, setUploadedCharacterImages] = useState<UploadedCharacterImage[]>([]);
   const [selectedEmotion, setSelectedEmotion] = useState<EmotionValue>(DEFAULT_EMOTION);
   const [cropModalOpen, setCropModalOpen] = useState(false);
-  const [cropStage, setCropStage] = useState<CharacterCropStage>('portrait');
   const [pendingImageFile, setPendingImageFile] = useState<File>();
-  const [pendingPortraitCrop, setPendingPortraitCrop] = useState<{
-    file: File;
-    previewUrl: string;
-  }>();
   const [modalImageUrl, setModalImageUrl] = useState<string>('');
   const [lastUploadedEmotion, setLastUploadedEmotion] = useState<string>();
   const [uploadProgress, setUploadProgress] = useState<{ completed: number; total: number }>();
@@ -147,27 +159,26 @@ export const CharacterForm: FC<Props> = ({
 
   // Effects
   useEffect(() => {
-    if (mode === 'edit' && characterInfo) {
+    if (mode === 'edit' && characterInfo && initialIdRef.current !== characterInfo.characterId) {
+      identityGenerationRef.current += 1;
+      initialIdRef.current = characterInfo.characterId;
+      originalCharacterRef.current = characterInfo;
+      reconciledCharacterRef.current = undefined;
+      setConflict(false);
+      setLatest(undefined);
+      savedVersionRef.current = characterInfo.updatedAt;
       reset({ ...characterInfo });
     }
   }, [mode, characterInfo, reset]);
 
   useEffect(() => {
-    if (mode === 'edit' && characterInfo?.characterId) {
-      const entries: UploadedCharacterImage[] = getEmotionSelectLabel()
-        .map((opt) => {
-          const url = getImageForEmotion(portraitUrls, opt.key);
-          return url
-            ? {
-                file: undefined,
-                emotion: opt.key,
-                emotionKey: opt.emotionKey,
-                preview: url,
-                avatarPreview: avatarUrls?.[opt.emotionKey as EmotionKey],
-              }
-            : undefined;
-        })
-        .filter(Boolean) as UploadedCharacterImage[];
+    if (mode === 'edit' && characterInfo?.characterId && imagesIdRef.current !== characterInfo.characterId) {
+      imagesIdRef.current = characterInfo.characterId;
+      const entries: UploadedCharacterImage[] = getStoredCharacterImageRows(
+        getEmotionSelectLabel(),
+        portraitUrls,
+        avatarUrls,
+      );
       setUploadedCharacterImages(entries);
     }
   }, [mode, characterInfo, portraitUrls, avatarUrls]);
@@ -231,10 +242,9 @@ export const CharacterForm: FC<Props> = ({
 
       setModalImageUrl(result);
       setPendingImageFile(file);
-      setCropStage('portrait');
       setCropModalOpen(true);
     };
-    reader.onerror = () => addToast('Error reading image file', 'error');
+    reader.onerror = () => addToast(getLangText(LANG_KEYS.I18N_IMAGE_READ_ERROR), 'error');
     reader.readAsDataURL(file);
 
     if (fileInputRef.current) fileInputRef.current.value = '';
@@ -270,23 +280,16 @@ export const CharacterForm: FC<Props> = ({
 
     try {
       const croppedImage = processCroppedImage(croppedBlob, pendingImageFile.name);
-      if (cropStage === 'portrait') {
-        cleanupBlobUrl(pendingPortraitCrop?.previewUrl);
-        setPendingPortraitCrop(croppedImage);
-        setModalImageUrl(croppedImage.previewUrl);
-        setCropStage('avatar');
-        return;
-      }
+      // Previously the 5:7 canvas crop provided the portrait file and the avatar crop source.
 
-      if (!pendingPortraitCrop) throw new Error('Portrait crop is required before avatar crop.');
-
+      const portraitPreview = URL.createObjectURL(pendingImageFile);
       const idx = uploadedImages.findIndex((img) => img.emotion === selectedEmotion);
       const newImage: UploadedCharacterImage = {
-        file: pendingPortraitCrop.file,
+        file: pendingImageFile,
         avatarFile: croppedImage.file,
         emotion: selectedEmotion,
         emotionKey: getEmotionKey(selectedEmotion),
-        preview: pendingPortraitCrop.previewUrl,
+        preview: portraitPreview,
         avatarPreview: croppedImage.previewUrl,
         toDelete: false,
       };
@@ -318,7 +321,7 @@ export const CharacterForm: FC<Props> = ({
 
         if (result.failed.length > 0) {
           console.error('Image upload failed after retries:', result.failed[0].error);
-          addToast('Image could not be saved after retries.', 'error');
+          addToast(getLangText(LANG_KEYS.I18N_IMAGE_RETRY_ERROR), 'error');
         } else {
           setUploadedCharacterImages((previous) =>
             previous.map((image) =>
@@ -326,7 +329,11 @@ export const CharacterForm: FC<Props> = ({
             ),
           );
           await refreshCharacterImages(characterInfo.characterId);
-          addToast(`${getEmotionLabel(selectedEmotion)} image saved.`, 'success', TOAST_DURATION);
+          addToast(
+            formatLang(LANG_KEYS.I18N_EMOTION_IMAGE_SAVED, { name: getEmotionLabel(selectedEmotion) }),
+            'success',
+            TOAST_DURATION,
+          );
         }
       } else {
         addToast(
@@ -337,26 +344,19 @@ export const CharacterForm: FC<Props> = ({
       }
     } catch (error) {
       console.error('Error in crop completion:', error);
-      addToast('Failed to process image', 'error');
+      addToast(getLangText(LANG_KEYS.I18N_IMAGE_PROCESS_ERROR), 'error');
     } finally {
-      if (cropStage === 'avatar') {
-        setPendingImageFile(undefined);
-        setPendingPortraitCrop(undefined);
-        setModalImageUrl('');
-        setCropModalOpen(false);
-        setCropStage('portrait');
-        if (fileInputRef.current) fileInputRef.current.value = '';
-      }
+      setPendingImageFile(undefined);
+      setModalImageUrl('');
+      setCropModalOpen(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
   const handleModalClose = () => {
-    cleanupBlobUrl(pendingPortraitCrop?.previewUrl);
     setCropModalOpen(false);
     setPendingImageFile(undefined);
-    setPendingPortraitCrop(undefined);
     setModalImageUrl('');
-    setCropStage('portrait');
   };
 
   const uploadImagePair = async (characterId: string, image: UploadedCharacterImage): Promise<void> => {
@@ -422,6 +422,7 @@ export const CharacterForm: FC<Props> = ({
   };
 
   const onSubmit = async (data: CharacterCdo | CharacterInfo) => {
+    const generation = identityGenerationRef.current;
     try {
       let payload: CharacterInfo;
 
@@ -440,7 +441,11 @@ export const CharacterForm: FC<Props> = ({
         }
       }
 
-      const response = await storeCharacter(payload);
+      const response = await storeCharacter(
+        characterEditPayload(payload, savedVersionRef.current, mode === 'create', reconciledCharacterRef.current),
+      );
+      if (generation !== identityGenerationRef.current) return;
+      savedVersionRef.current = response.updatedAt;
       const { characterId } = response;
 
       if (mode === 'create') {
@@ -452,30 +457,59 @@ export const CharacterForm: FC<Props> = ({
       onSuccess(characterId);
     } catch (error) {
       setUploadProgress(undefined);
-      const message = getClientErrorMessage(error, 'An error occurred while saving the character.');
+      if (generation !== identityGenerationRef.current) return;
+      if (isEditorConflict(error)) {
+        setConflict(true);
+        setLatest(undefined);
+        return;
+      }
+      const message = getClientErrorMessage(error, getLangText(LANG_KEYS.I18N_CHARACTER_SAVE_ERROR));
       addToast(message, 'error');
     }
   };
   const saveCharacterTerm = async () => {
     if (!characterInfo?.characterId || !termDraft.koreanTerm.trim() || !termDraft.englishTerm.trim()) return;
-    await termApi.storeCharacterTerm({
-      characterId: characterInfo.characterId,
-      koreanTerm: termDraft.koreanTerm.trim(),
-      initialTerm: termDraft.englishTerm.trim(),
-    });
-    setTermDraft({ koreanTerm: '', englishTerm: '' });
-    await characterTermsQuery.refetch();
+    const lock = 'add';
+    if (characterTermLocksRef.current.has(lock)) return;
+    characterTermLocksRef.current.add(lock);
+    setAddingCharacterTerm(true);
+    setCharacterTermError(undefined);
+    try {
+      await termApi.storeCharacterTerm({
+        characterId: characterInfo.characterId,
+        koreanTerm: termDraft.koreanTerm.trim(),
+        initialTerm: termDraft.englishTerm.trim(),
+      });
+      setTermDraft({ koreanTerm: '', englishTerm: '' });
+      await characterTermsQuery.refetch();
+    } catch (error) {
+      setCharacterTermError(getClientErrorMessage(error, getLangText(LANG_KEYS.I18N_TERM_SAVE_ERROR)));
+    } finally {
+      characterTermLocksRef.current.delete(lock);
+      setAddingCharacterTerm(false);
+    }
   };
   const saveExistingCharacterTerm = async (termId: string) => {
     const term = characterTermsQuery.data?.characterTermInfos.find((item) => item.termId === termId);
     const edit = termEdits[termId];
     if (!term || !edit?.koreanTerm.trim() || !edit.englishTerm.trim()) return;
-    await termApi.storeCharacterTerm({
-      ...term,
-      koreanTerm: edit.koreanTerm.trim(),
-      englishTerm: edit.englishTerm.trim(),
-    });
-    await characterTermsQuery.refetch();
+    if (characterTermLocksRef.current.has(termId)) return;
+    characterTermLocksRef.current.add(termId);
+    setSavingCharacterTerms((current) => ({ ...current, [termId]: true }));
+    setCharacterTermError(undefined);
+    try {
+      await termApi.storeCharacterTerm({
+        ...term,
+        koreanTerm: edit.koreanTerm.trim(),
+        englishTerm: edit.englishTerm.trim(),
+      });
+      await characterTermsQuery.refetch();
+    } catch (error) {
+      setCharacterTermError(getClientErrorMessage(error, getLangText(LANG_KEYS.I18N_TERM_SAVE_ERROR)));
+    } finally {
+      characterTermLocksRef.current.delete(termId);
+      setSavingCharacterTerms((current) => ({ ...current, [termId]: false }));
+    }
   };
   // 🎨 Helper variables for cleaner JSX
   const visibleImages = getVisibleImages(uploadedImages);
@@ -499,6 +533,79 @@ export const CharacterForm: FC<Props> = ({
   return (
     <GlassPaper key="character-form" className="paper">
       <form onSubmit={handleSubmit(onSubmit)}>
+        {conflict && (
+          <Alert severity="warning">
+            {getLangText(LANG_KEYS.I18N_EDIT_CONFLICT, lang)}
+            <GlassButton
+              type="button"
+              onClick={async () => {
+                const generation = identityGenerationRef.current;
+                try {
+                  const response = await apiClient.get(
+                    genApiUrl('character', 'getCharacter', [
+                      characterInfo?.characterId ?? pendingCreateIdentityRef.current?.characterId ?? '',
+                    ]),
+                  );
+                  if (
+                    generation === identityGenerationRef.current &&
+                    (initialIdRef.current === response.data.characterInfo?.characterId ||
+                      (!initialIdRef.current &&
+                        pendingCreateIdentityRef.current?.characterId === response.data.characterInfo?.characterId))
+                  ) {
+                    setLatest(response.data.characterInfo);
+                  }
+                } catch {
+                  if (generation !== identityGenerationRef.current) return;
+                  addToast(getLangText(LANG_KEYS.I18N_LATEST_FAILED), 'error');
+                }
+              }}
+            >
+              {getLangText(LANG_KEYS.I18N_REVIEW_LATEST)}
+            </GlassButton>
+            {latest && (
+              <>
+                <Box sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 240, overflow: 'auto' }}>
+                  {(
+                    [
+                      ['showName', LANG_KEYS.SHOWNAME],
+                      ['name', LANG_KEYS.NAME],
+                      ['gender', LANG_KEYS.GENDER],
+                      ['title', LANG_KEYS.TITLE],
+                      ['contact', LANG_KEYS.CONTACT],
+                      ['description', LANG_KEYS.DESCRIPTION],
+                      ['worldIntroduction', LANG_KEYS.WORLD_INTRODUCTION],
+                      ['instruction', LANG_KEYS.INSTRUCTION],
+                      ['firstMessage', LANG_KEYS.FIRST_MESSAGE],
+                    ] as const
+                  ).map(([field, label]) => (
+                    <Box key={field}>
+                      <strong>{getLangText(label)}</strong>
+                      <Typography component="div" sx={{ whiteSpace: 'pre-wrap' }}>
+                        {latest[field]}
+                      </Typography>
+                    </Box>
+                  ))}
+                </Box>
+                <GlassButton
+                  type="button"
+                  onClick={() => {
+                    const current = getValues();
+                    if (originalCharacterRef.current && isCharacterInfo(current)) {
+                      reset(reconcileCharacter(originalCharacterRef.current, current, latest));
+                    }
+                    originalCharacterRef.current = latest;
+                    savedVersionRef.current = latest.updatedAt;
+                    reconciledCharacterRef.current = latest;
+                    setConflict(false);
+                    setLatest(undefined);
+                  }}
+                >
+                  {getLangText(LANG_KEYS.I18N_CONTINUE_DRAFT)}
+                </GlassButton>
+              </>
+            )}
+          </Alert>
+        )}
         <Grid container spacing={containerSpacing}>
           {/* Left Column */}
           <Grid
@@ -533,7 +640,9 @@ export const CharacterForm: FC<Props> = ({
                                 image.avatarPreview ? (
                                   <Avatar
                                     src={image.avatarPreview}
-                                    alt={`${getEmotionLabel(image.emotion)} avatar`}
+                                    alt={formatLang(LANG_KEYS.I18N_AVATAR_ALT, {
+                                      name: getEmotionLabel(image.emotion),
+                                    })}
                                     sx={{
                                       position: 'absolute',
                                       right: 8,
@@ -894,12 +1003,17 @@ export const CharacterForm: FC<Props> = ({
               {mode === 'edit' && characterInfo ? (
                 <Accordion disableGutters sx={{ mt: 2 }}>
                   <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-                    <Typography fontWeight={700}>캐릭터 고유명사</Typography>
+                    <Typography fontWeight={700}>{getLangText(LANG_KEYS.I18N_CHARACTER_TERMS)}</Typography>
                   </AccordionSummary>
                   <AccordionDetails>
                     <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-                      캐릭터 전체에 적용되는 기본 표기입니다. 이 캐릭터의 제작자만 편집할 수 있습니다.
+                      {getLangText(LANG_KEYS.I18N_CHARACTER_TERMS_HELP)}
                     </Typography>
+                    {characterTermError ? (
+                      <Alert severity="error" sx={{ mb: 1 }}>
+                        {characterTermError}
+                      </Alert>
+                    ) : null}
                     <Stack spacing={1}>
                       {(characterTermsQuery.data?.characterTermInfos ?? []).map((term) => {
                         const edit = termEdits[term.termId] ?? {
@@ -910,8 +1024,9 @@ export const CharacterForm: FC<Props> = ({
                           <Stack key={term.termId} direction={{ xs: 'column', sm: 'row' }} spacing={1}>
                             <TextField
                               size="small"
-                              label="한국어 고유명사"
+                              label={getLangText(LANG_KEYS.I18N_KOREAN_TERM)}
                               value={edit.koreanTerm}
+                              disabled={Boolean(savingCharacterTerms[term.termId])}
                               onChange={(event) =>
                                 setTermEdits({
                                   ...termEdits,
@@ -922,8 +1037,9 @@ export const CharacterForm: FC<Props> = ({
                             />
                             <TextField
                               size="small"
-                              label="영문 표기"
+                              label={getLangText(LANG_KEYS.I18N_ENGLISH_TERM)}
                               value={edit.englishTerm}
+                              disabled={Boolean(savingCharacterTerms[term.termId])}
                               onChange={(event) =>
                                 setTermEdits({
                                   ...termEdits,
@@ -933,8 +1049,14 @@ export const CharacterForm: FC<Props> = ({
                               fullWidth
                             />
                             {userId === characterInfo.userId ? (
-                              <GlassButton onClick={() => void saveExistingCharacterTerm(term.termId)}>
-                                저장
+                              <GlassButton
+                                onClick={() => void saveExistingCharacterTerm(term.termId)}
+                                disabled={Boolean(savingCharacterTerms[term.termId])}
+                                loading={Boolean(savingCharacterTerms[term.termId])}
+                              >
+                                {savingCharacterTerms[term.termId]
+                                  ? getLangText(LANG_KEYS.SAVING)
+                                  : getLangText(LANG_KEYS.SAVE)}
                               </GlassButton>
                             ) : null}
                           </Stack>
@@ -944,21 +1066,26 @@ export const CharacterForm: FC<Props> = ({
                         <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ mt: 1 }}>
                           <TextField
                             size="small"
-                            label="한국어 고유명사"
+                            label={getLangText(LANG_KEYS.I18N_KOREAN_TERM)}
                             value={termDraft.koreanTerm}
+                            disabled={addingCharacterTerm}
                             onChange={(event) => setTermDraft({ ...termDraft, koreanTerm: event.target.value })}
                           />
                           <TextField
                             size="small"
-                            label="영문 표기"
+                            label={getLangText(LANG_KEYS.I18N_ENGLISH_TERM)}
                             value={termDraft.englishTerm}
+                            disabled={addingCharacterTerm}
                             onChange={(event) => setTermDraft({ ...termDraft, englishTerm: event.target.value })}
                           />
                           <GlassButton
                             onClick={() => void saveCharacterTerm()}
-                            disabled={!termDraft.koreanTerm.trim() || !termDraft.englishTerm.trim()}
+                            disabled={
+                              addingCharacterTerm || !termDraft.koreanTerm.trim() || !termDraft.englishTerm.trim()
+                            }
+                            loading={addingCharacterTerm}
                           >
-                            추가
+                            {addingCharacterTerm ? getLangText(LANG_KEYS.SAVING) : getLangText(LANG_KEYS.I18N_ADD)}
                           </GlassButton>
                         </Stack>
                       ) : null}
@@ -985,9 +1112,9 @@ export const CharacterForm: FC<Props> = ({
             open={cropModalOpen}
             onClose={handleModalClose}
             onCropComplete={handleCropComplete}
-            aspect={getCharacterCropAspect(cropStage)}
-            outputSize={getCharacterCropOutputSize(cropStage)}
-            title={getLangText(cropStage === 'portrait' ? LANG_KEYS.CROP_FULL_PORTRAIT : LANG_KEYS.CROP_EMOTION_AVATAR)}
+            aspect={getCharacterCropAspect()}
+            outputSize={getCharacterCropOutputSize()}
+            title={getLangText(LANG_KEYS.CROP_EMOTION_AVATAR)}
           />
         )}
       </form>

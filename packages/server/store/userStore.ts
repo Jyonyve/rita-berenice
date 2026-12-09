@@ -123,5 +123,29 @@ export const userStore = {
     }
   },
 
+  /** Insert provisioning defaults only when the user row is genuinely new. */
+  storeUserIfAbsent: async (user: UserCdo | UserInfo): Promise<{ userId: string }> => {
+    const now = new Date().toISOString();
+    const baseUser = isUserInfo(user) ? user : createBasicUserInfo(user);
+    const newUser: UserInfo = { ...baseUser, createdAt: baseUser.createdAt || now, updatedAt: now };
+
+    try {
+      await getDatabase()
+        .insert(users)
+        .values({
+          userId: newUser.userId,
+          email: newUser.email,
+          showName: newUser.showName,
+          data: newUser,
+          createdAt: newUser.createdAt,
+          updatedAt: newUser.updatedAt,
+        })
+        .onConflictDoNothing({ target: users.userId });
+      return { userId: newUser.userId };
+    } catch (error) {
+      handleServiceError(error, `Failed to provision user '${newUser.userId}'`);
+    }
+  },
+
   clearCollectionCache: (): void => {},
 };

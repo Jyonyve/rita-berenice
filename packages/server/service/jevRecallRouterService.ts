@@ -89,7 +89,11 @@ export const createJevRecallRouterService = (config: JevRecallRouterServiceConfi
   const timeoutMs = config.timeoutMs ?? JEV_RECALL_ROUTER_DEFAULT_TIMEOUT_MS;
 
   /** One System One request with the single Noul. Any failure falls back to hybrid. */
-  const routeRecall = async (input: JevRecallRouterStateInput, ceiling: number): Promise<JevRecallRouterDecision> => {
+  const routeRecall = async (
+    input: JevRecallRouterStateInput,
+    ceiling: number,
+    signal?: AbortSignal,
+  ): Promise<JevRecallRouterDecision> => {
     const fallback = (reason: JevRecallFallbackReason, latencyMs = 0): JevRecallRouterDecision => ({
       mode: 'hybrid',
       reason: 'fallback_hybrid',
@@ -103,6 +107,7 @@ export const createJevRecallRouterService = (config: JevRecallRouterServiceConfi
       outputTokens: 0,
     });
 
+    if (signal?.aborted) throw signal.reason ?? Object.assign(new Error('Recall was aborted.'), { name: 'AbortError' });
     if (!config.apiKey) return fallback('no_key');
     const state = buildJevRecallRouterState(input);
     if (!state.currentTurn) return fallback('empty_state');
@@ -111,22 +116,29 @@ export const createJevRecallRouterService = (config: JevRecallRouterServiceConfi
     }
 
     const startedAt = Date.now();
-    let controller: AbortController | undefined;
+    const controller = new AbortController();
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
-      controller = new AbortController();
-      timeoutId = setTimeout(() => controller!.abort(), timeoutMs);
+      timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+      const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
       const request = buildTypesafeSystemOneRequest(
         config.apiKey,
         { state, questions: JEV_RECALL_ROUTER_QUESTION, model },
-        controller.signal,
+        requestSignal,
       );
       const response = await fetch(request.url, request.init);
-      clearTimeout(timeoutId);
+      if (!response.ok) {
+        const latencyMs = Date.now() - startedAt;
+        clearTimeout(timeoutId);
+        timeoutId = undefined;
+        return fallback('api_error', latencyMs);
+      }
+      const parsed = parseJevRecallResponse(await response.json());
+      if (signal?.aborted)
+        throw signal.reason ?? Object.assign(new Error('Recall was aborted.'), { name: 'AbortError' });
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
       timeoutId = undefined;
       const latencyMs = Date.now() - startedAt;
-      if (!response.ok) return fallback('api_error', latencyMs);
-      const parsed = parseJevRecallResponse(await response.json());
       if (!parsed) return fallback('malformed_response', latencyMs);
       const decision = decideJevRecallRoute(parsed.probability, ceiling);
       return {
@@ -142,7 +154,8 @@ export const createJevRecallRouterService = (config: JevRecallRouterServiceConfi
       };
     } catch (error) {
       if (timeoutId !== undefined) clearTimeout(timeoutId);
-      controller?.abort();
+      if (signal?.aborted) throw error;
+      controller.abort();
       const reason: JevRecallFallbackReason =
         error instanceof Error && error.name === 'AbortError' ? 'timeout' : 'network_error';
       return fallback(reason, Date.now() - startedAt);

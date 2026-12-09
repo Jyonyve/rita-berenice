@@ -1,4 +1,8 @@
 import React, { useMemo, useState } from 'react';
+import { LANG_KEYS } from '@rita-berenice/shared/config';
+import { useLanguage } from '../../provider/LanguageProvider.js';
+import { getClientErrorMessage } from '../../util/clientApiHelpers.js';
+import { formatLang, getLangText } from '../../util/translateUtils.js';
 import {
   Alert,
   Box,
@@ -23,6 +27,7 @@ import type {
   TermChangeOperation,
   TermChangePreview,
 } from '@rita-berenice/shared/domain';
+import { ApiError } from '@rita-berenice/shared/domain';
 
 import { GlassPaper } from '../../layout/component/glass/index.js';
 import {
@@ -47,28 +52,6 @@ import {
  * variant, and there is nowhere to register the right spelling. `create` is the missing capability,
  * and it is an upsert, so it also covers correcting an existing row.
  */
-const OPERATION_OPTIONS: { value: TermChangeOperation; label: string; help: string }[] = [
-  {
-    value: 'correct',
-    label: 'Correct a stored spelling',
-    help: 'Replaces the canonical English spelling everywhere this character generated it. The old spelling is never kept as an alias.',
-  },
-  {
-    value: 'create',
-    label: 'Register a missing term',
-    help: 'Adds a canonical term row for a Korean term this character has no row for, and corrects any misspelling of it in the same plan. If a row already exists it is corrected instead.',
-  },
-  {
-    value: 'merge',
-    label: 'Merge two Korean spellings',
-    help: 'Two Korean spellings resolved to one row. The losing row is deleted and its generated data is corrected to the surviving canonical value.',
-  },
-  {
-    value: 'delete',
-    label: 'Delete a term',
-    help: 'Removes the canonical row. It chooses no replacement spelling, so it is refused while generated data still uses the term.',
-  },
-];
 
 interface TermManagerPageProps {
   characterId: string;
@@ -81,65 +64,72 @@ interface TermManagerPageProps {
   onInventoryRefresh: () => void;
 }
 
-const GroupSection: React.FC<{ title: string; rows: TermPreviewRow[]; muted?: boolean }> = ({ title, rows, muted }) => (
-  <Box sx={{ mt: 2 }}>
-    <Typography variant="subtitle1">{title}</Typography>
-    {rows.map((row) => (
-      <GlassPaper key={row.group} sx={{ mt: 1, p: 2 }}>
-        <Stack spacing={1}>
-          <Stack direction="row" spacing={1} alignItems="baseline" flexWrap="wrap">
-            <Typography variant="body2" sx={{ fontWeight: 600 }}>
-              {row.title}
+const GroupSection: React.FC<{ title: string; rows: TermPreviewRow[]; muted?: boolean }> = ({ title, rows, muted }) => {
+  const { lang } = useLanguage();
+  return (
+    <Box sx={{ mt: 2 }}>
+      <Typography variant="subtitle1">{title}</Typography>
+      {rows.map((row) => (
+        <GlassPaper key={row.group} sx={{ mt: 1, p: 2 }}>
+          <Stack spacing={1}>
+            <Stack direction="row" spacing={1} alignItems="baseline" flexWrap="wrap">
+              <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                {row.title}
+              </Typography>
+              <Typography variant="caption" color={row.updateCount > 0 ? 'primary' : 'text.secondary'}>
+                {formatLang(
+                  row.updateCount === 1 ? LANG_KEYS.TERM_MANAGER_CHANGES_SINGULAR : LANG_KEYS.TERM_MANAGER_CHANGES,
+                  { count: row.updateCount },
+                  lang,
+                )}
+              </Typography>
+              {row.requiresPaidReembed ? (
+                <Typography variant="caption" color="warning.main">
+                  {getLangText(LANG_KEYS.TERM_MANAGER_COST, lang)}
+                </Typography>
+              ) : null}
+              {row.destructive ? (
+                <Typography variant="caption" color="warning.main">
+                  {getLangText(LANG_KEYS.TERM_MANAGER_REWRITE, lang)}
+                </Typography>
+              ) : null}
+            </Stack>
+            <Typography variant="body2" color="text.secondary">
+              {row.description}
             </Typography>
-            <Typography variant="caption" color={row.updateCount > 0 ? 'primary' : 'text.secondary'}>
-              {row.updateCount} change{row.updateCount === 1 ? '' : 's'}
-            </Typography>
-            {row.requiresPaidReembed ? (
-              <Typography variant="caption" color="warning.main">
-                costs a provider call
+            {row.skipReason ? (
+              <Typography variant="caption" color="text.secondary">
+                {row.skipReason}
               </Typography>
             ) : null}
-            {row.destructive ? (
-              <Typography variant="caption" color="warning.main">
-                rewrites existing text
-              </Typography>
+            {row.samples.length > 0 ? (
+              <Table size="small">
+                <TableHead>
+                  <TableRow>
+                    <TableCell>{getLangText(LANG_KEYS.TERM_MANAGER_UI_17, lang)}</TableCell>
+                    <TableCell>{getLangText(LANG_KEYS.TERM_MANAGER_UI_18, lang)}</TableCell>
+                    <TableCell>{getLangText(LANG_KEYS.TERM_MANAGER_UI_19, lang)}</TableCell>
+                    <TableCell>{getLangText(LANG_KEYS.TERM_MANAGER_UI_20, lang)}</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {row.samples.map((sample) => (
+                    <TableRow key={`${row.group}-${sample.targetId}-${sample.field}`}>
+                      <TableCell sx={{ fontFamily: 'monospace' }}>{sample.targetId}</TableCell>
+                      <TableCell>{sample.field}</TableCell>
+                      <TableCell sx={{ color: muted ? 'text.secondary' : 'text.primary' }}>{sample.before}</TableCell>
+                      <TableCell sx={{ color: muted ? 'text.secondary' : 'success.main' }}>{sample.after}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
             ) : null}
           </Stack>
-          <Typography variant="body2" color="text.secondary">
-            {row.description}
-          </Typography>
-          {row.skipReason ? (
-            <Typography variant="caption" color="text.secondary">
-              {row.skipReason}
-            </Typography>
-          ) : null}
-          {row.samples.length > 0 ? (
-            <Table size="small">
-              <TableHead>
-                <TableRow>
-                  <TableCell>Target</TableCell>
-                  <TableCell>Field</TableCell>
-                  <TableCell>Before</TableCell>
-                  <TableCell>After</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {row.samples.map((sample) => (
-                  <TableRow key={`${row.group}-${sample.targetId}-${sample.field}`}>
-                    <TableCell sx={{ fontFamily: 'monospace' }}>{sample.targetId}</TableCell>
-                    <TableCell>{sample.field}</TableCell>
-                    <TableCell sx={{ color: muted ? 'text.secondary' : 'text.primary' }}>{sample.before}</TableCell>
-                    <TableCell sx={{ color: muted ? 'text.secondary' : 'success.main' }}>{sample.after}</TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          ) : null}
-        </Stack>
-      </GlassPaper>
-    ))}
-  </Box>
-);
+        </GlassPaper>
+      ))}
+    </Box>
+  );
+};
 
 export function TermManagerPage({
   characterId,
@@ -151,22 +141,48 @@ export function TermManagerPage({
   isApplying,
   onInventoryRefresh,
 }: TermManagerPageProps) {
+  const { lang } = useLanguage();
+  const operationOptions: { value: TermChangeOperation; label: string; help: string }[] = [
+    {
+      value: 'correct',
+      label: getLangText(LANG_KEYS.TERM_MANAGER_CORRECT_LABEL, lang),
+      help: getLangText(LANG_KEYS.TERM_MANAGER_CORRECT_HELP, lang),
+    },
+    {
+      value: 'create',
+      label: getLangText(LANG_KEYS.TERM_MANAGER_CREATE_LABEL, lang),
+      help: getLangText(LANG_KEYS.TERM_MANAGER_CREATE_HELP, lang),
+    },
+    {
+      value: 'merge',
+      label: getLangText(LANG_KEYS.TERM_MANAGER_MERGE_LABEL, lang),
+      help: getLangText(LANG_KEYS.TERM_MANAGER_MERGE_HELP, lang),
+    },
+    {
+      value: 'delete',
+      label: getLangText(LANG_KEYS.TERM_MANAGER_DELETE_LABEL, lang),
+      help: getLangText(LANG_KEYS.TERM_MANAGER_DELETE_HELP, lang),
+    },
+  ];
+
   const [form, setForm] = useState<TermChangeFormValues>(emptyTermChangeForm());
   const [plan, setPlan] = useState<TermChangePreview>();
   const [reviewed, setReviewed] = useState(false);
   const [failure, setFailure] = useState<string>();
+  const [hasRemaining, setHasRemaining] = useState(false);
   const [outcome, setOutcome] = useState<string>();
 
   const request = useMemo(
     () => (canPreview(characterId, form) ? buildTermChangeRequest(characterId, form) : undefined),
     [characterId, form],
   );
-  const summary = plan ? summarizePreview(plan) : undefined;
-  const availability = applyAvailability(plan, request, reviewed);
+  const summary = plan ? summarizePreview(plan, lang) : undefined;
+  const noticePhases = new Set(Array.from(summary?.deletionNotices.values() ?? [], ({ phase }) => phase));
+  const availability = applyAvailability(plan, request, reviewed, lang);
   const planIsCurrent = matchesRequest(plan, request);
-  const problems = termChangeFormProblems(characterId, form);
+  const problems = termChangeFormProblems(characterId, form, lang);
   const problemFor = (field: keyof TermChangeFormValues) => problems.find((problem) => problem.field === field);
-  const selectedOperation = OPERATION_OPTIONS.find((option) => option.value === form.operation)!;
+  const selectedOperation = operationOptions.find((option) => option.value === form.operation)!;
   const asksForEnglishSpelling = form.operation !== 'delete';
 
   // A form edit invalidates the plan on screen. Clearing it here is what stops a reviewer from
@@ -204,7 +220,7 @@ export function TermManagerPage({
       setPlan(await onPreview(request));
     } catch (error) {
       setPlan(undefined);
-      setFailure(error instanceof Error ? error.message : 'The preview failed.');
+      setFailure(getClientErrorMessage(error, getLangText(LANG_KEYS.TERM_MANAGER_PREVIEW_ERROR, lang)));
     }
   };
 
@@ -214,36 +230,42 @@ export function TermManagerPage({
     setFailure(undefined);
     try {
       const result = await onApply(applyRequest);
-      setOutcome(summarizeApplyResult(result));
+      setHasRemaining(result.verification.remainingStaleOccurrences > 0);
+      setOutcome(summarizeApplyResult(result, lang));
       setPlan(undefined);
       setReviewed(false);
       onInventoryRefresh();
     } catch (error) {
-      setFailure(
-        error instanceof Error
-          ? `${error.message} The plan may have changed; request a new preview before trying again.`
-          : 'The apply failed.',
-      );
+      const message = getClientErrorMessage(error, getLangText(LANG_KEYS.TERM_MANAGER_APPLY_ERROR, lang));
+      if (error instanceof ApiError && error.status === 409) {
+        setPlan(undefined);
+        setReviewed(false);
+        setFailure(`${message}${getLangText(LANG_KEYS.TERM_MANAGER_STALE_SUFFIX, lang)}`);
+      } else {
+        setFailure(message);
+      }
     }
   };
 
   return (
     <Container maxWidth="lg" sx={{ py: 3 }}>
-      <Typography variant="h5">Canonical terms</Typography>
+      <Typography variant="h5">{getLangText(LANG_KEYS.TERM_MANAGER_UI_1, lang)}</Typography>
       <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-        {characterName} stores {inventory.terms.length} canonical term{inventory.terms.length === 1 ? '' : 's'}. A
-        spelling correction replaces the canonical value everywhere it is generated; it never adds the old spelling as
-        an alias.
+        {formatLang(
+          inventory.terms.length === 1 ? LANG_KEYS.TERM_MANAGER_INTRO_SINGULAR : LANG_KEYS.TERM_MANAGER_INTRO,
+          { name: characterName, count: inventory.terms.length },
+          lang,
+        )}
       </Typography>
 
       <GlassPaper sx={{ p: 2 }}>
-        <Typography variant="subtitle1">Stored spellings</Typography>
+        <Typography variant="subtitle1">{getLangText(LANG_KEYS.TERM_MANAGER_UI_2, lang)}</Typography>
         <Table size="small">
           <TableHead>
             <TableRow>
-              <TableCell>Korean term</TableCell>
-              <TableCell>Canonical spellings</TableCell>
-              <TableCell>Misspellings still in generated data</TableCell>
+              <TableCell>{getLangText(LANG_KEYS.TERM_MANAGER_UI_3, lang)}</TableCell>
+              <TableCell>{getLangText(LANG_KEYS.TERM_MANAGER_UI_4, lang)}</TableCell>
+              <TableCell>{getLangText(LANG_KEYS.TERM_MANAGER_UI_5, lang)}</TableCell>
               <TableCell />
             </TableRow>
           </TableHead>
@@ -254,7 +276,7 @@ export function TermManagerPage({
                 <TableCell>{term.storedSpellings.join(', ')}</TableCell>
                 <TableCell>
                   {term.noncanonicalVariants.length === 0
-                    ? 'none'
+                    ? getLangText(LANG_KEYS.TERM_MANAGER_NONE, lang)
                     : term.noncanonicalVariants.map((variant) => variant.variant).join(', ')}
                 </TableCell>
                 <TableCell>
@@ -264,11 +286,11 @@ export function TermManagerPage({
                     disabled={term.storedSpellings.length !== 1}
                     title={
                       term.storedSpellings.length === 1
-                        ? 'Load this term into the correction form'
-                        : 'This term stores more than one spelling; pick one to correct manually'
+                        ? getLangText(LANG_KEYS.TERM_MANAGER_LOAD, lang)
+                        : getLangText(LANG_KEYS.TERM_MANAGER_MULTIPLE, lang)
                     }
                   >
-                    Correct
+                    {getLangText(LANG_KEYS.TERM_MANAGER_UI_6, lang)}
                   </Button>
                 </TableCell>
               </TableRow>
@@ -278,27 +300,27 @@ export function TermManagerPage({
       </GlassPaper>
 
       <Typography variant="h6" sx={{ mt: 4 }}>
-        Change a canonical term
+        {getLangText(LANG_KEYS.TERM_MANAGER_UI_7, lang)}
       </Typography>
       <GlassPaper sx={{ p: 2, mt: 1 }}>
         <Stack spacing={2}>
           <TextField
             select
-            label="What do you want to do?"
+            label={getLangText(LANG_KEYS.TERM_MANAGER_UI_8, lang)}
             value={form.operation}
             onChange={(event) => changeOperation(event.target.value as TermChangeOperation)}
             size="small"
             fullWidth
             helperText={selectedOperation.help}
           >
-            {OPERATION_OPTIONS.map((option) => (
+            {operationOptions.map((option) => (
               <MenuItem key={option.value} value={option.value}>
                 {option.label}
               </MenuItem>
             ))}
           </TextField>
           <TextField
-            label="Korean term"
+            label={getLangText(LANG_KEYS.TERM_MANAGER_UI_3, lang)}
             value={form.koreanTerm}
             onChange={(event) => update('koreanTerm', event.target.value)}
             size="small"
@@ -308,21 +330,20 @@ export function TermManagerPage({
           />
           {form.operation === 'merge' ? (
             <TextField
-              label="Duplicate Korean term to remove"
+              label={getLangText(LANG_KEYS.TERM_MANAGER_UI_9, lang)}
               value={form.duplicateKoreanTerm}
               onChange={(event) => update('duplicateKoreanTerm', event.target.value)}
               size="small"
               fullWidth
               error={Boolean(problemFor('duplicateKoreanTerm'))}
               helperText={
-                problemFor('duplicateKoreanTerm')?.message ??
-                'The row for this Korean spelling is deleted; its generated data is corrected to the canonical value below.'
+                problemFor('duplicateKoreanTerm')?.message ?? getLangText(LANG_KEYS.TERM_MANAGER_MERGE_HINT, lang)
               }
             />
           ) : null}
           {asksForEnglishSpelling ? (
             <TextField
-              label="Canonical English spelling"
+              label={getLangText(LANG_KEYS.TERM_MANAGER_UI_10, lang)}
               value={form.canonicalEnglishTerm}
               onChange={(event) => update('canonicalEnglishTerm', event.target.value)}
               size="small"
@@ -331,17 +352,14 @@ export function TermManagerPage({
               helperText={
                 problemFor('canonicalEnglishTerm')?.message ??
                 (form.operation === 'create'
-                  ? 'This becomes the only active spelling, and a new canonical term row is created for it if the character has none.'
-                  : 'This becomes the only active spelling. The first suggestion the model made is kept as history.')
+                  ? getLangText(LANG_KEYS.TERM_MANAGER_CREATE_HINT, lang)
+                  : getLangText(LANG_KEYS.TERM_MANAGER_SPELLING_HINT, lang))
               }
             />
           ) : null}
           {form.operation === 'delete' ? (
             <>
-              <Alert severity="info">
-                A delete chooses no replacement spelling. It is refused while any generated value in this character
-                still uses the term, so correct the spelling first if the term is still in use.
-              </Alert>
+              <Alert severity="info">{getLangText(LANG_KEYS.TERM_MANAGER_DELETE_INFO, lang)}</Alert>
               <FormControlLabel
                 control={
                   <Checkbox
@@ -349,14 +367,10 @@ export function TermManagerPage({
                     onChange={(event) => update('confirmNotAProperNoun', event.target.checked)}
                   />
                 }
-                label="This is an ordinary noun that was never a proper name, not a misspelled one"
+                label={getLangText(LANG_KEYS.TERM_MANAGER_ORDINARY, lang)}
               />
               {form.confirmNotAProperNoun ? (
-                <Alert severity="warning">
-                  Only the canonical row will be deleted. The occurrences of its English form in summaries, flags and
-                  memories are ordinary prose that was never wrong, so they are left exactly as they are and no text is
-                  rewritten.
-                </Alert>
+                <Alert severity="warning">{getLangText(LANG_KEYS.TERM_MANAGER_DELETE_WARNING, lang)}</Alert>
               ) : null}
             </>
           ) : null}
@@ -364,7 +378,7 @@ export function TermManagerPage({
             control={
               <Checkbox checked={form.includeLore} onChange={(event) => update('includeLore', event.target.checked)} />
             }
-            label="Also rewrite lore and history documents (authored text, off by default)"
+            label={getLangText(LANG_KEYS.TERM_MANAGER_LORE, lang)}
           />
           <FormControlLabel
             control={
@@ -373,7 +387,7 @@ export function TermManagerPage({
                 onChange={(event) => update('includeAuthoritativeSourceText', event.target.checked)}
               />
             }
-            label="Also rewrite raw conversation entries (the authoritative transcript, off by default)"
+            label={getLangText(LANG_KEYS.TERM_MANAGER_TRANSCRIPT, lang)}
           />
           <FormControlLabel
             control={
@@ -382,11 +396,11 @@ export function TermManagerPage({
                 onChange={(event) => update('allowPaidReembed', event.target.checked)}
               />
             }
-            label="Allow paid re-embedding when a vector's text actually changed"
+            label={getLangText(LANG_KEYS.TERM_MANAGER_REEMBED, lang)}
           />
           {form.allowPaidReembed ? (
             <TextField
-              label="Maximum paid embedding calls I accept"
+              label={getLangText(LANG_KEYS.TERM_MANAGER_UI_11, lang)}
               type="number"
               size="small"
               value={form.maxPaidEmbeddingCalls}
@@ -395,17 +409,19 @@ export function TermManagerPage({
             />
           ) : null}
           <TextField
-            label="Maximum generated values this may rewrite"
+            label={getLangText(LANG_KEYS.TERM_MANAGER_UI_12, lang)}
             type="number"
             size="small"
             value={form.maxFieldUpdates}
             onChange={(event) => update('maxFieldUpdates', Number(event.target.value))}
-            helperText="A fence, not a suggestion. A plan larger than this is refused until you raise it deliberately."
+            helperText={getLangText(LANG_KEYS.TERM_MANAGER_LIMIT, lang)}
             sx={{ maxWidth: 320 }}
           />
           <Box>
             <Button variant="contained" disabled={!request || isPreviewing} onClick={() => void runPreview()}>
-              {isPreviewing ? 'Planning…' : 'Preview the change'}
+              {isPreviewing
+                ? getLangText(LANG_KEYS.TERM_MANAGER_UI_13, lang)
+                : getLangText(LANG_KEYS.TERM_MANAGER_UI_14, lang)}
             </Button>
           </Box>
         </Stack>
@@ -417,7 +433,7 @@ export function TermManagerPage({
         </Alert>
       ) : null}
       {outcome ? (
-        <Alert severity={outcome.includes('still found') ? 'warning' : 'success'} sx={{ mt: 2 }}>
+        <Alert severity={hasRemaining ? 'warning' : 'success'} sx={{ mt: 2 }}>
           {outcome}
         </Alert>
       ) : null}
@@ -426,13 +442,15 @@ export function TermManagerPage({
         <Box sx={{ mt: 3 }}>
           <Typography variant="h6">{summary.headline}</Typography>
           <Typography variant="caption" color="text.secondary">
-            Plan {plan.planId.slice(0, 12)}… · {summary.totalUpdates} value{summary.totalUpdates === 1 ? '' : 's'}{' '}
-            change
-            {summary.totalUpdates === 1 ? '' : 's'}
+            {formatLang(
+              summary.totalUpdates === 1 ? LANG_KEYS.TERM_MANAGER_PLAN_SINGULAR : LANG_KEYS.TERM_MANAGER_PLAN,
+              { id: plan.planId.slice(0, 12), count: summary.totalUpdates },
+              lang,
+            )}
           </Typography>
           {!planIsCurrent ? (
             <Alert severity="warning" sx={{ mt: 1 }}>
-              The form no longer matches this plan. Request a new preview.
+              {getLangText(LANG_KEYS.TERM_MANAGER_STALE, lang)}
             </Alert>
           ) : null}
           {summary.blocking.map((reason) => (
@@ -445,62 +463,97 @@ export function TermManagerPage({
               {warning}
             </Alert>
           ))}
-          {summary.paidCallNotice ? (
+          {summary.paidCallNotice && !noticePhases.has(5) ? (
             <Alert severity="warning" sx={{ mt: 1 }}>
               {summary.paidCallNotice}
             </Alert>
           ) : null}
-          {summary.deletionInventory ? (
+          {summary.deletionInventory && !noticePhases.has(4) ? (
             <Alert severity="info" sx={{ mt: 1 }}>
-              Deletion inventory (read-only, nothing is cleaned up or regenerated by this plan):{' '}
-              {summary.deletionInventory.totalEnumerated} artifact
-              {summary.deletionInventory.totalEnumerated === 1 ? '' : 's'} enumerated.
+              {formatLang(
+                summary.deletionInventory.totalEnumerated === 1
+                  ? LANG_KEYS.TERM_MANAGER_INVENTORY_SINGULAR
+                  : LANG_KEYS.TERM_MANAGER_INVENTORY,
+                { count: summary.deletionInventory.totalEnumerated },
+                lang,
+              )}
               {summary.deletionInventory.found.length > 0
-                ? ` Found: ${summary.deletionInventory.found
-                    .map((entry) => `${entry.enumerated} ${entry.label}`)
-                    .join(', ')}.`
-                : ' No artifacts of any loaded kind were found.'}
+                ? formatLang(
+                    LANG_KEYS.TERM_MANAGER_FOUND,
+                    {
+                      items: summary.deletionInventory.found
+                        .map((entry) => `${entry.enumerated} ${entry.label}`)
+                        .join(', '),
+                    },
+                    lang,
+                  )
+                : getLangText(LANG_KEYS.TERM_MANAGER_FOUND_NONE, lang)}
               {summary.deletionInventory.notInventoried.length > 0
-                ? ` Not inventoried, so these counts are unknown rather than zero: ${summary.deletionInventory.notInventoried
-                    .map((entry) => entry.label)
-                    .join(', ')}.`
-                : ' Every artifact kind was loaded.'}
+                ? formatLang(
+                    LANG_KEYS.TERM_MANAGER_UNKNOWN,
+                    { items: summary.deletionInventory.notInventoried.map((entry) => entry.label).join(', ') },
+                    lang,
+                  )
+                : getLangText(LANG_KEYS.TERM_MANAGER_ALL_LOADED, lang)}
             </Alert>
           ) : null}
-          {summary.legacyPropagation ? (
+          {summary.legacyPropagation && !noticePhases.has(6) ? (
             <Alert severity="warning" sx={{ mt: 1 }}>
-              Legacy derived index rows reached by scope and generator:{' '}
-              {summary.legacyPropagation.totalLegacyIndexRecords} row
-              {summary.legacyPropagation.totalLegacyIndexRecords === 1 ? '' : 's'}.{' '}
-              {summary.legacyPropagation.totalDeactivatedIndexRecords} deactivated now and{' '}
-              {summary.legacyPropagation.totalRegenerationSources} parent source
-              {summary.legacyPropagation.totalRegenerationSources === 1 ? '' : 's'} queued to be rebuilt from the
-              authoritative source. This re-embedding is covered by this single confirmation — there is no second cost
-              approval, and no external call happens until after the delete commits.
+              {formatLang(
+                LANG_KEYS.TERM_MANAGER_LEGACY,
+                {
+                  rows: summary.legacyPropagation.totalLegacyIndexRecords,
+                  deactivated: summary.legacyPropagation.totalDeactivatedIndexRecords,
+                  sources: summary.legacyPropagation.totalRegenerationSources,
+                },
+                lang,
+              )}
               <Box component="ul" sx={{ mt: 1, mb: 0, pl: 2 }}>
                 {summary.legacyPropagation.scopes.map((scope) => (
                   <li key={scope.scopeId}>
-                    {scope.scopeType} {scope.scopeId}: {scope.legacyIndexRecordCount} row
-                    {scope.legacyIndexRecordCount === 1 ? '' : 's'} across {scope.legacySourceCount} source
-                    {scope.legacySourceCount === 1 ? '' : 's'}, {scope.deactivatedIndexRecordCount} deactivated.
-                    Term-map hash {scope.preDeletionTermMapHash} &rarr; {scope.postDeletionTermMapHash}.
+                    {formatLang(
+                      LANG_KEYS.TERM_MANAGER_SCOPE,
+                      {
+                        type:
+                          scope.scopeType === 'character'
+                            ? getLangText(LANG_KEYS.TERM_SCOPE_CHARACTER, lang)
+                            : scope.scopeType === 'session'
+                              ? getLangText(LANG_KEYS.TERM_SCOPE_SESSION, lang)
+                              : scope.scopeType,
+                        id: scope.scopeId,
+                        rows: scope.legacyIndexRecordCount,
+                        sources: scope.legacySourceCount,
+                        deactivated: scope.deactivatedIndexRecordCount,
+                        before: scope.preDeletionTermMapHash,
+                        after: scope.postDeletionTermMapHash,
+                      },
+                      lang,
+                    )}
                   </li>
                 ))}
               </Box>
             </Alert>
           ) : null}
 
-          {summary.changing.length > 0 ? <GroupSection title="Will change" rows={summary.changing} /> : null}
-          {summary.reportedOnly.length > 0 ? (
-            <GroupSection title="Found but preserved" rows={summary.reportedOnly} muted />
+          {summary.changing.length > 0 ? (
+            <GroupSection title={getLangText(LANG_KEYS.TERM_MANAGER_CHANGING, lang)} rows={summary.changing} />
           ) : null}
-          {summary.untouched.length > 0 ? <GroupSection title="No occurrences" rows={summary.untouched} muted /> : null}
+          {summary.reportedOnly.length > 0 ? (
+            <GroupSection
+              title={getLangText(LANG_KEYS.TERM_MANAGER_PRESERVED, lang)}
+              rows={summary.reportedOnly}
+              muted
+            />
+          ) : null}
+          {summary.untouched.length > 0 ? (
+            <GroupSection title={getLangText(LANG_KEYS.TERM_MANAGER_UNTOUCHED, lang)} rows={summary.untouched} muted />
+          ) : null}
 
           <Divider sx={{ my: 3 }} />
           <Stack spacing={1}>
             <FormControlLabel
               control={<Checkbox checked={reviewed} onChange={(event) => setReviewed(event.target.checked)} />}
-              label="I have reviewed this plan and want to apply it"
+              label={getLangText(LANG_KEYS.TERM_MANAGER_REVIEW, lang)}
             />
             <Box>
               <Button
@@ -509,7 +562,9 @@ export function TermManagerPage({
                 disabled={!availability.canApply || isApplying}
                 onClick={() => void runApply()}
               >
-                {isApplying ? 'Applying…' : 'Apply the reviewed plan'}
+                {isApplying
+                  ? getLangText(LANG_KEYS.TERM_MANAGER_UI_15, lang)
+                  : getLangText(LANG_KEYS.TERM_MANAGER_UI_16, lang)}
               </Button>
             </Box>
             {availability.reason ? (

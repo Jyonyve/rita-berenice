@@ -1,3 +1,4 @@
+import { isAutomaticSessionTermCandidate, normalizeKoreanTermKey } from '../util/termAdmissionUtils.js';
 // src/server/services/aiService.ts
 
 import { StructuredOutputParser } from '@langchain/core/output_parsers';
@@ -9,6 +10,13 @@ import { credentialStore } from '../store/credentialStore.js';
 import { hasRecapModelBudget, reserveRecapModelRequest } from './recapModelBudget.js';
 import {
   createProviderEvidenceFetch,
+  getProviderAttemptRecorder,
+  requireCapturedAttempt,
+  recordProviderAttemptFailure,
+  recordProviderAttemptMetadata,
+  recordProviderAttemptRequest,
+  recordProviderAttemptResponse,
+  recordProviderAttemptStart,
   findReusableProviderResponse,
   getProviderEvidence,
   providerTransportOutput,
@@ -16,6 +24,7 @@ import {
   recordProviderResponse,
   recordResolvedProviderRoute,
   sanitizeProviderFailure,
+  withProviderTransportCapture,
   type ProviderTransportCapture,
   type ProviderRouteEvidence,
 } from './providerEvidence.js';
@@ -45,6 +54,7 @@ import {
   UnsupportedBatchModelError,
   type ProviderBatchClient,
 } from './documentBatchProvider.js';
+import { requireDocumentBatchWireAttempt } from './documentBatchEvidence.js';
 import { buildChatCompletion, convertMessageContentToString } from '../util/llmUtils.js';
 import {
   AiModelInfo,
@@ -75,6 +85,8 @@ interface StructuredOutputRepairOptions {
 export interface StructuredInvocationOptions {
   signal?: AbortSignal;
   reasoningEffort?: 'low' | 'medium' | 'high';
+  /** Narrow migration-only OpenRouter output budget override; ordinary callers leave this unset. */
+  openRouterMaxTokens?: number;
   /**
    * Opt into the centralized utility query-transform reasoning policy (see shared
    * `resolveUtilityReasoningEffort`). This accepts no effort value on purpose: it can only ever
@@ -89,13 +101,60 @@ export interface StructuredInvocationOptions {
   recoverStructuredOutput?: (rawOutput: string) => unknown;
   /** Migration-only route fence; normal callers leave routing fallback unchanged. */
   requiredRoute?: { platform: string; provider: string; model: string };
-  /** Opt-in for reviewed one-shot evaluations: disables SDK transport retries for this invocation. */
+  /** Disables automatic transport retries for this invocation. */
   singleAttempt?: boolean;
+  /** Revalidate access after provider preparation and before dispatch. */
+  beforeProviderDispatch?: () => Promise<void>;
   /** Opt-in raw HTTP response capture; provider evidence contexts enable it automatically. */
   captureRawProviderResponse?: boolean;
   /** Internal per-invocation sink populated by the provider fetch wrapper. */
   providerTransportCapture?: ProviderTransportCapture;
+  /** Durable per-request sink; when set, use raw text output and persist it before schema parsing. */
+  persistRawModelOutput?: (rawOutput: string, metadata?: unknown) => Promise<string>;
+  /** Persist the actual LLM boundary request before dispatching to the provider. */
+  persistProviderRequest?: (request: unknown) => Promise<void>;
 }
+
+const attachDocumentAttemptCapture = (
+  options: StructuredInvocationOptions,
+  aiModelInfo: AiModelInfo,
+  providerPurpose: 'document_generation_final' | 'rag_preparation',
+): StructuredInvocationOptions => {
+  if (!getProviderAttemptRecorder()) return options;
+  const capture = options.providerTransportCapture ?? {};
+  const originalPersistRequest = capture.persistRequest;
+  const originalPersistResponse = capture.persistResponse;
+  let effectiveOptions: StructuredInvocationOptions;
+  capture.persistRequest = async (request) => {
+    await originalPersistRequest?.({ attemptCount: request.attemptCount });
+    const route = resolvedRouteByInvocation.get(effectiveOptions);
+    const requestUrl = request.requestUrl ?? '';
+    const wireFormat = requestUrl.includes('/messages')
+      ? 'anthropic-messages'
+      : requestUrl.includes('generateContent')
+        ? 'google-generate-content'
+        : 'openai-chat-completions';
+    const attemptId = await recordProviderAttemptStart({
+      providerPurpose,
+      provider: aiModelInfo.provider,
+      model: aiModelInfo.model,
+      ...(route ? { routeMetadata: route } : {}),
+      wireFormat,
+      url: request.requestUrl,
+      method: request.requestMethod,
+      contentType: request.requestContentType,
+    });
+    request.attemptId = attemptId;
+    await recordProviderAttemptRequest(attemptId, request);
+  };
+  capture.persistResponse = async (response) => {
+    if (!response.attemptId) throw new Error('Captured provider response has no durable request attempt id.');
+    await originalPersistResponse?.({ status: response.status, complete: response.complete });
+    await recordProviderAttemptResponse(response.attemptId, response);
+  };
+  effectiveOptions = { ...options, captureRawProviderResponse: true, providerTransportCapture: capture };
+  return effectiveOptions;
+};
 
 const resolvedRouteByInvocation = new WeakMap<object, ProviderRouteEvidence>();
 
@@ -410,32 +469,38 @@ const invokeStructuredLlmCore = async <T>(
   zodSchema: ZodType<T>,
   options?: StructuredInvocationOptions,
 ): Promise<T> => {
-  const useStructuredOutput = shouldUseNativeStructuredOutput(aiModelInfo, true);
-  const requestMessages = prepareProviderMessages(
-    useStructuredOutput ? messages : addFormatInstructions(messages, zodSchema),
-    aiModelInfo,
-  );
+  const useStructuredOutput = shouldUseNativeStructuredOutput(aiModelInfo, true) && !options?.persistRawModelOutput;
+  const unpreparedMessages = useStructuredOutput ? messages : addFormatInstructions(messages, zodSchema);
   const logContext = buildModelLogContext(aiModelInfo, userId);
   const schemaFingerprint = canonicalHash(toJsonSchema(zodSchema as any) as unknown);
 
-  await llmService.validateTokenCount(
-    requestMessages,
-    options?.reasoningEffort
-      ? {
-          ...aiModelInfo,
-          maxTokens: options.reasoningEffort === 'high' ? 32768 : 8192,
-        }
-      : aiModelInfo,
-  );
-
-  const captureRawProviderResponse = Boolean(getProviderEvidence()) || options?.captureRawProviderResponse === true;
-  const effectiveOptions: StructuredInvocationOptions = {
+  const attemptRecorder = getProviderAttemptRecorder();
+  const captureRawProviderResponse =
+    Boolean(getProviderEvidence()) || Boolean(attemptRecorder) || options?.captureRawProviderResponse === true;
+  const baseEffectiveOptions: StructuredInvocationOptions = {
     ...options,
     ...(captureRawProviderResponse
       ? { captureRawProviderResponse: true, providerTransportCapture: options?.providerTransportCapture ?? {} }
       : {}),
   };
+  const effectiveOptions = attachDocumentAttemptCapture(
+    baseEffectiveOptions,
+    aiModelInfo,
+    options?.persistProviderRequest ? 'document_generation_final' : 'rag_preparation',
+  );
   const llmClient = await llmService.createLlmInstance(aiModelInfo, userId, effectiveOptions);
+  const resolvedRoute = resolvedRouteByInvocation.get(effectiveOptions);
+  const requestMessages = prepareProviderMessages(unpreparedMessages, {
+    ...aiModelInfo,
+    platform: resolvedRoute?.effectivePlatform ?? aiModelInfo.platform,
+    provider: resolvedRoute?.effectiveProvider ?? aiModelInfo.provider,
+  } as AiModelInfo);
+  await llmService.validateTokenCount(
+    requestMessages,
+    options?.reasoningEffort
+      ? { ...aiModelInfo, maxTokens: options.reasoningEffort === 'high' ? 32768 : 8192 }
+      : aiModelInfo,
+  );
   const langChainMessages = convertToLangChainMessages(requestMessages);
 
   // Backfill generation enters this context before dispatch. Persisting the full substantive
@@ -453,6 +518,7 @@ const invokeStructuredLlmCore = async <T>(
   if (getProviderEvidence()) {
     const saved = await findReusableProviderResponse(providerRequest);
     if (saved) {
+      await effectiveOptions.beforeProviderDispatch?.();
       if (saved.rejected === true)
         throw new Error(
           `Saved structured provider request was rejected for ${aiModelInfo.model}; inspect evidence before retrying.`,
@@ -469,6 +535,13 @@ const invokeStructuredLlmCore = async <T>(
     });
     if (effectiveOptions.providerTransportCapture) effectiveOptions.providerTransportCapture.callId = evidenceCallId;
   }
+
+  await effectiveOptions.persistProviderRequest?.(providerRequest);
+
+  const verifyCapturedProviderCall = async (metadata: unknown) => {
+    const attemptId = requireCapturedAttempt(effectiveOptions.providerTransportCapture);
+    if (attemptId) await recordProviderAttemptMetadata(attemptId, metadata);
+  };
 
   if (useStructuredOutput) {
     flowLogger.info('llmService', 'structuredOutput.native', {
@@ -490,10 +563,23 @@ const invokeStructuredLlmCore = async <T>(
       ...structuredOutputConfig,
     });
     await reserveRecapModelRequest();
+    await effectiveOptions.beforeProviderDispatch?.();
     let result: any;
     try {
-      result = await structuredLlm.invoke(langChainMessages, { signal: options?.signal });
+      const invoke = () => structuredLlm.invoke(langChainMessages, { signal: options?.signal });
+      result =
+        attemptRecorder && effectiveOptions.providerTransportCapture
+          ? await withProviderTransportCapture(effectiveOptions.providerTransportCapture, invoke)
+          : await invoke();
+      await verifyCapturedProviderCall({
+        requestId: result.raw?.response_metadata?.id ?? result.raw?.id,
+        usage: result.raw?.usage_metadata ?? result.raw?.response_metadata?.tokenUsage,
+      });
     } catch (error) {
+      if (attemptRecorder) {
+        const attemptId = effectiveOptions.providerTransportCapture?.attemptId;
+        if (attemptId) await recordProviderAttemptFailure(attemptId, error);
+      }
       await recordProviderResponse(
         {
           model: aiModelInfo.model,
@@ -549,9 +635,23 @@ const invokeStructuredLlmCore = async <T>(
     messageCount: requestMessages.length,
   });
   await reserveRecapModelRequest();
+  await effectiveOptions.beforeProviderDispatch?.();
   try {
-    const responseMessage = await llmClient.invoke(langChainMessages, { signal: options?.signal });
-    const rawOutput = convertMessageContentToString(responseMessage.content);
+    const invoke = () => llmClient.invoke(langChainMessages, { signal: options?.signal });
+    const responseMessage = effectiveOptions.providerTransportCapture
+      ? await withProviderTransportCapture(effectiveOptions.providerTransportCapture, invoke)
+      : await invoke();
+    await verifyCapturedProviderCall({
+      requestId: (responseMessage as any).response_metadata?.id ?? (responseMessage as any).id,
+      usage: (responseMessage as any).usage_metadata ?? (responseMessage as any).response_metadata?.tokenUsage,
+    });
+    let rawOutput = convertMessageContentToString(responseMessage.content);
+    if (options?.persistRawModelOutput)
+      rawOutput = await options.persistRawModelOutput(rawOutput, {
+        rawResponse: responseMessage,
+        usage: (responseMessage as any).usage_metadata ?? (responseMessage as any).response_metadata?.tokenUsage,
+        requestId: (responseMessage as any).response_metadata?.id ?? (responseMessage as any).id,
+      });
     await recordProviderResponse(
       {
         model: aiModelInfo.model,
@@ -603,14 +703,19 @@ const streamStructuredLlmCore = async <T>(
 ): Promise<T> => {
   const timing = options?.timing;
   timing?.mark('llm.request.start');
-  const requestMessages = prepareProviderMessages(addFormatInstructions(messages, zodSchema), aiModelInfo);
+  const unpreparedMessages = addFormatInstructions(messages, zodSchema);
   const logContext = buildModelLogContext(aiModelInfo, userId);
+  const effectiveOptions: StructuredInvocationOptions = { ...options };
+  const llmClient = await llmService.createLlmInstance(aiModelInfo, userId, effectiveOptions);
+  const resolvedRoute = resolvedRouteByInvocation.get(effectiveOptions);
+  const requestMessages = prepareProviderMessages(unpreparedMessages, {
+    ...aiModelInfo,
+    platform: resolvedRoute?.effectivePlatform ?? aiModelInfo.platform,
+    provider: resolvedRoute?.effectiveProvider ?? aiModelInfo.provider,
+  } as AiModelInfo);
   timing?.mark('llm.messages.prepared', { messageCount: requestMessages.length });
-
   await llmService.validateTokenCount(requestMessages, aiModelInfo);
   timing?.mark('llm.tokenBudget.validated');
-
-  const llmClient = await llmService.createLlmInstance(aiModelInfo, userId, options);
   timing?.mark('llm.client.ready');
   const langChainMessages = convertToLangChainMessages(requestMessages);
   let rawOutput = '';
@@ -755,7 +860,7 @@ export const llmService = {
       throw new ApiKeyError('missing', keyType, API_KEY_TYPE_LABELS[keyType]);
     }
     // Provider wire details stay behind this adapter and the plaintext key never leaves this call.
-    const client = createDocumentBatchProvider(aiModelInfo, apiKey);
+    const client = createDocumentBatchProvider(aiModelInfo, apiKey, fetch, undefined, requireDocumentBatchWireAttempt);
     if (validateModel) {
       try {
         await client.preflight();
@@ -892,14 +997,21 @@ export const llmService = {
       // the manual-parse fallback this path used to always take.
       const modelKwargs: Record<string, unknown> = {
         provider: { require_parameters: true },
-        ...(utilityReasoningEffort ? { reasoning: { effort: utilityReasoningEffort, exclude: true } } : {}),
+        ...((effectiveReasoningEffort ?? utilityReasoningEffort)
+          ? {
+              reasoning: {
+                effort: effectiveReasoningEffort ?? utilityReasoningEffort,
+                exclude: true,
+              },
+            }
+          : {}),
       };
       return new ChatOpenAI({
         ...recapRetryOptions,
         apiKey: openrouterApiKey,
         model,
         temperature,
-        maxTokens,
+        maxTokens: options?.openRouterMaxTokens ?? maxTokens,
         modelKwargs,
         configuration: {
           baseURL: OPENROUTER_API_BASE_URL,
@@ -940,6 +1052,9 @@ export const llmService = {
             model,
             temperature,
             maxTokens,
+            ...(options?.captureRawProviderResponse && options.providerTransportCapture
+              ? { clientOptions: { fetch: createProviderEvidenceFetch(options.providerTransportCapture) } }
+              : {}),
           });
         case 'google':
           return new ChatGoogleGenerativeAI({
@@ -1046,19 +1161,38 @@ export const llmService = {
     options?: StructuredInvocationOptions,
     zodSchema?: ZodObject,
   ): Promise<string> => {
+    const attemptRecorder = getProviderAttemptRecorder();
+    let capture: ProviderTransportCapture | undefined;
     try {
       if (zodSchema) {
         return JSON.stringify(await invokeStructuredLlmCore(messages, aiModelInfo, userId, zodSchema, options));
       }
 
-      const requestMessages = prepareProviderMessages(messages, aiModelInfo);
+      const effectiveOptions = attachDocumentAttemptCapture({ ...options }, aiModelInfo, 'rag_preparation');
+      capture = effectiveOptions.providerTransportCapture;
+      const llmClient = await llmService.createLlmInstance(aiModelInfo, userId, effectiveOptions);
+      const resolvedRoute = resolvedRouteByInvocation.get(effectiveOptions);
+      const requestMessages = prepareProviderMessages(messages, {
+        ...aiModelInfo,
+        platform: resolvedRoute?.effectivePlatform ?? aiModelInfo.platform,
+        provider: resolvedRoute?.effectiveProvider ?? aiModelInfo.provider,
+      } as AiModelInfo);
       await llmService.validateTokenCount(requestMessages, aiModelInfo);
-
-      const llmClient = await llmService.createLlmInstance(aiModelInfo, userId, options);
       const langChainMessages = convertToLangChainMessages(requestMessages);
-      const responseMessage = await llmClient.invoke(langChainMessages, { signal: options?.signal });
+      await effectiveOptions.beforeProviderDispatch?.();
+      const invoke = () => llmClient.invoke(langChainMessages, { signal: options?.signal });
+      const responseMessage = effectiveOptions.providerTransportCapture
+        ? await withProviderTransportCapture(effectiveOptions.providerTransportCapture, invoke)
+        : await invoke();
+      const attemptId = requireCapturedAttempt(capture);
+      if (attemptRecorder && attemptId)
+        await recordProviderAttemptMetadata(attemptId, {
+          requestId: (responseMessage as any).response_metadata?.id ?? (responseMessage as any).id,
+          usage: (responseMessage as any).usage_metadata ?? (responseMessage as any).response_metadata?.tokenUsage,
+        });
       return convertMessageContentToString(responseMessage.content);
     } catch (error: any) {
+      if (attemptRecorder && capture?.attemptId) await recordProviderAttemptFailure(capture.attemptId, error);
       if (error instanceof StructuredOutputValidationError) {
         throw error;
       }
@@ -1104,7 +1238,7 @@ export const llmService = {
     aiModelInfo: AiModelInfo,
     userId: string,
     onRawDelta: (delta: string) => void,
-    options?: { signal?: AbortSignal },
+    options?: StructuredInvocationOptions,
     zodSchema?: ZodObject,
   ): Promise<string> => {
     try {
@@ -1114,10 +1248,15 @@ export const llmService = {
         );
       }
 
-      const requestMessages = prepareProviderMessages(messages, aiModelInfo);
+      const effectiveOptions: StructuredInvocationOptions = { ...options };
+      const llmClient = await llmService.createLlmInstance(aiModelInfo, userId, effectiveOptions);
+      const resolvedRoute = resolvedRouteByInvocation.get(effectiveOptions);
+      const requestMessages = prepareProviderMessages(messages, {
+        ...aiModelInfo,
+        platform: resolvedRoute?.effectivePlatform ?? aiModelInfo.platform,
+        provider: resolvedRoute?.effectiveProvider ?? aiModelInfo.provider,
+      } as AiModelInfo);
       await llmService.validateTokenCount(requestMessages, aiModelInfo);
-
-      const llmClient = await llmService.createLlmInstance(aiModelInfo, userId);
       const langChainMessages = convertToLangChainMessages(requestMessages);
       const responseStream = await llmClient.stream(langChainMessages, { signal: options?.signal });
 
@@ -1176,13 +1315,18 @@ export const llmService = {
   /**
    * Translates a proper noun using the default free chat model.
    */
-  translateProperNoun: async (koreanTerm: string, userId: string, utilityModelInfo?: AiModelInfo): Promise<string> => {
+  translateProperNoun: async (
+    koreanTerm: string,
+    userId: string,
+    utilityModelInfo?: AiModelInfo,
+    options?: StructuredInvocationOptions,
+  ): Promise<string> => {
     const aiModelInfo = utilityModelInfo ?? DEFAULT_EXTRACTION_MODEL;
     const prompt = buildTermTranslationPrompt(koreanTerm);
 
     // MODIFIED: 'invokeLlm'에 맞게 messages 배열을 생성하여 전달합니다.
     const messages: ChatCompletionMessageParam[] = [{ role: 'user', content: prompt }];
-    const translation = await llmService.invokeLlm(messages, aiModelInfo, userId);
+    const translation = await llmService.invokeLlm(messages, aiModelInfo, userId, options);
 
     flowLogger.info('llmService', 'translateProperNoun.complete', {
       userId,
@@ -1201,21 +1345,29 @@ export const llmService = {
     textToAnalyze: string,
     userId: string,
     utilityModelInfo?: AiModelInfo,
+    existingTermMap?: Map<string, string>,
+    options?: StructuredInvocationOptions,
   ): Promise<string[]> => {
     const aiModelInfo = utilityModelInfo ?? DEFAULT_EXTRACTION_MODEL;
-    const prompt = buildNerPrompt(textToAnalyze);
+    const prompt = buildNerPrompt(textToAnalyze, existingTermMap);
     const nerSchema = createNerSchema();
 
     // MODIFIED: 'invokeLlm'에 맞게 messages 배열을 생성하여 전달합니다.
     const messages: ChatCompletionMessageParam[] = [{ role: 'user', content: prompt }];
-    const nerResponse = await llmService.invokeStructuredLlm(messages, aiModelInfo, userId, nerSchema);
+    const nerResponse = await llmService.invokeStructuredLlm(messages, aiModelInfo, userId, nerSchema, options);
 
+    const seen = new Set([...(existingTermMap?.keys() ?? [])].map(normalizeKoreanTermKey));
+    const properNouns = nerResponse.properNouns.filter((term) => {
+      if (!isAutomaticSessionTermCandidate(term, textToAnalyze, seen)) return false;
+      seen.add(normalizeKoreanTermKey(term));
+      return true;
+    });
     flowLogger.info('llmService', 'extractProperNouns.complete', {
       userId,
       textLength: textToAnalyze.length,
-      properNounCount: nerResponse.properNouns.length,
+      properNounCount: properNouns.length,
     });
-    return nerResponse.properNouns;
+    return properNouns;
   },
 
   extractCharacterTerms: async (

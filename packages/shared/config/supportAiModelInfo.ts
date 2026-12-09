@@ -9,6 +9,8 @@ export const SELECTABLE_MODEL_INFO: Record<string, Record<string, string[]>> = {
       'anthropic/claude-sonnet-4.6',
     ],
     google: [
+      'google/gemini-4-carbon',
+      'google/gemini-4-hydrogen',
       'google/gemini-4-argon',
       'google/gemini-3.1-pro-preview',
       'google/gemini-3.5-flash',
@@ -39,6 +41,8 @@ export const SELECTABLE_MODEL_INFO: Record<string, Record<string, string[]>> = {
       'claude-haiku-4-5-20251001',
     ],
     google: [
+      'gemini-4-carbon',
+      'gemini-4-hydrogen',
       'gemini-4-argon',
       'gemini-2.5-pro',
       'gemini-3.1-pro-preview',
@@ -49,7 +53,7 @@ export const SELECTABLE_MODEL_INFO: Record<string, Record<string, string[]>> = {
   },
 } as const;
 
-export const DEFAULT_CHAT_MODEL = 'gpt-5.6-terra';
+export const DEFAULT_CHAT_MODEL = SELECTABLE_MODEL_INFO.openrouter!.google![0]!;
 
 /**
  * Stable unversioned semantic aliases for the four GPT tiers, and the versioned
@@ -169,6 +173,23 @@ const GEMINI_4_ARGON_LIMITS = {
   supportsTemperature: false,
 } as const;
 
+// Google documents 32,768 tokens per non-streaming Carbon hop and 65,536 per Hydrogen hop.
+// This app uses a single generateContent request (no long-decode continuation), so keep the
+// configured ceiling within the one-hop limit even though OpenRouter advertises continuation.
+const GEMINI_4_CARBON_LIMITS = {
+  contextWindow: 1_048_576,
+  maxOutputTokens: 32_768,
+  recommendedOutputTokens: 8_192,
+  supportsTemperature: false,
+} as const;
+
+const GEMINI_4_HYDROGEN_LIMITS = {
+  contextWindow: 1_048_576,
+  maxOutputTokens: 65_536,
+  recommendedOutputTokens: 8_192,
+  supportsTemperature: false,
+} as const;
+
 // xAI Grok 4.7 as served by OpenRouter: 256k context, 64k output, temperature accepted.
 const GROK_4_LIMITS = {
   contextWindow: 256_000,
@@ -206,6 +227,8 @@ export const MODEL_LIMITS_INFO: Record<
   'google/gemini-3.5-flash': GEMINI_3_LIMITS,
   'google/gemini-3.8-flash': GEMINI_3_LIMITS,
   'google/gemini-4-argon': GEMINI_4_ARGON_LIMITS,
+  'google/gemini-4-carbon': GEMINI_4_CARBON_LIMITS,
+  'google/gemini-4-hydrogen': GEMINI_4_HYDROGEN_LIMITS,
   'gemini-3.1-pro-preview': GEMINI_3_LIMITS,
   'gemini-2.5-pro': GEMINI_3_LIMITS,
   // Kept although dropped from the direct list, same reasoning as claude-sonnet-4-6.
@@ -214,6 +237,8 @@ export const MODEL_LIMITS_INFO: Record<
   'gemini-3.7-flash': GEMINI_3_LIMITS,
   'gemini-3.8-flash': GEMINI_3_LIMITS,
   'gemini-4-argon': GEMINI_4_ARGON_LIMITS,
+  'gemini-4-carbon': GEMINI_4_CARBON_LIMITS,
+  'gemini-4-hydrogen': GEMINI_4_HYDROGEN_LIMITS,
   'openai/gpt-5.6-sol': GPT_5_6_LIMITS,
   'openai/gpt-5.6-terra': GPT_5_6_LIMITS,
   'openai/gpt-5.6-luna': GPT_5_6_LIMITS,

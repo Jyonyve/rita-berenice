@@ -1,7 +1,8 @@
 import Session from 'supertokens-web-js/recipe/session/index.js';
 import axios, { AxiosInstance, AxiosRequestConfig } from 'axios';
-import { ApiError } from '@rita-berenice/shared/domain';
-import { RITA_CORRELATION_HEADER } from '@rita-berenice/shared/config';
+import { ApiError, API_KEY_TYPE_LABELS, type ApiKeyType } from '@rita-berenice/shared/domain';
+import { LANG_KEYS, RITA_CORRELATION_HEADER } from '@rita-berenice/shared/config';
+import { getLangAlertText, getLangText } from './translateUtils.js';
 import { toKebabCase } from '@rita-berenice/shared/util';
 import { newCorrelationId } from './streamTimingUtils.js';
 
@@ -61,7 +62,11 @@ export const installSessionInterceptors = (
         return Promise.resolve({ data: null });
       }
 
-      if (error?.response?.status === 401 && !originalRequest._retry) {
+      if (
+        error?.response?.status === 401 &&
+        error.response.data?.details?.code !== 'API_KEY_REJECTED' &&
+        !originalRequest._retry
+      ) {
         originalRequest._retry = true;
         if (await sessionClient.attemptRefreshingSession()) {
           return client(originalRequest);
@@ -69,7 +74,7 @@ export const installSessionInterceptors = (
 
         const failedToken = originalRequest._sessionAccessToken;
         if (!hasNotifiedSessionExpiry || notifiedExpiredToken !== failedToken) {
-          getToastHandler()?.('Your session has expired. Please log in again.', 'error');
+          getToastHandler()?.(getLangText(LANG_KEYS.SESSION_EXPIRED), 'error');
           hasNotifiedSessionExpiry = true;
           notifiedExpiredToken = failedToken;
         }
@@ -79,7 +84,7 @@ export const installSessionInterceptors = (
 
       const processedError = processApiError(error);
       if (!originalRequest._suppressToast) {
-        getToastHandler()?.(processedError.clientMessage || 'An unexpected error occurred.', 'error');
+        getToastHandler()?.(getClientErrorMessage(processedError, getLangText(LANG_KEYS.ERROR_OCCURRED)), 'error');
       }
       return Promise.reject(processedError);
     },
@@ -103,8 +108,54 @@ export function setupApiClient(addToast: ToastHandler) {
   initializeApiClient();
 }
 
-export const getClientErrorMessage = (error: unknown, fallback: string): string =>
-  error instanceof ApiError && error.clientMessage?.trim() ? error.clientMessage : fallback;
+// The standard server envelope historically used `message` for both public and
+// internal text. Only exact, reviewed public messages may be read from it.
+const knownPublicMessageKeys = [
+  LANG_KEYS.ERROR_DOCUMENT_NOT_AVAILABLE,
+  LANG_KEYS.ERROR_REQUIRED_FIELDS,
+  LANG_KEYS.ERROR_CHAT_CONTEXT,
+  LANG_KEYS.ERROR_PROFILE_ACCESS,
+  LANG_KEYS.ERROR_HISTORY_MALFORMED,
+  LANG_KEYS.ERROR_MEMORY_LENGTH,
+  LANG_KEYS.ERROR_CHAT_MALFORMED,
+  LANG_KEYS.ERROR_RECAP_MALFORMED,
+  LANG_KEYS.ERROR_RECAP_PROFILE,
+  LANG_KEYS.ERROR_BATCH_PROVIDER,
+  LANG_KEYS.ERROR_BATCH_MODEL,
+  LANG_KEYS.ERROR_MODEL_UNAVAILABLE,
+  LANG_KEYS.ERROR_MESSAGE_CHANGED,
+  LANG_KEYS.ERROR_TERM_REQUEST,
+  LANG_KEYS.ERROR_TERM_APPLY,
+  LANG_KEYS.ERROR_PLAN_CHANGED,
+  LANG_KEYS.ERROR_CHAT_ACCESS,
+  LANG_KEYS.ERROR_SELECT_PROFILE,
+  LANG_KEYS.ERROR_SELECT_PROFILE_CONTINUE,
+  LANG_KEYS.ERROR_CHAT_GENERATION,
+  LANG_KEYS.ERROR_CHAT_CONTINUATION,
+] as const;
+
+export const getClientErrorMessage = (error: unknown, fallback: string): string => {
+  if (!(error instanceof ApiError)) return fallback;
+  if (error.details?.code === 'API_KEY_MISSING' || error.details?.code === 'API_KEY_REJECTED') {
+    const keyType = error.details.keyType;
+    const provider =
+      typeof keyType === 'string' && Object.hasOwn(API_KEY_TYPE_LABELS, keyType)
+        ? API_KEY_TYPE_LABELS[keyType as ApiKeyType]
+        : undefined;
+    const message = getLangAlertText(
+      error.details.code === 'API_KEY_MISSING' ? LANG_KEYS.API_KEY_MISSING : LANG_KEYS.API_KEY_REJECTED,
+    );
+    return provider ? `${provider} ${message}` : message;
+  }
+  if (error.status === 503 && error.message === 'Network Error') return getLangText(LANG_KEYS.SERVER_UNAVAILABLE);
+  if (error.status === 413) return getLangText(LANG_KEYS.ERROR_REQUEST_TOO_LARGE);
+  const publicText = error.clientMessage ?? error.message;
+  const known = knownPublicMessageKeys.find((key) => getLangText(key, 'eng') === publicText);
+  if (known) return getLangText(known);
+  // An explicit clientMessage is the server's public-display contract. Never
+  // promote an arbitrary standard-envelope message or Error.message to it.
+  return error.clientMessage?.trim() ? error.clientMessage : fallback;
+};
 
 export const processApiError = (err: unknown): ApiError => {
   if (err instanceof ApiError) return err;
@@ -120,7 +171,9 @@ export const processApiError = (err: unknown): ApiError => {
     return new ApiError(
       statusCode,
       serverError.message || 'An error occurred on the server.',
-      serverError.clientMessage,
+      typeof serverError.clientMessage === 'string' && serverError.clientMessage.trim()
+        ? serverError.clientMessage
+        : undefined,
       serverError.details,
     );
   }
@@ -130,7 +183,7 @@ export const processApiError = (err: unknown): ApiError => {
     return new ApiError(503, 'Network Error', 'The server is currently unavailable.');
   }
   if (err instanceof Error) {
-    return new ApiError(500, err.message, 'An unexpected application error occurred.');
+    return new ApiError(500, err.message);
   }
 
   return new ApiError(500, 'An unknown error occurred.');
@@ -181,8 +234,14 @@ const openAuthenticatedStream = async (
     signal,
   });
 
-  if (response.status === 401 && canRetry && (await Session.attemptRefreshingSession())) {
-    return openAuthenticatedStream(url, body, signal, false, correlationId);
+  if (response.status === 401 && canRetry) {
+    const payload = await response
+      .clone()
+      .json()
+      .catch(() => ({}));
+    if (payload?.details?.code !== 'API_KEY_REJECTED' && (await Session.attemptRefreshingSession())) {
+      return openAuthenticatedStream(url, body, signal, false, correlationId);
+    }
   }
 
   if (!response.ok) {
@@ -191,6 +250,7 @@ const openAuthenticatedStream = async (
       response.status,
       errorBody.message || `Streaming request failed with status ${response.status}.`,
       errorBody.clientMessage,
+      errorBody.details,
     );
   }
   return { response, correlationId };

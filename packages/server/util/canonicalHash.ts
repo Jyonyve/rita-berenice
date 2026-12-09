@@ -25,20 +25,31 @@ export const hashRecapPredecessor = (recap: RecapInfo | undefined): string | und
   recap ? canonicalHash(recap) : undefined;
 
 export const hashRecapAssessmentSourceTurns = (turns: ChatTurn[]): string =>
+  canonicalHash(recapAssessmentSourceProjection(turns));
+
+export const recapAssessmentSourceProjection = (turns: ChatTurn[]): unknown[] =>
+  [...turns]
+    .sort((left, right) => left.sequence - right.sequence)
+    .map((turn) => ({
+      chatTurnId: turn.chatTurnId,
+      sessionId: turn.sessionId,
+      userId: turn.userId,
+      characterId: turn.characterId,
+      profileId: turn.profileId,
+      sequence: turn.sequence,
+      updatedAt: turn.updatedAt,
+      request: turn.request,
+      response: turn.response,
+      relationshipShiftList: turn.relationshipShiftList,
+      flagList: turn.flagList,
+    }));
+
+export const hashRecapAssessmentNarrativeSourceTurns = (turns: ChatTurn[]): string =>
   canonicalHash(
-    [...turns]
-      .sort((left, right) => left.sequence - right.sequence)
-      .map((turn) => ({
-        chatTurnId: turn.chatTurnId,
-        sessionId: turn.sessionId,
-        userId: turn.userId,
-        characterId: turn.characterId,
-        profileId: turn.profileId,
-        sequence: turn.sequence,
-        updatedAt: turn.updatedAt,
-        request: turn.request,
-        response: turn.response,
-        relationshipShiftList: turn.relationshipShiftList,
-        flagList: turn.flagList,
-      })),
+    recapAssessmentSourceProjection(turns).map((turn) => {
+      const value = turn as Record<string, unknown>;
+      const response = value.response as Record<string, unknown>;
+      const { tracker: _tracker, ...narrativeResponse } = response;
+      return { ...value, response: narrativeResponse };
+    }),
   );

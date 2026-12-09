@@ -28,7 +28,7 @@ export const EditCharacterPageLoader = () => {
     return <PageQueryState mode="loading" message={getLangText(LANG_KEYS.LOADING_CHARACTERS)} />;
   }
 
-  if (characterQuery.isError || !characterQuery.data) {
+  if (!characterQuery.data) {
     return (
       <PageQueryState
         mode="error"

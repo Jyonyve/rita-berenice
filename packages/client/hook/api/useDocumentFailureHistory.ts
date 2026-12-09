@@ -1,7 +1,7 @@
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import type { DocumentBatchFailureHistoryResponse } from '@rita-berenice/shared/domain';
+import type { DocumentBatchFailureHistoryResponse, DocumentBatchRecoveryResponse } from '@rita-berenice/shared/domain';
 import { MODULE_NAMES } from '@rita-berenice/shared/config';
-import { apiClient, genApiUrl } from '../../util/clientApiHelpers.js';
+import { apiClient, genApiUrl, type ApiRequestConfig } from '../../util/clientApiHelpers.js';
 
 export const useDocumentFailureHistory = (userId: string, sessionId: string, isOpen: boolean) => {
   const queryClient = useQueryClient();
@@ -32,9 +32,25 @@ export const useDocumentFailureHistory = (userId: string, sessionId: string, isO
       ]);
     },
   });
+  const recover = useMutation({
+    mutationFn: async ({
+      batchId,
+      itemId,
+      signal,
+    }: {
+      batchId: string;
+      itemId: string;
+      signal: AbortSignal;
+    }): Promise<DocumentBatchRecoveryResponse> => {
+      const url = genApiUrl(MODULE_NAMES.DOCUMENT, 'getRecoverableDocumentGenerationResult', [batchId, itemId]);
+      const config: ApiRequestConfig = { params: { sessionId }, signal, _suppressToast: true };
+      return (await apiClient.get<DocumentBatchRecoveryResponse>(url, config)).data;
+    },
+  });
   return {
     ...history,
     failures: history.data?.pages.flatMap((page) => page.failures) ?? [],
     acknowledge,
+    recover,
   };
 };

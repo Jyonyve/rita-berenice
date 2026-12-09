@@ -178,7 +178,7 @@ test('account name route scopes the lookup to the verified identity', async (con
 
 test('visible-character lookup rechecks visibility after a public character becomes private', async (context) => {
   let visibility: 'public' | 'private' = 'public';
-  context.mock.method(characterStore, 'getCharacter', async () => characterResponse(visibility));
+  context.mock.method(characterStore, 'getCharacterText', async () => characterResponse(visibility));
   await characterStore.getVisibleCharacter('character', 'viewer');
   visibility = 'private';
   await assert.rejects(characterStore.getVisibleCharacter('character', 'viewer'), isNotFound);
@@ -186,7 +186,7 @@ test('visible-character lookup rechecks visibility after a public character beco
 });
 
 test('session creation rejects another user private character before any write', async (context) => {
-  context.mock.method(characterStore, 'getCharacter', async () => characterResponse('private'));
+  context.mock.method(characterStore, 'getCharacterText', async () => characterResponse('private'));
   const create = context.mock.method(sessionStore, 'createSession', async () => {
     throw new Error('Unauthorized session write');
   });
@@ -202,7 +202,7 @@ for (const [visibility, owner] of [
   ['private', 'viewer'],
 ] as const) {
   test(`session creation allows ${visibility} character owned by ${owner}`, async (context) => {
-    context.mock.method(characterStore, 'getCharacter', async () => characterResponse(visibility, owner));
+    context.mock.method(characterStore, 'getCharacterText', async () => characterResponse(visibility, owner));
     const create = context.mock.method(sessionStore, 'createSession', async (userId: string, characterId: string) => {
       assert.equal(userId, 'viewer');
       assert.equal(characterId, 'character');
@@ -221,7 +221,7 @@ for (const [visibility, owner] of [
 for (const path of ['/receive-bot-response', '/receive-bot-response-stream', '/continue-temp-response-stream']) {
   test(`${path} rejects a private character before loading generation context`, async (context) => {
     context.mock.method(sessionStore, 'getSession', async () => ownedSession);
-    context.mock.method(characterStore, 'getCharacter', async () => characterResponse('private'));
+    context.mock.method(characterStore, 'getCharacterText', async () => characterResponse('private'));
     const unexpected = async (): Promise<never> => {
       throw new Error('Private character context must not be loaded');
     };
@@ -233,7 +233,13 @@ for (const path of ['/receive-bot-response', '/receive-bot-response-stream', '/c
     ];
     const body =
       path === '/continue-temp-response-stream'
-        ? { sessionId: 'session', sequence: 0, setNo: 0 }
+        ? {
+            sessionId: 'session',
+            sequence: 0,
+            setNo: 0,
+            continuationId: '00000000-0000-4000-8000-000000000001',
+            expectedUpdatedAt: '2026-01-01T00:00:00.000Z',
+          }
         : { sessionId: 'session', sequence: 0, entries: [{ type: 'dialogue', prompt: 'Hello' }], modelName: 'test' };
     await assert.rejects(invokeAuthenticatedRoute(orchestrationRoutes, path, body), isNotFound);
     for (const read of reads) assert.equal(read.mock.callCount(), 0);

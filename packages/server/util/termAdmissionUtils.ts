@@ -27,6 +27,54 @@ export const TERM_ADMISSION_LIMITS = {
  */
 const collapseWhitespace = (value: string): string => value.replace(/\s+/gu, ' ').trim();
 
+/** Stable comparison key for Korean terms, independent of Unicode composition and spacing. */
+export const normalizeKoreanTermKey = (value: string): string =>
+  collapseWhitespace((value ?? '').normalize('NFC')).replace(/\s/gu, '');
+
+/** Index applicable names once, keeping the character spelling for any equivalent session name. */
+export const indexCanonicalPromptTerms = <T extends { koreanTerm: string; englishTerm: string }>(
+  characterTerms: Iterable<T>,
+  sessionTerms: Iterable<T>,
+): Map<string, T> => {
+  const byKorean = new Map<string, T>();
+  for (const scope of [characterTerms, sessionTerms]) {
+    for (const term of scope) {
+      const key = normalizeKoreanTermKey(term.koreanTerm);
+      if (key && !byKorean.has(key)) byKorean.set(key, term);
+    }
+  }
+  return byKorean;
+};
+
+export const buildCanonicalPromptTermMap = (
+  characterTerms: Iterable<{ koreanTerm: string; englishTerm: string }>,
+  sessionTerms: Iterable<{ koreanTerm: string; englishTerm: string }>,
+): Map<string, string> =>
+  new Map(
+    [...indexCanonicalPromptTerms(characterTerms, sessionTerms).values()].map(({ koreanTerm, englishTerm }) => [
+      koreanTerm,
+      englishTerm,
+    ]),
+  );
+
+/** These common readings require explicit naming evidence before automatic session registration. */
+const ambiguousSessionNames = new Map([
+  ['천국', /["“‘]?천국["”’]?\s*(?:이라는|이라고 불리는|이라 불리는|이라 명명된)\s*(?:도시|왕국|마을|섬|행성|장소)/u],
+  ['도련님', /(?:이름|별명|코드명)\s*(?:은|이|:)\s*["“‘]?도련님(?=["”’.\s]|$)/u],
+]);
+
+export const isAutomaticSessionTermCandidate = (
+  value: string,
+  source: string | undefined,
+  registeredKeys?: ReadonlySet<string>,
+): boolean => {
+  const key = normalizeKoreanTermKey(value);
+  const namingEvidence = ambiguousSessionNames.get(key);
+  return Boolean(
+    key && !registeredKeys?.has(key) && (!namingEvidence || namingEvidence.test(source?.normalize('NFC') ?? '')),
+  );
+};
+
 export const containsHangul = (value: string): boolean => HANGUL.test(value);
 
 export type TermAdmissionOrigin = 'automatic' | 'manual';
@@ -53,6 +101,19 @@ export interface TermAdmissionCandidate {
   englishTerm: string;
 }
 
+export type KoreanTermCandidate = Pick<TermAdmissionCandidate, 'koreanTerm'> &
+  Partial<Pick<TermAdmissionCandidate, 'englishTerm'>>;
+
+export const validateKoreanTermStructure = (candidate: KoreanTermCandidate): TermAdmissionRejectionReason[] => {
+  const koreanTerm = collapseWhitespace(candidate.koreanTerm ?? '');
+  const reasons: TermAdmissionRejectionReason[] = [];
+  if (!koreanTerm) reasons.push('empty_korean_term');
+  if (koreanTerm.length > TERM_ADMISSION_LIMITS.koreanTerm) reasons.push('korean_term_too_long');
+  if (CONTROL_CHARACTERS.test(candidate.koreanTerm ?? '')) reasons.push('korean_term_has_control_characters');
+  if (koreanTerm && !containsHangul(koreanTerm)) reasons.push('korean_term_is_not_korean');
+  return reasons;
+};
+
 /**
  * Validation both origins share.
  *
@@ -60,19 +121,11 @@ export interface TermAdmissionCandidate {
  * is held to exactly this bar and nothing more.
  */
 export const validateTermStructure = (candidate: TermAdmissionCandidate): TermAdmissionRejectionReason[] => {
-  const koreanTerm = collapseWhitespace(candidate.koreanTerm ?? '');
   const englishTerm = collapseWhitespace(candidate.englishTerm ?? '');
-  const reasons: TermAdmissionRejectionReason[] = [];
-
-  if (!koreanTerm) reasons.push('empty_korean_term');
+  const reasons = validateKoreanTermStructure(candidate);
   if (!englishTerm) reasons.push('empty_english_term');
-  if (koreanTerm.length > TERM_ADMISSION_LIMITS.koreanTerm) reasons.push('korean_term_too_long');
   if (englishTerm.length > TERM_ADMISSION_LIMITS.englishTerm) reasons.push('english_term_too_long');
-  if (CONTROL_CHARACTERS.test(candidate.koreanTerm ?? '')) reasons.push('korean_term_has_control_characters');
   if (CONTROL_CHARACTERS.test(candidate.englishTerm ?? '')) reasons.push('english_term_has_control_characters');
-  // The Korean term column must contain Hangul, regardless of what a malformed value represents.
-  if (koreanTerm && !containsHangul(koreanTerm)) reasons.push('korean_term_is_not_korean');
-
   return reasons;
 };
 
@@ -81,12 +134,16 @@ export const validateTermStructure = (candidate: TermAdmissionCandidate): TermAd
  *
  * This check is based only on source text and does not assume a term is valid from its spelling.
  */
-export const isGroundedInSource = (candidate: TermAdmissionCandidate, sourceText: string | undefined): boolean => {
+export const isGroundedInSource = (candidate: KoreanTermCandidate, sourceText: string | undefined): boolean => {
   if (!sourceText) return false;
   const koreanTerm = collapseWhitespace(candidate.koreanTerm ?? '');
   if (!koreanTerm) return false;
   return collapseWhitespace(sourceText).includes(koreanTerm);
 };
+
+/** Cheap automatic-candidate checks that can run before requesting an English translation. */
+export const canTranslateAutomaticTerm = (koreanTerm: string, sourceText: string | undefined): boolean =>
+  validateKoreanTermStructure({ koreanTerm }).length === 0 && isGroundedInSource({ koreanTerm }, sourceText);
 
 /**
  * The admission decision for one candidate.

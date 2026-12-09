@@ -66,7 +66,7 @@ test('CSR bootstrap prefers the stored user language over the browser language',
   }
 });
 
-test('CSR bootstrap uses the Korean browser language when no preference is stored', () => {
+test('CSR bootstrap uses the supported browser language and falls back for other languages', () => {
   const globals = globalThis as Record<string, unknown>;
   const savedWindow = globals.window;
   const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
@@ -83,6 +83,13 @@ test('CSR bootstrap uses the Korean browser language when no preference is store
 
     Object.defineProperty(globalThis, 'navigator', {
       value: { language: 'en-US' },
+      configurable: true,
+      writable: true,
+    });
+    assert.equal(resolveInitialLanguageSync(), 'eng');
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { language: 'fr-CA' },
       configurable: true,
       writable: true,
     });

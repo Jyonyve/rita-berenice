@@ -2,13 +2,9 @@ import {
   formatCandidateState,
   hasPopulatedEnglishFields,
   JEV_MODEL_PIN,
-  JEV_RERANK_QUESTIONS,
   type CandidateEnglishFields,
   type JevResult,
 } from './jevRerankQuestions.js';
-
-export const MAX_CONCURRENCY = 20;
-export const MIN_CONCURRENCY = 1;
 
 export interface JevServiceConfig {
   apiKey: string;
@@ -62,58 +58,8 @@ export interface JevRerankCandidate extends CandidateEnglishFields {
   sourceId: string;
 }
 
-interface TypeSafeNoulAnswer {
-  type: 'noul';
-  noul: number;
-}
-
-interface TypeSafeAnswerMap {
-  same_specific_event: TypeSafeNoulAnswer;
-  contains_answer_evidence: TypeSafeNoulAnswer;
-  misleading_near_match: TypeSafeNoulAnswer;
-}
-
-interface TypeSafeResponse {
-  model: string;
-  answers: TypeSafeAnswerMap;
-  usage: { input_tokens: number; output_tokens: number };
-}
-
-const validateConcurrency = (concurrency: number): void => {
-  if (
-    !Number.isFinite(concurrency) ||
-    concurrency < MIN_CONCURRENCY ||
-    concurrency > MAX_CONCURRENCY ||
-    !Number.isInteger(concurrency)
-  ) {
-    throw new Error(
-      `concurrency must be a finite positive integer in [${MIN_CONCURRENCY}, ${MAX_CONCURRENCY}]; got: ${concurrency}`,
-    );
-  }
-};
-
 const isValidNoul = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
-
-const parseAndValidateResponse = (raw: unknown): TypeSafeResponse | null => {
-  if (raw === null || typeof raw !== 'object') return null;
-  const r = raw as Record<string, unknown>;
-  if (typeof r.model !== 'string') return null;
-  if (!r.answers || typeof r.answers !== 'object') return null;
-  const answers = r.answers as Record<string, unknown>;
-  const noulKeys = ['same_specific_event', 'contains_answer_evidence', 'misleading_near_match'] as const;
-  for (const k of noulKeys) {
-    const a = answers[k];
-    if (!a || typeof a !== 'object') return null;
-    const noul = (a as Record<string, unknown>).noul;
-    if (!isValidNoul(noul)) return null;
-  }
-  if (!r.usage || typeof r.usage !== 'object') return null;
-  const usage = r.usage as Record<string, unknown>;
-  if (typeof usage.input_tokens !== 'number' || !Number.isFinite(usage.input_tokens)) return null;
-  if (typeof usage.output_tokens !== 'number' || !Number.isFinite(usage.output_tokens)) return null;
-  return r as unknown as TypeSafeResponse;
-};
 
 const batchQuestionIds = (index: number) => ({
   same: `candidate_${index}_same_specific_event`,
@@ -190,148 +136,7 @@ export const createJevRerankService = (config: JevServiceConfig, fetch: JevHttpF
   const model = config.model ?? JEV_MODEL_PIN;
   const timeoutMs = config.timeoutMs ?? 30_000;
 
-  const scoreCandidates = async (
-    englishQuery: string,
-    candidates: JevRerankCandidate[],
-    concurrency: number,
-  ): Promise<{ results: JevRequestResult[]; stats: JevServiceStats }> => {
-    validateConcurrency(concurrency);
-
-    const stats: JevServiceStats = {
-      inputTokens: 0,
-      outputTokens: 0,
-      requestCount: 0,
-      successCount: 0,
-      totalLatencyMs: 0,
-      perRequestLatencyMs: [],
-      returnedModel: model,
-      missingEnglishMetadataCount: 0,
-      apiFailureCount: 0,
-    };
-
-    const results: JevRequestResult[] = [];
-    const chunks: JevRerankCandidate[][] = [];
-
-    for (let i = 0; i < candidates.length; i += concurrency) {
-      chunks.push(candidates.slice(i, i + concurrency));
-    }
-
-    for (const chunk of chunks) {
-      const chunkResults = await Promise.all(
-        chunk.map(async (candidate) => {
-          const startTime = Date.now();
-
-          if (!hasPopulatedEnglishFields(candidate)) {
-            stats.missingEnglishMetadataCount++;
-            return {
-              sourceId: candidate.sourceId,
-              same_specific_event: 0,
-              contains_answer_evidence: 0,
-              misleading_near_match: 0,
-              fallback: true,
-              fallbackReason: 'missing_english_metadata',
-            } satisfies JevRequestResult;
-          }
-
-          const state = {
-            query: englishQuery,
-            candidate: formatCandidateState(candidate),
-          };
-
-          let latencyMs = 0;
-          let controller: AbortController | undefined;
-          let timeoutId: ReturnType<typeof setTimeout> | undefined;
-
-          try {
-            controller = new AbortController();
-            timeoutId = setTimeout(() => controller!.abort(), timeoutMs);
-            stats.requestCount++;
-
-            const response = await fetch('https://api.typesafe.ai/v1/systemone', {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${apiKey}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({ state, questions: JEV_RERANK_QUESTIONS, model }),
-              signal: controller.signal,
-            });
-
-            clearTimeout(timeoutId!);
-            timeoutId = undefined;
-            latencyMs = Date.now() - startTime;
-
-            if (!response.ok) {
-              stats.apiFailureCount++;
-              stats.totalLatencyMs += latencyMs;
-              stats.perRequestLatencyMs.push(latencyMs);
-              return {
-                sourceId: candidate.sourceId,
-                same_specific_event: 0,
-                contains_answer_evidence: 0,
-                misleading_near_match: 0,
-                fallback: true,
-                fallbackReason: `api_error_${response.status}`,
-              };
-            }
-
-            const raw = await response.json();
-            const data = parseAndValidateResponse(raw);
-            if (!data) {
-              stats.apiFailureCount++;
-              stats.totalLatencyMs += latencyMs;
-              stats.perRequestLatencyMs.push(latencyMs);
-              return {
-                sourceId: candidate.sourceId,
-                same_specific_event: 0,
-                contains_answer_evidence: 0,
-                misleading_near_match: 0,
-                fallback: true,
-                fallbackReason: 'malformed_response',
-              };
-            }
-
-            stats.successCount++;
-            stats.inputTokens += data.usage.input_tokens ?? 0;
-            stats.outputTokens += data.usage.output_tokens ?? 0;
-            stats.totalLatencyMs += latencyMs;
-            stats.perRequestLatencyMs.push(latencyMs);
-            if (data.model) stats.returnedModel = data.model;
-
-            return {
-              sourceId: candidate.sourceId,
-              same_specific_event: data.answers.same_specific_event.noul,
-              contains_answer_evidence: data.answers.contains_answer_evidence.noul,
-              misleading_near_match: data.answers.misleading_near_match.noul,
-              fallback: false,
-            } satisfies JevRequestResult;
-          } catch (error) {
-            if (timeoutId !== undefined) clearTimeout(timeoutId);
-            if (controller !== undefined) {
-              controller.abort();
-            }
-            latencyMs = Date.now() - startTime;
-            stats.apiFailureCount++;
-            stats.totalLatencyMs += latencyMs;
-            stats.perRequestLatencyMs.push(latencyMs);
-            return {
-              sourceId: candidate.sourceId,
-              same_specific_event: 0,
-              contains_answer_evidence: 0,
-              misleading_near_match: 0,
-              fallback: true,
-              fallbackReason: error instanceof Error ? `network_error_${error.name}` : 'unknown_error',
-            };
-          }
-        }),
-      );
-      results.push(...chunkResults);
-    }
-
-    return { results, stats };
-  };
-
-  /** Batched scoring: one System One request carrying all candidates and 3N questions. Used by production RAG (via jevRerankIntegration) and offline evals. */
+  /** Batched scoring: one System One request carrying all candidates and 3N questions for production RAG. */
   const scoreCandidatesBatched = async (
     englishQuery: string,
     candidates: JevRerankCandidate[],
@@ -358,9 +163,11 @@ export const createJevRerankService = (config: JevServiceConfig, fetch: JevHttpF
       fallbackReason: reason,
     });
     if (!eligible.length) return { results: candidates.map((c) => fallback(c, 'missing_english_metadata')), stats };
+    let controller: AbortController | undefined;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+      controller = new AbortController();
+      timeoutId = setTimeout(() => controller!.abort(), timeoutMs);
       const response = await fetch('https://api.typesafe.ai/v1/systemone', {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
@@ -371,15 +178,21 @@ export const createJevRerankService = (config: JevServiceConfig, fetch: JevHttpF
         }),
         signal: controller.signal,
       });
-      clearTimeout(timeoutId);
-      const latency = Date.now() - startTime;
-      stats.totalLatencyMs = latency;
-      stats.perRequestLatencyMs = [latency];
       if (!response.ok) {
+        clearTimeout(timeoutId!);
+        timeoutId = undefined;
+        const latency = Date.now() - startTime;
+        stats.totalLatencyMs = latency;
+        stats.perRequestLatencyMs = [latency];
         stats.apiFailureCount = 1;
         return { results: candidates.map((c) => fallback(c, `api_error_${response.status}`)), stats };
       }
       const raw = (await response.json()) as Record<string, unknown>;
+      clearTimeout(timeoutId!);
+      timeoutId = undefined;
+      const latency = Date.now() - startTime;
+      stats.totalLatencyMs = latency;
+      stats.perRequestLatencyMs = [latency];
       const parsed = parseBatchAnswers(raw, eligible.length);
       const usage = raw.usage as Record<string, unknown> | undefined;
       stats.inputTokens = typeof usage?.input_tokens === 'number' ? usage.input_tokens : 0;
@@ -399,6 +212,8 @@ export const createJevRerankService = (config: JevServiceConfig, fetch: JevHttpF
         stats,
       };
     } catch (error) {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+      controller?.abort();
       const latency = Date.now() - startTime;
       stats.totalLatencyMs = latency;
       stats.perRequestLatencyMs = [latency];
@@ -412,7 +227,7 @@ export const createJevRerankService = (config: JevServiceConfig, fetch: JevHttpF
     }
   };
 
-  return { scoreCandidates, scoreCandidatesBatched, config: { model } };
+  return { scoreCandidatesBatched, config: { model } };
 };
 
 export type JevRerankService = ReturnType<typeof createJevRerankService>;

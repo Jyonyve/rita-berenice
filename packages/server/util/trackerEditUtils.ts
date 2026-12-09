@@ -1,5 +1,5 @@
 import { getTrackerPreset } from '@rita-berenice/shared/config';
-import { ApiError, ChatMessage, ChatTurn } from '@rita-berenice/shared/domain';
+import { ApiError, ChatMessage, ChatTurn, ConversationTracker, TempChatTurn } from '@rita-berenice/shared/domain';
 import { serializeChatEntries, validateTrackerValues } from '@rita-berenice/shared/util';
 
 export const hasUnchangedNarrativeEntries = (
@@ -32,5 +32,55 @@ export const preserveTrackerAfterEdit = (stored: ChatMessage, incoming: ChatMess
     ...tracker,
     status: 'complete',
     values: incoming.tracker.values,
+  };
+};
+
+/** Reconstruct only the unavailable reference from the uniquely matching historical candidate. */
+export const findHistoricalTrackerRepairReference = (
+  stored: ChatTurn,
+  temp: TempChatTurn | undefined,
+  activePresetId: string | undefined,
+): ConversationTracker | undefined => {
+  const generationId = stored.response.generationId;
+  if (
+    stored.response.tracker ||
+    !activePresetId ||
+    !generationId ||
+    !temp ||
+    temp.sessionId !== stored.sessionId ||
+    temp.userId !== stored.userId ||
+    temp.sequence !== stored.sequence
+  )
+    return undefined;
+
+  const matches = temp.chatTurnSets.filter(
+    (set) =>
+      set.response.generationId === generationId && set.response.continuationId === stored.response.continuationId,
+  );
+  if (matches.length !== 1) return undefined;
+
+  const candidate = matches[0]!.response.tracker;
+  const presetId = candidate?.preset?.id;
+  const presetVersion = candidate?.preset?.version;
+  if (
+    typeof presetId !== 'string' ||
+    !presetId ||
+    presetId !== activePresetId ||
+    typeof presetVersion !== 'string' ||
+    !presetVersion
+  )
+    return undefined;
+  const definition = getTrackerPreset(presetId, presetVersion);
+  if (!definition || definition.version !== presetVersion) return undefined;
+
+  return {
+    preset: { id: definition.id, name: definition.name, version: definition.version },
+    characterName: candidate.characterName,
+    userName: candidate.userName,
+    status: 'unavailable',
+    ...((candidate.status === 'complete' || candidate.status === 'unavailable') &&
+    validateTrackerValues(definition, candidate.values)
+      ? { values: candidate.values }
+      : {}),
   };
 };

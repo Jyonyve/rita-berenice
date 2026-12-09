@@ -5,7 +5,7 @@ export interface DocumentBatchRequest {
   itemId: string;
   messages: Array<{ role: 'system' | 'user'; content: string }>;
   schema: Record<string, unknown>;
-  temperature: number;
+  temperature?: number;
   maxTokens: number;
 }
 
@@ -32,6 +32,12 @@ export interface ProviderBatchClient {
 }
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+/** The hook must persist the request before calling send, and persist the response or error before returning. */
+export type BatchHttpAttempt = (
+  request: { method: string; path: string; url: string; headers: Record<string, string>; body: Uint8Array },
+  send: (signal?: AbortSignal) => Promise<Response>,
+) => Promise<Response>;
 
 const jsonHeaders = (apiKey: string) => ({ Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' });
 export class UnsupportedBatchModelError extends Error {
@@ -153,7 +159,7 @@ const checkModel = async (
   name: string,
 ): Promise<any> => {
   const response = await fetcher(url, { headers });
-  if (!response.ok) throw new Error(`${name} cannot access the selected model (${response.status}).`);
+  if (!response.ok) throw new ProviderHttpError(response.status, await response.text(), `${name} model preflight`);
   return response.json();
 };
 
@@ -161,9 +167,47 @@ const checkModel = async (
 export const createDocumentBatchProvider = (
   modelInfo: AiModelInfo,
   apiKey: string,
-  fetcher: FetchLike = fetch,
+  transport: FetchLike = fetch,
   now: () => Date = () => new Date(),
+  attempt: BatchHttpAttempt = (_request, send) => send(),
 ): ProviderBatchClient => {
+  const fetcher: FetchLike = async (input, init) => {
+    const request = new Request(input, init);
+    const bytes = new Uint8Array(await request.clone().arrayBuffer());
+    const url = new URL(request.url);
+    const allowedQuery = new Set([
+      'limit',
+      'created_after',
+      'created_before',
+      'after',
+      'before_id',
+      'pageSize',
+      'pageToken',
+      'alt',
+    ]);
+    if (url.username || url.password || [...url.searchParams.keys()].some((key) => !allowedQuery.has(key)))
+      throw new Error('Unsafe batch provider URL; refusing dispatch.');
+    const safeHeaders: Record<string, string> = {};
+    for (const name of ['content-type', 'anthropic-version']) {
+      const value = request.headers.get(name);
+      if (value) safeHeaders[name] = value;
+    }
+    let sent = false;
+    return attempt(
+      { method: request.method, path: url.pathname, url: request.url, headers: safeHeaders, body: bytes.slice() },
+      (signal) => {
+        if (sent) throw new Error('A batch HTTP attempt can only be sent once.');
+        sent = true;
+        return transport(request.url, {
+          ...init,
+          headers: init?.body instanceof FormData ? Object.fromEntries(request.headers) : init?.headers,
+          body: init?.body instanceof FormData ? bytes : init?.body,
+          redirect: 'manual',
+          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000),
+        });
+      },
+    );
+  };
   const { platform, provider, model } = modelInfo;
   if (platform === 'openrouter') {
     const base = 'https://openrouter.ai/api/v1';
@@ -187,7 +231,7 @@ export const createDocumentBatchProvider = (
             body: {
               model,
               messages: messagesToArray(request),
-              temperature: request.temperature,
+              ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
               max_tokens: request.maxTokens,
               ...(provider === 'google' && model === 'google/gemini-4-argon'
                 ? { provider: { order: ['google-vertex'], allow_fallbacks: false } }
@@ -369,7 +413,7 @@ export const createDocumentBatchProvider = (
               body: {
                 model,
                 messages: messagesToArray(request),
-                temperature: request.temperature,
+                ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
                 max_tokens: request.maxTokens,
                 response_format: {
                   type: 'json_schema',
@@ -477,7 +521,7 @@ export const createDocumentBatchProvider = (
                   params: {
                     model,
                     max_tokens: request.maxTokens,
-                    temperature: request.temperature,
+                    ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
                     system: system?.content ?? '',
                     messages: messages.map(({ role, content }) => ({ role, content })),
                     tools: [
@@ -576,7 +620,7 @@ export const createDocumentBatchProvider = (
                           contents: messages.map(({ content }) => ({ role: 'user', parts: [{ text: content }] })),
                           systemInstruction: { parts: [{ text: system?.content ?? '' }] },
                           generationConfig: {
-                            temperature: request.temperature,
+                            ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
                             maxOutputTokens: request.maxTokens,
                             responseMimeType: 'application/json',
                             responseSchema: request.schema,
@@ -693,11 +737,19 @@ export const normalizeDocumentBatchResults = (
         (entry.error ? JSON.stringify(entry.error) : undefined) ??
         (response && response.status_code >= 400 ? JSON.stringify(response.body) : undefined);
       text = response?.body?.choices?.[0]?.message?.content;
+      if (response?.body?.choices?.[0]?.finish_reason === 'length') {
+        error = 'Provider output was truncated at the output token limit (finish_reason=length).';
+        failureKind = 'provider_terminal';
+      }
     } else if (provider === 'openai') {
       const response = entry.response;
       error =
         entry.error?.message ?? (response && response.status_code >= 400 ? JSON.stringify(response.body) : undefined);
       text = response?.body?.choices?.[0]?.message?.content;
+      if (response?.body?.choices?.[0]?.finish_reason === 'length') {
+        error = 'Provider output was truncated at the output token limit (finish_reason=length).';
+        failureKind = 'provider_terminal';
+      }
     } else if (provider === 'anthropic') {
       const result = entry.result ?? {};
       error = result.type === 'succeeded' ? undefined : JSON.stringify(result.error ?? result);
@@ -714,6 +766,10 @@ export const normalizeDocumentBatchResults = (
       error = entry.parse_error ?? entry.error?.message ?? response?.error?.message;
       if (entry.parse_error) failureKind = 'invalid_output';
       else text = response?.candidates?.[0]?.content?.parts?.map((part: any) => part.text ?? '').join('');
+      if (response?.candidates?.[0]?.finishReason === 'MAX_TOKENS') {
+        error = 'Provider output was truncated at the output token limit (finishReason=MAX_TOKENS).';
+        failureKind = 'provider_terminal';
+      }
     } else {
       const result = entry.result ?? entry.response;
       error = entry.error?.message ?? result?.error?.message;

@@ -1,6 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useToast } from '../../provider/ToastProvider.jsx';
-import { getLangAlertText } from '../../util/translateUtils.js';
+import { getLangAlertText, getLangText } from '../../util/translateUtils.js';
 import { LoreResponse } from '@rita-berenice/shared/api';
 import { MODULE_NAMES, LANG_KEYS } from '@rita-berenice/shared/config';
 import { LoreInfo } from '@rita-berenice/shared/domain';
@@ -28,7 +28,9 @@ export const useLoreApi = () => {
     },
     onSuccess: (data, variables) => {
       addToast(
-        getLangAlertText(variables.sessionId ? LANG_KEYS.MEMORY_SAVED_SUCCESS : LANG_KEYS.LORE_SAVED_SUCCESS),
+        variables.sessionId
+          ? getLangText(LANG_KEYS.MEMORY_SAVED_SUCCESS)
+          : getLangAlertText(LANG_KEYS.LORE_SAVED_SUCCESS),
         'success',
       );
 

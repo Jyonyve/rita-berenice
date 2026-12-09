@@ -64,7 +64,7 @@ export function CredentialSection({ userId, configuredKeyTypes }: CredentialSect
                     value={field.value ?? ''}
                     fullWidth
                     size="small"
-                    label={`${config.label} API Key`}
+                    label={`${config.label} ${getLangText(LANG_KEYS.I18N_API_KEY)}`}
                     placeholder={config.placeholder}
                     type={showKeys[config.key] ? 'text' : 'password'}
                     disabled={isSubmitting}

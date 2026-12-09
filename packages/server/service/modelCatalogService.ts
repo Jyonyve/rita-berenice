@@ -33,6 +33,8 @@ type CatalogLane =
   | 'anthropic-haiku'
   | 'google-pro'
   | 'google-flash'
+  | 'google-gemini-4-carbon'
+  | 'google-gemini-4-hydrogen'
   | 'openai-sol'
   | 'openai-terra'
   | 'xai-grok';
@@ -53,6 +55,12 @@ const classifyModel = (modelId: string): { provider: ModelCatalogEntry['provider
   }
   if (/^anthropic\/claude-haiku-\d+(?:\.\d+)?$/.test(modelId)) {
     return { provider: 'anthropic', lane: 'anthropic-haiku' };
+  }
+  if (modelId === 'google/gemini-4-carbon') {
+    return { provider: 'google', lane: 'google-gemini-4-carbon' };
+  }
+  if (modelId === 'google/gemini-4-hydrogen') {
+    return { provider: 'google', lane: 'google-gemini-4-hydrogen' };
   }
   if (/^google\/gemini-4-argon$/.test(modelId) || /^google\/gemini-\d+(?:\.\d+)?-pro(?:-preview)?$/.test(modelId)) {
     return { provider: 'google', lane: 'google-pro' };
@@ -79,6 +87,8 @@ const laneLimits: Record<CatalogLane, number> = {
   'anthropic-haiku': 1,
   'google-pro': 1,
   'google-flash': 1,
+  'google-gemini-4-carbon': 1,
+  'google-gemini-4-hydrogen': 1,
   'openai-sol': 1,
   'openai-terra': 1,
   'xai-grok': 1,

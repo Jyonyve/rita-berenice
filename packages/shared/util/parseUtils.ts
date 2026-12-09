@@ -68,6 +68,16 @@ export const parseSessionId = (
   sessionId: string,
 ): { charName: string; variant: string; uuid: string; characterId: string } => {
   const parts = sessionId.split('_');
+  // New generated character IDs use an eight-character nanoid variant. Read the session nanoid
+  // and that known variant from the right so underscore-containing names remain intact.
+  if (parts.length >= 4 && /^[0-9A-Za-z]{8}$/.test(parts.at(-1) ?? '') && /^[0-9A-Za-z]{8}$/.test(parts.at(-2) ?? '')) {
+    const characterId = parts.slice(0, -1).join('_');
+    const charName = parts.slice(0, -2).join('_');
+    const variant = parts.at(-2)!;
+    return { charName, variant, uuid: parts.at(-1)!, characterId };
+  }
+
+  // Legacy sessions keep the historical three-token prefix; do not reinterpret stored IDs.
   if (parts.length < 3) {
     throw new Error(`Invalid session ID format: ${sessionId}`);
   }
@@ -120,6 +130,19 @@ export const parseMessageId = (
  */
 export const parseProfileId = (profileId: string): { sessionId: string; userId: string } => {
   const parts = profileId.split('_');
+  for (let boundary = 4; boundary < parts.length - 1; boundary += 1) {
+    if (!/^[0-9A-Za-z]{8}$/.test(parts[boundary - 2] ?? '') || !/^[0-9A-Za-z]{8}$/.test(parts[boundary - 1] ?? '')) {
+      continue;
+    }
+    const sessionId = parts.slice(0, boundary).join('_');
+    try {
+      parseSessionId(sessionId);
+      const userId = parts.slice(boundary).join('_');
+      if (userId) return { sessionId, userId };
+    } catch {
+      // Continue until a complete session prefix is found; legacy IDs use the fixed prefix below.
+    }
+  }
   if (parts.length < 4) {
     throw new Error(
       `Invalid profile ID format: Expected at least 4 parts, but got ${parts.length} for ID "${profileId}"`,

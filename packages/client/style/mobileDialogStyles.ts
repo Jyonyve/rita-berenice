@@ -1,8 +1,8 @@
 import type { SxProps, Theme } from '@mui/material';
 
 /** Keeps portalled MUI dialogs inside Safari's keyboard-reduced visual viewport. */
-export const mobileVisualViewportDialogSx: SxProps<Theme> = (theme) => ({
-  [theme.breakpoints.down('md')]: {
+export const mobileVisualViewportDialogSx = ((theme: Theme) => ({
+  [`${theme.breakpoints.down('md')}, (pointer: coarse)`]: {
     top: 'calc(var(--visual-viewport-offset-top, 0px) + env(safe-area-inset-top))',
     bottom: 'auto',
     height: 'calc(var(--visual-viewport-height, 100dvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom))',
@@ -14,4 +14,4 @@ export const mobileVisualViewportDialogSx: SxProps<Theme> = (theme) => ({
       margin: 1.5,
     },
   },
-});
+})) satisfies (theme: Theme) => SxProps<Theme>;

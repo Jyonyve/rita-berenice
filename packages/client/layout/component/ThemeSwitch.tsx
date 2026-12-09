@@ -4,11 +4,12 @@ import { useColorMode } from '../../provider/index.js';
 import { FC } from 'react';
 import { Switch } from '@mui/material';
 import { silver } from '../../style/colors.js';
+import { LANG_KEYS } from '@rita-berenice/shared/config';
+import { getLangText } from '../../util/translateUtils.js';
 
 export const ThemeSwitch: FC = () => {
   const { mode, toggleMode } = useColorMode();
   const isDark = mode === 'dark';
-  const nextMode = isDark ? 'Light' : 'Dark';
 
   return (
     <Switch
@@ -16,7 +17,7 @@ export const ThemeSwitch: FC = () => {
       onChange={toggleMode}
       role="switch"
       aria-checked={isDark}
-      aria-label={`Switch to ${nextMode} mode`}
+      aria-label={getLangText(isDark ? LANG_KEYS.THEME_SWITCH_TO_LIGHT : LANG_KEYS.THEME_SWITCH_TO_DARK)}
       color="default"
       size="medium"
       sx={(theme) => ({

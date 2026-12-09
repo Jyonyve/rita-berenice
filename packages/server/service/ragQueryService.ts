@@ -10,6 +10,11 @@ import { buildRetrievalQueryTexts } from '../util/ragKeywordUtils.js';
 import { DEFAULT_EXTRACTION_MODEL, AiModelInfo } from '@rita-berenice/shared/domain';
 import type { TtftTimer } from '../util/ttftTimingUtils.js';
 
+const throwIfAborted = (signal?: AbortSignal): void => {
+  if (!signal?.aborted) return;
+  throw signal.reason ?? Object.assign(new Error('Query transformation was aborted.'), { name: 'AbortError' });
+};
+
 // The service output interface, returning query texts and structured filter criteria.
 export interface TransformedQuery {
   queryTexts: string[];
@@ -36,6 +41,7 @@ export const ragQueryService = {
     // inspection and no cross-provider fallback happen here.
     utilityModelInfo: AiModelInfo = DEFAULT_EXTRACTION_MODEL,
     timing?: TtftTimer,
+    signal?: AbortSignal,
   ): Promise<TransformedQuery> {
     try {
       const termRes = await termStore.getTermsForSession(sessionId);
@@ -49,8 +55,10 @@ export const ragQueryService = {
         termCount: termGuidanceMap.size,
       });
 
-      const [translatedUserInput, extractedData] = await Promise.allSettled([
-        ragQueryService._translateToEnglish(userInput, termGuidanceMap, userId, utilityModelInfo),
+      throwIfAborted(signal);
+      const translateCall = (): Promise<string> =>
+        ragQueryService._translateToEnglish(userInput, termGuidanceMap, userId, utilityModelInfo, signal);
+      const extractCall = (): Promise<FilterCriteria> =>
         ragQueryService._extractAndTranslateData(
           userInput, // Raw Korean for better term mapping
           termGuidanceMap,
@@ -58,8 +66,28 @@ export const ragQueryService = {
           userId,
           userName,
           charName,
-        ),
-      ]);
+          signal,
+        );
+      let translatedUserInput: PromiseSettledResult<string>;
+      let extractedData: PromiseSettledResult<FilterCriteria>;
+      if (signal) {
+        throwIfAborted(signal);
+        try {
+          translatedUserInput = { status: 'fulfilled', value: await translateCall() };
+        } catch (reason) {
+          if (signal.aborted || (reason instanceof Error && reason.name === 'AbortError')) throw reason;
+          translatedUserInput = { status: 'rejected', reason };
+        }
+        throwIfAborted(signal);
+        try {
+          extractedData = { status: 'fulfilled', value: await extractCall() };
+        } catch (reason) {
+          if (signal.aborted || (reason instanceof Error && reason.name === 'AbortError')) throw reason;
+          extractedData = { status: 'rejected', reason };
+        }
+      } else {
+        [translatedUserInput, extractedData] = await Promise.allSettled([translateCall(), extractCall()]);
+      }
 
       // Handle translation result
       const finalTranslation = translatedUserInput.status === 'fulfilled' ? translatedUserInput.value : userInput; // Fallback to original
@@ -94,6 +122,7 @@ export const ragQueryService = {
         inputLength: userInput.length,
         error: error instanceof Error ? error.message : String(error),
       });
+      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
       return { queryTexts: [userInput], translatedQuery: userInput, termAliases: [] };
     }
   },
@@ -109,7 +138,9 @@ export const ragQueryService = {
     userId: string,
     userName: string,
     charName: string,
+    signal?: AbortSignal,
   ): Promise<FilterCriteria> {
+    throwIfAborted(signal);
     const prompt = buildFilterCriteriaPrompt(userInput, termGuidanceMap, userName, charName);
     const messages = [buildChatCompletion('user', prompt)];
 
@@ -117,6 +148,7 @@ export const ragQueryService = {
     // adapter omits the override on providers that cannot transmit effort.
     return llmService.invokeStructuredLlm(messages, modelInfo, userId, FilterCriteriaSchema, {
       utilityReasoning: true,
+      ...(signal ? { signal } : {}),
     });
   },
 
@@ -141,13 +173,22 @@ export const ragQueryService = {
     termGuidanceMap: Map<string, string>,
     userId: string,
     utilityModelInfo: AiModelInfo = DEFAULT_EXTRACTION_MODEL,
+    signal?: AbortSignal,
   ): Promise<string> {
+    throwIfAborted(signal);
     // First, apply known term mappings
     let processedText = koreanText;
-    termGuidanceMap.forEach((english, korean) => {
-      const regex = new RegExp(korean, 'g');
-      processedText = processedText.replace(regex, english);
-    });
+    const replacements = [...termGuidanceMap.entries()]
+      .filter(([korean]) => korean.length > 0)
+      .sort(([left], [right]) => right.length - left.length);
+    if (replacements.length) {
+      const escapedTerms = replacements.map(([korean]) => korean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+      const literalTermPattern = new RegExp(escapedTerms.join('|'), 'gu');
+      const replacementsByTerm = new Map(replacements);
+      // A function replacement keeps `$` sequences literal and this single pass prevents translated
+      // output from being rewritten by a later, shorter Korean alias.
+      processedText = processedText.replace(literalTermPattern, (matchedTerm) => replacementsByTerm.get(matchedTerm)!);
+    }
 
     // Use LLM for comprehensive translation
     const translationPrompt = `Translate the following Korean text to English, focusing on preserving semantic meaning and emotional nuance. Pay special attention to relationship terms, emotions, and cultural concepts:
@@ -159,13 +200,16 @@ Provide only the English translation:`;
     const messages = [buildChatCompletion('user', translationPrompt)];
 
     try {
+      throwIfAborted(signal);
       const translatedText = await llmService.invokeLlm(messages, utilityModelInfo, userId, {
         utilityReasoning: true,
+        ...(signal ? { signal } : {}),
       });
 
       // **FIXED: Return plain text, not JSON.parse**
       return translatedText.trim() || processedText;
     } catch (error) {
+      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
       flowLogger.warn('ragQueryService', 'translateToEnglish.failed', {
         userId,
         inputLength: koreanText.length,

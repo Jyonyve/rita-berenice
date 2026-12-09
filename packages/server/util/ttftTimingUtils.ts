@@ -119,27 +119,15 @@ export const createTtftTimer = (correlationId?: string): TtftTimer => {
 const CORRELATION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
 /**
- * Builds the timing-only harness payload from a timer summary.
- *
- * Pure and side-effect-free so the sanitization contract is unit-testable: phase events
- * carry names, durations, and counts (`Record<string, number | boolean>`) only, so the
- * result is JSON-serializable without prompts, responses, keys, or secrets by construction.
- */
-export const buildTimingOnlyPhaseExtras = (
-  summary: TtftSummary,
-): {
-  phaseOrigin: 'recall-start';
-  phases: TtftPhaseEvent[];
-} => ({
-  phaseOrigin: 'recall-start',
-  phases: summary.phases.map((phase) => ({ ...phase })),
-});
-
-/**
  * Prefer the client-supplied correlation ID so server and browser stages join on one
  * key; otherwise mint one. Rejects anything that is not a short token, so header
  * content can never become log content beyond the ID itself.
  */
+export const buildTimingOnlyPhaseExtras = (summary: TtftSummary) => ({
+  phaseOrigin: 'recall-start' as const,
+  phases: summary.phases.map((phase) => ({ ...phase })),
+});
+
 export const resolveCorrelationId = (incoming: unknown): string => {
   if (typeof incoming === 'string' && CORRELATION_ID_PATTERN.test(incoming)) return incoming;
   return randomUUID();

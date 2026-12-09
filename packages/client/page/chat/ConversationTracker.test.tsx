@@ -6,9 +6,9 @@ import { renderTrackerTemplate } from '@rita-berenice/shared/util';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { buildTrackerSrcDoc, ConversationTrackerDisplay, getTrackerDefinition } from './ConversationTracker.js';
 
-test('tracker picker catalog contains the nine trusted presets and bilingual labels', () => {
-  assert.equal(TRACKER_PRESETS.length, 9);
-  assert.equal(new Set(TRACKER_PRESETS.map(({ id }) => id)).size, 9);
+test('tracker picker catalog contains the two generic presets and bilingual labels', () => {
+  assert.equal(TRACKER_PRESETS.length, 2);
+  assert.equal(new Set(TRACKER_PRESETS.map(({ id }) => id)).size, 2);
   assert.ok(langConstants[LANG_KEYS.TRACKER_PRESET][DEFAULT_LANG === 'kor' ? 'kor' : 'eng']);
   assert.ok(langConstants[LANG_KEYS.TRACKER_PRESET_NONE].kor);
   assert.ok(langConstants[LANG_KEYS.TRACKER_PRESET_NONE].eng);
@@ -47,25 +47,6 @@ test('tracker HTML is isolated, responsive, and has one disclosure for native an
   const authored = buildTrackerSrcDoc('<details><summary>State</summary><p>Body</p></details>', 'Tracker');
   assert.equal((authored.match(/<details\b/g) ?? []).length, 1);
   assert.doesNotMatch(authored, /<script\b/i);
-  const preset = TRACKER_PRESETS.find(({ id }) => !id.endsWith('-legacy'));
-  assert.ok(preset);
-  const values = Object.fromEntries(
-    preset.fields.map(({ key, presentation }) => [key, presentation === 'percent' ? '50' : 'ok']),
-  );
-  const markup = renderToStaticMarkup(
-    <ConversationTrackerDisplay
-      tracker={{
-        preset: { id: preset.id, name: preset.name, version: preset.version },
-        characterName: 'Rita',
-        userName: 'Alex',
-        status: 'complete',
-        values,
-      }}
-    />,
-  );
-  assert.match(markup, /sandbox="allow-same-origin"/);
-  assert.doesNotMatch(markup, /sandbox="[^"]*allow-scripts/);
-  assert.match(markup, /srcdoc=/i);
 });
 
 test('all trusted presets retain one initially closed disclosure without nesting complete documents', () => {
@@ -131,25 +112,7 @@ test('the two legacy presets render native SafeRichText disclosures with separat
   }
 });
 
-test('the seven authored presets remain sandboxed iframe documents', () => {
-  for (const preset of TRACKER_PRESETS.filter(({ id }) => !id.endsWith('-legacy'))) {
-    const values = Object.fromEntries(
-      preset.fields.map(({ key, presentation }) => [key, presentation === 'percent' ? '50' : 'value']),
-    );
-    const markup = renderToStaticMarkup(
-      <ConversationTrackerDisplay
-        tracker={{
-          preset: { id: preset.id, name: preset.name, version: preset.version },
-          characterName: 'Rita',
-          userName: 'Alex',
-          status: 'complete',
-          values,
-        }}
-      />,
-    );
-
-    assert.equal((markup.match(/<iframe\b/gi) ?? []).length, 1, preset.id);
-    assert.match(markup, /sandbox="allow-same-origin"/, preset.id);
-    assert.doesNotMatch(markup, /sandbox="[^"]*allow-scripts/i, preset.id);
-  }
+test('missing persisted preset renders unavailable without throwing', () => {
+  const markup = renderToStaticMarkup(<ConversationTrackerDisplay tracker={{ status: 'unavailable' } as never} />);
+  assert.match(markup, /상태판 값을 사용할 수 없습니다\./);
 });

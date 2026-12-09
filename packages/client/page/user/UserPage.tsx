@@ -92,6 +92,7 @@ export const UserPage: FC<{
 
   const [isEditing, setIsEditing] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
+  const submitInFlight = useRef(false);
 
   // Avatar states similar to CharacterForm's image states
   const [uploadedAvatar, setUploadedAvatar] = useState<UploadedImage>();
@@ -192,7 +193,7 @@ export const UserPage: FC<{
     };
     reader.onerror = (error) => {
       console.error('FileReader error:', error);
-      addToast('Error reading image file', 'error');
+      addToast(getLangText(LANG_KEYS.I18N_IMAGE_READ_ERROR), 'error');
     };
     reader.readAsDataURL(file);
 
@@ -219,10 +220,10 @@ export const UserPage: FC<{
       setCropModalOpen(false);
       setModalImageUrl('');
 
-      addToast('Avatar ready for upload', 'success', 1500);
+      addToast(getLangText(LANG_KEYS.I18N_AVATAR_READY), 'success', 1500);
     } catch (error) {
       console.error('Error processing cropped image:', error);
-      addToast('Failed to process image', 'error');
+      addToast(getLangText(LANG_KEYS.I18N_IMAGE_PROCESS_ERROR), 'error');
     }
   };
 
@@ -248,6 +249,8 @@ export const UserPage: FC<{
 
   // Submit handler (similar to CharacterForm's onSubmit)
   const onSubmit = async (formData: UserUdo) => {
+    if (submitInFlight.current) return;
+    submitInFlight.current = true;
     try {
       setIsUploading(true);
       console.log('📤 Starting submit with avatar:', {
@@ -277,15 +280,17 @@ export const UserPage: FC<{
 
       await storeUser({ ...userInfo, ...updateData });
       console.log('✅ User data saved');
+      addToast(`${getLangText(LANG_KEYS.USER_INFO)} · ${getLangText(LANG_KEYS.SAVE_SUCCESS)}`, 'success');
 
       // Step 3: Clean up and close edit mode
       setIsEditing(false);
       setUploadedAvatar(undefined);
     } catch (error) {
       console.error('❌ Submit error:', error);
-      const message = getClientErrorMessage(error, 'An error occurred while updating the profile.');
+      const message = getClientErrorMessage(error, getLangText(LANG_KEYS.I18N_USER_SAVE_FAILED));
       addToast(message, 'error');
     } finally {
+      submitInFlight.current = false;
       setIsUploading(false);
     }
   };
@@ -392,7 +397,7 @@ export const UserPage: FC<{
                     {isEditing && !isUploading && (
                       <IconButton
                         component="label"
-                        aria-label="Change avatar image"
+                        aria-label={getLangText(LANG_KEYS.I18N_CHANGE_AVATAR)}
                         sx={{
                           position: 'absolute',
                           bottom: 0,
@@ -423,14 +428,18 @@ export const UserPage: FC<{
                         <Controller
                           name="showName"
                           control={control}
-                          rules={{ required: 'Display name is required' }}
+                          rules={{ required: getLangText(LANG_KEYS.SHOW_NAME_REQUIRED) }}
                           render={({ field }) => (
                             <TextField
                               {...field}
                               label={getLangText(LANG_KEYS.SHOWNAME)}
                               variant="standard"
                               error={!!errors.showName}
-                              helperText={errors.showName?.message}
+                              helperText={
+                                errors.showName?.type === 'required'
+                                  ? getLangText(LANG_KEYS.SHOW_NAME_REQUIRED)
+                                  : errors.showName?.message
+                              }
                               fullWidth
                               disabled={isUploading}
                             />
@@ -500,7 +509,9 @@ export const UserPage: FC<{
                           )}
                         />
                       ) : (
-                        <Typography variant="body1">{userInfo.title || 'N/A'}</Typography>
+                        <Typography variant="body1">
+                          {userInfo.title || getLangText(LANG_KEYS.USER_NOT_PROVIDED)}
+                        </Typography>
                       )}
                     </Box>
                   </Box>
@@ -532,7 +543,9 @@ export const UserPage: FC<{
                           )}
                         />
                       ) : (
-                        <Typography variant="body1">{userInfo.contact || 'N/A'}</Typography>
+                        <Typography variant="body1">
+                          {userInfo.contact || getLangText(LANG_KEYS.USER_NOT_PROVIDED)}
+                        </Typography>
                       )}
                     </Box>
                   </Box>
@@ -573,7 +586,11 @@ export const UserPage: FC<{
                           <IconButton
                             size="small"
                             onClick={() => setSessionsExpanded(!sessionsExpanded)}
-                            aria-label={sessionsExpanded ? 'Collapse sessions' : 'Expand sessions'}
+                            aria-label={
+                              sessionsExpanded
+                                ? getLangText(LANG_KEYS.I18N_COLLAPSE_SESSIONS)
+                                : getLangText(LANG_KEYS.I18N_EXPAND_SESSIONS)
+                            }
                             aria-expanded={sessionsExpanded}
                             sx={{ color: 'text.secondary' }}
                           >
@@ -595,7 +612,7 @@ export const UserPage: FC<{
                           >
                             <ListItemButton onClick={() => handleGoSession(session.sessionId)}>
                               <ListItemText
-                                primary={session.title || 'Untitled Session'}
+                                primary={session.title || getLangText(LANG_KEYS.UNTITLED_SESSION)}
                                 secondary={formatRelativeDate(session.updatedAt)}
                                 slotProps={{ primary: { variant: 'body2' }, secondary: { variant: 'caption' } }}
                               />
@@ -627,7 +644,11 @@ export const UserPage: FC<{
                           <IconButton
                             size="small"
                             onClick={() => setApiKeysExpanded(!apiKeysExpanded)}
-                            aria-label={apiKeysExpanded ? 'Collapse API keys' : 'Expand API keys'}
+                            aria-label={
+                              apiKeysExpanded
+                                ? getLangText(LANG_KEYS.I18N_COLLAPSE_API_KEYS)
+                                : getLangText(LANG_KEYS.I18N_EXPAND_API_KEYS)
+                            }
                             aria-expanded={apiKeysExpanded}
                             sx={{ color: 'text.secondary' }}
                           >

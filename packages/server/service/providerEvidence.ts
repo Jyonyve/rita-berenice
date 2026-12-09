@@ -33,6 +33,8 @@ const generation = z
     effectivePlatform: z.string().min(1),
     effectiveProvider: z.string().min(1),
     effectiveModel: z.string().min(1),
+    reasoningPolicy: z.literal('original-fresh-chain-gemini-low-v1').optional(),
+    outputBudgetPolicy: z.literal('original-fresh-chain-gemini-medium-16384-v1').optional(),
     generatedAt: z.string().datetime({ offset: true }),
     orchestrationId: z.string().min(1),
     requestId: z.string().min(1),
@@ -163,6 +165,7 @@ export const providerEvidenceRecordSchema = z.discriminatedUnion('type', [
       callId: z.string().min(1),
       attemptId: z.string().min(1),
       attemptIndex: z.number().int().positive(),
+      requestId: z.string().min(1).optional(),
       httpStatus: z.number().int().min(100).max(599),
       responseContentType: z.string().optional(),
       rawProviderResponse: z.string(),
@@ -189,10 +192,196 @@ export interface ProviderTransportCapture {
   rawRequestBody?: string;
   status?: number;
   contentType?: string;
+  providerRequestId?: string;
   rawBody?: string;
   rawBodyBase64?: string;
   complete?: boolean;
+  persistRequest?: (capture: ProviderTransportCapture) => Promise<void>;
+  persistResponse?: (capture: ProviderTransportCapture) => Promise<void>;
 }
+
+export interface ProviderAttemptRecorder {
+  startAttempt: (request: unknown) => Promise<string>;
+  saveTransportRequest: (attemptId: string, capture: ProviderTransportCapture) => Promise<void>;
+  saveTransportResponse: (attemptId: string, capture: ProviderTransportCapture) => Promise<void>;
+  saveMetadata: (attemptId: string, metadata: unknown) => Promise<void>;
+  saveFailure: (attemptId: string, error: unknown) => Promise<void>;
+}
+
+type ProviderAttemptContext = {
+  recorder: ProviderAttemptRecorder;
+  failed: boolean;
+  tail: Promise<void>;
+  callTail: Promise<void>;
+};
+const providerAttemptContext = new AsyncLocalStorage<ProviderAttemptContext>();
+
+export const withProviderAttemptRecorder = <T>(
+  recorder: ProviderAttemptRecorder,
+  operation: () => Promise<T>,
+): Promise<T> => {
+  installProviderFetchCapture();
+  return providerAttemptContext.run(
+    { recorder, failed: false, tail: Promise.resolve(), callTail: Promise.resolve() },
+    operation,
+  );
+};
+
+export const getProviderAttemptRecorder = (): ProviderAttemptRecorder | undefined =>
+  providerAttemptContext.getStore()?.recorder;
+
+export const assertProviderAttemptRecorderHealthy = (): void => {
+  if (providerAttemptContext.getStore()?.failed)
+    throw new ProviderEvidencePersistenceError(
+      'A prior provider evidence write failed; further provider calls are blocked.',
+    );
+};
+
+export const blockProviderAttemptRecorder = (): void => {
+  const context = providerAttemptContext.getStore();
+  if (context) context.failed = true;
+};
+
+/** A concurrent recall branch may have completed a different request in the same run. */
+export const requireCapturedAttempt = (capture?: ProviderTransportCapture): string | undefined => {
+  if (!getProviderAttemptRecorder()) return undefined;
+  assertProviderAttemptRecorderHealthy();
+  if (capture?.complete && capture.attemptId) return capture.attemptId;
+  blockProviderAttemptRecorder();
+  throw new ProviderEvidencePersistenceError('Provider SDK completed without a recorded transport status.');
+};
+
+const persistAttemptRecord = async <T>(operation: () => Promise<T>): Promise<T> => {
+  const context = providerAttemptContext.getStore();
+  if (!context) return operation();
+  assertProviderAttemptRecorderHealthy();
+  const previous = context.tail;
+  let release!: () => void;
+  context.tail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    assertProviderAttemptRecorderHealthy();
+    return await operation();
+  } catch (error) {
+    context.failed = true;
+    throw error;
+  } finally {
+    release();
+  }
+};
+
+export const serializeProviderAttempt = async <T>(operation: () => Promise<T>): Promise<T> => {
+  const context = providerAttemptContext.getStore();
+  if (!context) return operation();
+  assertProviderAttemptRecorderHealthy();
+  const previous = context.callTail;
+  let release!: () => void;
+  context.callTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    assertProviderAttemptRecorderHealthy();
+    return await operation();
+  } catch (error) {
+    throw error;
+  } finally {
+    release();
+  }
+};
+
+export const recordProviderAttemptStart = (request: unknown): Promise<string> =>
+  persistAttemptRecord(async () => {
+    const context = providerAttemptContext.getStore();
+    if (!context) throw new Error('No document-generation provider recorder is active.');
+    void request;
+    return context.recorder.startAttempt({ status: 'started' });
+  });
+
+export const recordProviderAttemptRequest = (attemptId: string, capture: ProviderTransportCapture): Promise<void> =>
+  persistAttemptRecord(async () => {
+    const context = providerAttemptContext.getStore();
+    if (!context) throw new Error('No document-generation provider recorder is active.');
+    await context.recorder.saveTransportRequest(
+      attemptId,
+      capture.attemptCount === undefined ? {} : { attemptCount: capture.attemptCount },
+    );
+  });
+
+export const recordProviderAttemptResponse = (attemptId: string, capture: ProviderTransportCapture): Promise<void> =>
+  persistAttemptRecord(async () => {
+    const context = providerAttemptContext.getStore();
+    if (!context) throw new Error('No document-generation provider recorder is active.');
+    await context.recorder.saveTransportResponse(attemptId, { status: capture.status, complete: capture.complete });
+  });
+
+export const recordProviderAttemptMetadata = (attemptId: string, metadata: unknown): Promise<void> =>
+  persistAttemptRecord(async () => {
+    const context = providerAttemptContext.getStore();
+    if (!context) throw new Error('No document-generation provider recorder is active.');
+    void metadata;
+    await context.recorder.saveMetadata(attemptId, { status: 'completed' });
+  });
+
+export const recordProviderAttemptFailure = (attemptId: string, error: unknown): Promise<void> =>
+  (async () => {
+    const context = providerAttemptContext.getStore();
+    if (!context) throw new Error('No document-generation provider recorder is active.');
+    try {
+      void error;
+      await context.recorder.saveFailure(attemptId, { status: 'failed' });
+    } catch (writeError) {
+      context.failed = true;
+      throw writeError;
+    }
+  })();
+
+const providerTransportContext = new AsyncLocalStorage<ProviderTransportCapture>();
+let baseGlobalFetch: typeof fetch = globalThis.fetch.bind(globalThis);
+let installedCaptureFetch: typeof fetch | undefined;
+
+const installProviderFetchCapture = () => {
+  if (installedCaptureFetch && globalThis.fetch === installedCaptureFetch) return;
+  baseGlobalFetch = globalThis.fetch.bind(globalThis);
+  installedCaptureFetch = (input, init) => {
+    const capture = providerTransportContext.getStore();
+    const attemptRecorder = providerAttemptContext.getStore();
+    if (!attemptRecorder || (capture?.persistRequest && capture.persistResponse))
+      return capture
+        ? createProviderEvidenceFetch(capture, baseGlobalFetch)(input, init)
+        : baseGlobalFetch(input, init);
+    assertProviderAttemptRecorderHealthy();
+    const attemptCapture: ProviderTransportCapture = {
+      ...(capture ?? {}),
+      persistRequest: async (request) => {
+        const attemptId = await recordProviderAttemptStart({
+          url: request.requestUrl,
+          method: request.requestMethod,
+          contentType: request.requestContentType,
+        });
+        request.attemptId = attemptId;
+        await recordProviderAttemptRequest(attemptId, request);
+      },
+      persistResponse: async (response) => {
+        const attemptId = response.attemptId;
+        if (!attemptId) throw new ProviderEvidencePersistenceError('Provider attempt lost its durable request id.');
+        await recordProviderAttemptResponse(attemptId, response);
+      },
+    };
+    return createProviderEvidenceFetch(attemptCapture, baseGlobalFetch)(input, init);
+  };
+  globalThis.fetch = installedCaptureFetch;
+};
+
+export const withProviderTransportCapture = <T>(
+  capture: ProviderTransportCapture,
+  operation: () => Promise<T>,
+): Promise<T> => {
+  installProviderFetchCapture();
+  return providerTransportContext.run(capture, operation);
+};
 
 export interface ReviewedProviderRetryAudit {
   attemptId: string;
@@ -306,7 +495,11 @@ export interface ProviderEvidenceContext {
   /** Invoked immediately before each recorded provider dispatch. Throws fail closed. */
   beforeProviderAttempt?: () => Promise<Record<string, unknown> | void>;
   onRequest?: (record: Record<string, unknown>) => Promise<void>;
+  /** Runs after the exact input evidence is durable but before the adapter may dispatch. */
+  onRequestPersisted?: (record: Record<string, unknown>, callId: string) => Promise<void>;
   onResponse?: (record: Record<string, unknown>) => Promise<void>;
+  /** Runs after the output evidence is durable; failure blocks all later calls in this context. */
+  onResponsePersisted?: (record: Record<string, unknown>, callId: string) => Promise<void>;
   onRouteResolved?: (record: Record<string, unknown>) => Promise<void>;
   /** One exact provider retry, only for a persisted request whose cancellation is externally reviewed. */
   reviewedRetry?: ReviewedProviderRetryAudit;
@@ -548,6 +741,7 @@ export const recordProviderRequest = async (
       purpose: evidence.purpose,
       timestamp: new Date().toISOString(),
     });
+    await evidence.onRequestPersisted?.(recordedInput, callId);
   } catch (error) {
     evidence.failed = true;
     throw error;
@@ -580,6 +774,7 @@ export const recordProviderTransportResponse = async (record: {
   callId: string;
   attemptId: string;
   attemptIndex: number;
+  requestId?: string;
   httpStatus: number;
   responseContentType?: string;
   rawProviderResponse: string;
@@ -616,15 +811,29 @@ export const recordProviderResponse = async (
     evidence.failed = true;
     throw error;
   }
-  await write({
-    schemaVersion: 1,
-    type: 'response',
-    callId,
-    output: recordedOutput,
-    runId: evidence.runId,
-    purpose: evidence.purpose,
-    timestamp: new Date().toISOString(),
-  });
+  try {
+    await write({
+      schemaVersion: 1,
+      type: 'response',
+      callId,
+      output: recordedOutput,
+      runId: evidence.runId,
+      purpose: evidence.purpose,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    evidence.failed = true;
+    throw new ProviderEvidencePersistenceError('Provider raw response persistence failed for ' + evidence.runId, error);
+  }
+  try {
+    await evidence.onResponsePersisted?.(recordedOutput, callId);
+  } catch (error) {
+    evidence.failed = true;
+    throw new ProviderEvidencePersistenceError(
+      'Provider response follow-up persistence failed for ' + evidence.runId,
+      error,
+    );
+  }
 };
 
 type ProviderRequestInput = string | URL | Request;
@@ -635,7 +844,8 @@ const providerRequestUrl = (input: ProviderRequestInput): string => {
   url.username = '';
   url.password = '';
   url.hash = '';
-  for (const key of url.searchParams.keys()) if (SENSITIVE_KEY.test(key)) url.searchParams.set(key, '[redacted]');
+  for (const key of url.searchParams.keys())
+    if (SENSITIVE_KEY.test(key) || /^(?:key|.*token|.*signature)$/iu.test(key)) url.searchParams.set(key, '[redacted]');
   return url.toString();
 };
 
@@ -651,12 +861,71 @@ const providerRequestBody = async (input: ProviderRequestInput, init?: RequestIn
   return input instanceof Request ? input.clone().text() : '';
 };
 
+const persistResponseBody = async (
+  response: Response,
+  capture: ProviderTransportCapture,
+  transportAttemptId: string,
+) => {
+  const reader = response.body?.getReader();
+  const chunks: Uint8Array[] = [];
+  let complete = true;
+  let readError: unknown;
+  if (reader) {
+    try {
+      while (true) {
+        const result = await reader.read();
+        if (result.done) break;
+        chunks.push(result.value);
+      }
+    } catch (error) {
+      complete = false;
+      readError = error;
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  const byteLength = chunks.reduce((length, chunk) => length + chunk.byteLength, 0);
+  const rawBytes = new Uint8Array(byteLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    rawBytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  capture.rawBody = new TextDecoder().decode(rawBytes);
+  capture.rawBodyBase64 = Buffer.from(rawBytes).toString('base64');
+  capture.complete = complete;
+  if (getProviderEvidence() && capture.callId) {
+    await recordProviderTransportResponse({
+      callId: capture.callId,
+      attemptId: transportAttemptId,
+      attemptIndex: capture.attemptIndex!,
+      httpStatus: response.status,
+      ...(capture.contentType ? { responseContentType: capture.contentType } : {}),
+      rawProviderResponse: capture.rawBody,
+      rawProviderResponseBase64: capture.rawBodyBase64,
+      complete,
+      ...(!complete ? { captureError: 'response_body_read_failed' } : {}),
+    });
+  }
+  await capture.persistResponse?.(capture);
+  if (!complete)
+    throw new ProviderEvidencePersistenceError(
+      'Provider response capture was incomplete; partial bytes were saved and further provider calls are blocked.',
+      readError,
+    );
+  return rawBytes;
+};
+
 /** Capture and durably append the exact HTTP request before sending it to the provider. */
-export const createProviderEvidenceFetch =
-  (capture: ProviderTransportCapture): typeof fetch =>
-  async (input, init) => {
+export const createProviderEvidenceFetch = (
+  capture: ProviderTransportCapture,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): typeof fetch => {
+  const transportFetch = fetchImpl === installedCaptureFetch ? baseGlobalFetch : fetchImpl;
+  return async (input, init) => {
     const evidence = context.getStore();
     try {
+      assertProviderAttemptRecorderHealthy();
       const requestUrl = providerRequestUrl(input);
       const requestMethod = init?.method ?? (input instanceof Request ? input.method : 'GET');
       const requestHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
@@ -677,7 +946,7 @@ export const createProviderEvidenceFetch =
       const attemptId = `${capture.callId ?? 'unmatched'}:${attemptIndex}`;
       capture.attemptCount = attemptIndex;
       capture.attemptIndex = attemptIndex;
-      capture.attemptId = attemptId;
+      capture.attemptId = getProviderAttemptRecorder() ? undefined : attemptId;
       if (evidence) {
         if (!capture.callId)
           throw new ProviderEvidencePersistenceError(
@@ -693,55 +962,14 @@ export const createProviderEvidenceFetch =
           rawRequestBody,
         });
       }
-      const response = await globalThis.fetch(input, init);
+      await capture.persistRequest?.(capture);
+      assertProviderAttemptRecorderHealthy();
+      const response = await transportFetch(input, init);
       capture.status = response.status;
       capture.contentType = response.headers.get('content-type') ?? undefined;
-      const reader = response.body?.getReader();
-      const chunks: Uint8Array[] = [];
-      let complete = true;
-      let readError: unknown;
-      if (reader) {
-        try {
-          while (true) {
-            const result = await reader.read();
-            if (result.done) break;
-            chunks.push(result.value);
-          }
-        } catch (error) {
-          complete = false;
-          readError = error;
-        } finally {
-          reader.releaseLock();
-        }
-      }
-      const byteLength = chunks.reduce((length, chunk) => length + chunk.byteLength, 0);
-      const rawBytes = new Uint8Array(byteLength);
-      let offset = 0;
-      for (const chunk of chunks) {
-        rawBytes.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      capture.rawBody = new TextDecoder().decode(rawBytes);
-      capture.rawBodyBase64 = Buffer.from(rawBytes).toString('base64');
-      capture.complete = complete;
-      if (evidence && capture.callId) {
-        await recordProviderTransportResponse({
-          callId: capture.callId,
-          attemptId,
-          attemptIndex,
-          httpStatus: capture.status,
-          ...(capture.contentType ? { responseContentType: capture.contentType } : {}),
-          rawProviderResponse: capture.rawBody,
-          rawProviderResponseBase64: capture.rawBodyBase64,
-          complete,
-          ...(!complete ? { captureError: 'response_body_read_failed' } : {}),
-        });
-      }
-      if (!complete)
-        throw new ProviderEvidencePersistenceError(
-          'Provider response capture was incomplete; partial bytes were saved and further provider calls are blocked.',
-          readError,
-        );
+      capture.providerRequestId =
+        response.headers.get('x-request-id') ?? response.headers.get('request-id') ?? undefined;
+      const rawBytes = await persistResponseBody(response, capture, attemptId);
       const responseBody = [204, 205, 304].includes(response.status) || rawBytes.byteLength === 0 ? null : rawBytes;
       return new Response(responseBody, {
         status: response.status,
@@ -750,9 +978,68 @@ export const createProviderEvidenceFetch =
       });
     } catch (error) {
       if (evidence) evidence.failed = true;
+      const attemptContext = providerAttemptContext.getStore();
+      if (attemptContext && !attemptContext.failed && capture.attemptId) {
+        try {
+          await attemptContext.recorder.saveFailure(capture.attemptId, { status: 'failed' });
+        } catch {
+          attemptContext.failed = true;
+        }
+      }
+      if (error instanceof ProviderEvidencePersistenceError) blockProviderAttemptRecorder();
       throw error;
     }
   };
+};
+
+/** Wrap auxiliary RAG HTTP providers with the request's durable attempt ledger when active. */
+export const createDocumentProviderAttemptFetch = (fetchImpl: typeof fetch, provider: string): typeof fetch => {
+  if (!getProviderAttemptRecorder()) return fetchImpl;
+  const capture: ProviderTransportCapture = {
+    persistRequest: async (request) => {
+      const attemptId = await recordProviderAttemptStart({
+        providerPurpose: 'rag_preparation',
+        provider,
+        url: request.requestUrl,
+        method: request.requestMethod,
+        contentType: request.requestContentType,
+      });
+      request.attemptId = attemptId;
+      await recordProviderAttemptRequest(attemptId, request);
+    },
+    persistResponse: async (response) => {
+      if (!response.attemptId)
+        throw new ProviderEvidencePersistenceError('RAG provider response has no durable request id.');
+      await recordProviderAttemptResponse(response.attemptId, response);
+    },
+  };
+  const evidenceFetch = createProviderEvidenceFetch(capture, fetchImpl);
+  return async (input, init) => {
+    const response = await evidenceFetch(input, init);
+    const originalJson = response.json.bind(response);
+    Object.defineProperty(response, 'json', {
+      configurable: true,
+      value: async () => {
+        try {
+          const parsed = await originalJson();
+          if (capture.attemptId) {
+            const value = parsed as { id?: unknown; usage?: unknown; model?: unknown };
+            await recordProviderAttemptMetadata(capture.attemptId, {
+              requestId: value?.id,
+              returnedModel: value?.model,
+              usage: value?.usage,
+            });
+          }
+          return parsed;
+        } catch (error) {
+          if (capture.attemptId) await recordProviderAttemptFailure(capture.attemptId, error);
+          throw error;
+        }
+      },
+    });
+    return response;
+  };
+};
 
 /** Metadata attached to the response record after the transport wrapper has captured it. */
 export const providerTransportOutput = (capture: ProviderTransportCapture) =>

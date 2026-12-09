@@ -98,12 +98,30 @@ export const getRerollRequestContext = (
 ): ChatMessage | undefined => editedRequest ?? (memo.trim() ? savedRequest : undefined);
 
 /** A replay can return a turn that has since gained another candidate; select its own result. */
-export const getGeneratedCandidateIndex = (sets: ChatMessageSet[], generationId?: string): number => {
+export const getGeneratedCandidateIndex = (
+  sets: ChatMessageSet[],
+  generationId?: string,
+  fallbackIndex = sets.length - 1,
+): number => {
   if (generationId) {
     const replayedIndex = sets.findIndex((set) => set.response.generationId === generationId);
     if (replayedIndex >= 0) return replayedIndex;
   }
-  return sets.length - 1;
+  return fallbackIndex;
+};
+
+/** Preserve the selected candidate by stable setNo when a same-session temporary turn is reloaded. */
+export const getRefreshedCandidateIndex = (
+  previousTurn: { sessionId: string; sequence: number; chatTurnSets: ChatMessageSet[] } | undefined,
+  previousIndex: number,
+  nextTurn: { sessionId: string; sequence: number; chatTurnSets: ChatMessageSet[] },
+): number => {
+  if (previousTurn?.sessionId === nextTurn.sessionId && previousTurn.sequence === nextTurn.sequence) {
+    const selectedSetNo = previousTurn.chatTurnSets[previousIndex]?.setNo;
+    const preservedIndex = nextTurn.chatTurnSets.findIndex((set) => set.setNo === selectedSetNo);
+    if (preservedIndex >= 0) return preservedIndex;
+  }
+  return nextTurn.chatTurnSets.length - 1;
 };
 
 /** The memo is request metadata for one generation, not another chat entry. */

@@ -40,6 +40,7 @@ import {
 } from '@rita-berenice/shared/domain';
 import { METADATA_TYPES } from '@rita-berenice/shared/config';
 
+import { buildCanonicalPromptTermMap } from '../../util/termAdmissionUtils.js';
 import { canonicalJson } from '../../util/canonicalHash.js';
 import {
   buildCanonicalTermIndex,
@@ -359,6 +360,7 @@ export type TermChangeMutation =
   | {
       kind: 'chat_turn_update';
       group: 'chat_turn_derived' | 'chat_turn_authoritative_text';
+      additionalGroups?: TermChangeGroup[];
       chatTurnId: string;
       expectedUpdatedAt: string;
       data: Record<string, unknown>;
@@ -367,6 +369,7 @@ export type TermChangeMutation =
   | {
       kind: 'recap_update';
       group: 'recap_content' | 'recap_flags' | 'recap_authoritative_summary';
+      additionalGroups?: TermChangeGroup[];
       recapId: string;
       expectedUpdatedAt: string;
       data: Record<string, unknown>;
@@ -630,6 +633,77 @@ const groupMutations = <K extends TermChangeMutation['kind']>(
 ): Extract<TermChangeMutation, { kind: K }>[] =>
   mutations.filter((mutation): mutation is Extract<TermChangeMutation, { kind: K }> => mutation.kind === kind);
 
+export const termChangeMutationGroups = (mutation: TermChangeMutation): TermChangeGroup[] => [
+  mutationGroupFor(mutation),
+  ...(mutation.kind === 'chat_turn_update' || mutation.kind === 'recap_update'
+    ? (mutation.additionalGroups ?? [])
+    : []),
+];
+
+const mutationGroupFor = (mutation: TermChangeMutation): TermChangeGroup =>
+  mutation.kind === 'term_row_delete' ? 'term_rows' : mutation.group;
+
+const mutationHasGroup = (mutation: TermChangeMutation, group: TermChangeGroup): boolean =>
+  termChangeMutationGroups(mutation).includes(group);
+
+const mergeChangedFields = (
+  current: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+  changes: FieldChange[],
+): Record<string, unknown> => {
+  const merged = JSON.parse(JSON.stringify(current)) as Record<string, unknown>;
+  for (const change of changes) {
+    const indexed = /^(.*)\[(\d+)\]$/.exec(change.field);
+    const path = indexed?.[1] ?? change.field;
+    let value: unknown = incoming;
+    for (const part of path.split('.')) {
+      if (value === null || typeof value !== 'object') {
+        value = undefined;
+        break;
+      }
+      value = (value as Record<string, unknown>)[part];
+    }
+    if (indexed && Array.isArray(value)) value = value;
+    writePath(merged, path, value);
+  }
+  return merged;
+};
+
+const coalesceRowUpdates = (mutations: TermChangeMutation[]): TermChangeMutation[] => {
+  const result: TermChangeMutation[] = [];
+  const seen = new Map<string, number>();
+  for (const mutation of mutations) {
+    if (mutation.kind !== 'chat_turn_update' && mutation.kind !== 'recap_update') {
+      result.push(mutation);
+      continue;
+    }
+    const key = `${mutation.kind}:${mutation.kind === 'chat_turn_update' ? mutation.chatTurnId : mutation.recapId}`;
+    const priorIndex = seen.get(key);
+    if (priorIndex === undefined) {
+      seen.set(key, result.length);
+      result.push(mutation);
+      continue;
+    }
+    const prior = result[priorIndex]!;
+    if (prior.kind !== mutation.kind || prior.expectedUpdatedAt !== mutation.expectedUpdatedAt) {
+      // Same-row mutations are expected to come from one snapshot; retaining separate conflicting CAS
+      // mutations is unsafe, so fail closed if a future planner violates that invariant.
+      throw new Error(`Conflicting term-change versions for ${key}`);
+    }
+    const groups = Array.from(new Set([...termChangeMutationGroups(prior), ...termChangeMutationGroups(mutation)]));
+    const primaryGroup = mutationGroupFor(prior);
+    const additionalGroups = groups.filter((group) => group !== primaryGroup);
+    const combinedData = mergeChangedFields(prior.data, mutation.data, mutation.changes);
+    result[priorIndex] = {
+      ...prior,
+      data: combinedData,
+      changes: [...prior.changes, ...mutation.changes],
+      ...(additionalGroups.length ? { additionalGroups } : { additionalGroups: undefined }),
+    } as TermChangeMutation;
+  }
+  return result;
+};
+
 const planIdentity = (mutations: TermChangeMutation[]): unknown =>
   mutations
     .map((mutation) => {
@@ -795,6 +869,13 @@ const planTermRowMutations = (
   const targets = [request.koreanTerm, ...(request.operation === 'merge' ? [request.duplicateKoreanTerm!] : [])];
   for (const row of snapshot.termRows) {
     if (row.characterId !== request.characterId) continue;
+    if (!targets.includes(row.koreanTerm)) continue;
+    // Session scope exclusion applies before merge-specific duplicate deletion as well as ordinary
+    // correction. A duplicate row outside the reviewed scope is explicitly retained.
+    if (row.termType === METADATA_TYPES.SESSION && !request.includeSessionScopes) {
+      scopes.push({ ...rowShape(row), action: 'keep' });
+      continue;
+    }
     if (request.operation === 'merge' && row.koreanTerm === request.duplicateKoreanTerm) {
       scopes.push({ ...rowShape(row), action: 'delete' });
       mutations.push({
@@ -803,11 +884,6 @@ const planTermRowMutations = (
         termId: row.termId,
         expectedUpdatedAt: row.updatedAt,
       });
-      continue;
-    }
-    if (!targets.includes(row.koreanTerm)) continue;
-    if (row.termType === METADATA_TYPES.SESSION && !request.includeSessionScopes) {
-      scopes.push({ ...rowShape(row), action: 'keep' });
       continue;
     }
     if (request.operation === 'delete') {
@@ -981,6 +1057,13 @@ export const planTermChange = (snapshot: TermChangeSnapshot, request: TermChange
   const termPlan = planTermRowMutations(snapshot, request, toEnglishTerm);
   mutations.push(...termPlan.mutations);
   groupFor('term_rows').updateCount = termPlan.mutations.length;
+  const excludedSessionIds = new Set(
+    request.includeSessionScopes
+      ? []
+      : termPlan.scopes
+          .filter((scope) => scope.type === METADATA_TYPES.SESSION && scope.action === 'keep')
+          .map((scope) => scope.scopeId),
+  );
 
   if (request.operation === 'delete') {
     // A delete has no canonical replacement, so there is nothing to propagate. Occurrences of the
@@ -1118,6 +1201,7 @@ export const planTermChange = (snapshot: TermChangeSnapshot, request: TermChange
   // 2. Chat turn derived fields.
   for (const turn of snapshot.chatTurns) {
     if (turn.characterId !== request.characterId) continue;
+    if (excludedSessionIds.has(turn.sessionId)) continue;
     const result = applySpecs(turn.data, CHAT_TURN_DERIVED_FIELDS, replacers);
     if (result.changes.length === 0) continue;
     mutations.push({
@@ -1135,6 +1219,7 @@ export const planTermChange = (snapshot: TermChangeSnapshot, request: TermChange
   if (request.includeAuthoritativeSourceText) {
     for (const turn of snapshot.chatTurns) {
       if (turn.characterId !== request.characterId) continue;
+      if (excludedSessionIds.has(turn.sessionId)) continue;
       const next = { ...turn.data };
       const changes: FieldChange[] = [];
       for (const key of ['request', 'response'] as const) {
@@ -1171,9 +1256,14 @@ export const planTermChange = (snapshot: TermChangeSnapshot, request: TermChange
     if (reported.updateCount > 0) preview.skipReason = AUTHORITATIVE_TEXT_SKIP;
   }
 
+  // The derived and authoritative passes above are intentionally independent for preview accounting,
+  // but the write plan must contain one source-row CAS with both field deltas composed.
+  mutations.splice(0, mutations.length, ...coalesceRowUpdates(mutations));
+
   // 4. Recaps. Imported Rofan episode summaries are never rewritten.
   for (const recap of snapshot.recaps) {
     if (recap.characterId !== request.characterId) continue;
+    if (excludedSessionIds.has(recap.sessionId)) continue;
     if (recap.recapType === METADATA_TYPES.SUMMARY) {
       const result = applySpecs(recap.data, RECAP_SUMMARY_FIELDS, replacers);
       if (result.changes.length === 0) continue;
@@ -1210,12 +1300,17 @@ export const planTermChange = (snapshot: TermChangeSnapshot, request: TermChange
     }
   }
 
+  // Flags and content are separate review groups but one recap document/version. Compose them before
+  // deriving embedding work so apply can write one merged document with one external CAS fence.
+  mutations.splice(0, mutations.length, ...coalesceRowUpdates(mutations));
+
   // 5. Embeddings. Chat rows only ever need a metadata write, because chatTurnToDocument embeds the
   //    raw conversation and this plan never rewrites it. Recap rows whose content changed lost the
   //    text their vector was built from, so they are the only rows that need regeneration.
   for (const embedding of snapshot.embeddings) {
     if (embedding.sourceType !== 'chat') continue;
     if (!embedding.active) continue;
+    if (embedding.sessionId && excludedSessionIds.has(embedding.sessionId)) continue;
     const result = applySpecs(embedding.metadata, EMBEDDING_CHAT_METADATA_FIELDS, replacers);
     if (result.changes.length === 0) continue;
     mutations.push({
@@ -1236,16 +1331,17 @@ export const planTermChange = (snapshot: TermChangeSnapshot, request: TermChange
   // would spend money for nothing.
   const changedRecapIds = new Set(
     groupMutations(mutations, 'recap_update')
-      .filter((item) => item.group === 'recap_content')
+      .filter((item) => mutationHasGroup(item, 'recap_content'))
       .map((item) => item.recapId),
   );
   const reembedIds = new Set(
     groupMutations(mutations, 'chat_turn_update')
-      .filter((item) => item.group === 'chat_turn_authoritative_text')
+      .filter((item) => mutationHasGroup(item, 'chat_turn_authoritative_text'))
       .map((item) => item.chatTurnId),
   );
   for (const embedding of snapshot.embeddings) {
     if (!embedding.active) continue;
+    if (embedding.sessionId && excludedSessionIds.has(embedding.sessionId)) continue;
     if (embedding.sourceType === 'recap' && changedRecapIds.has(embedding.sourceId)) {
       mutations.push({
         kind: 'embedding_reembed',
@@ -1323,6 +1419,7 @@ export const planTermChange = (snapshot: TermChangeSnapshot, request: TermChange
   //    would write it back after this change, so it is marked superseded.
   for (const job of snapshot.pendingJobs) {
     if (!['queued', 'running', 'pending'].includes(job.status)) continue;
+    if (typeof job.input.sessionId === 'string' && excludedSessionIds.has(job.input.sessionId)) continue;
     const text = [job.input.content, job.input.summary, job.input.memoryChunk]
       .filter((value): value is string => typeof value === 'string')
       .join('\n');
@@ -1667,27 +1764,19 @@ const survivingTermRows = (
 /**
  * A session's prompt term map after this deletion: its character's surviving terms plus its own.
  *
- * This mirrors `termStore.getExistingTermsForPrompt` exactly, character terms first so a session row of the
- * same Korean term wins — which is the order that function builds its `Map` in. Reproducing it rather than
- * approximating it matters because the whole classification rests on producing the *same* hash
- * `computeEnrichmentCacheKey` would compute after the apply; a hash computed over a differently ordered map
- * would prove nothing.
+ * Share the prompt dictionary's precedence and normalization so the projected cache hash agrees with
+ * the runtime dictionary after apply.
  */
 const mergeScopeTermMaps = (
   snapshot: TermChangeSnapshot,
   deletedScopes: readonly DeletedTermRowRef[],
   sessionId: string,
 ): Map<string, string> => {
-  const merged = new Map<string, string>();
-  for (const row of survivingTermRows(snapshot, deletedScopes)) {
-    if (row.termType === METADATA_TYPES.CHARACTER) merged.set(row.koreanTerm, row.englishTerm);
-  }
-  for (const row of survivingTermRows(snapshot, deletedScopes)) {
-    if (row.termType === METADATA_TYPES.SESSION && row.scopeId === sessionId) {
-      merged.set(row.koreanTerm, row.englishTerm);
-    }
-  }
-  return merged;
+  const surviving = survivingTermRows(snapshot, deletedScopes);
+  return buildCanonicalPromptTermMap(
+    surviving.filter((row) => row.termType === METADATA_TYPES.CHARACTER),
+    surviving.filter((row) => row.termType === METADATA_TYPES.SESSION && row.scopeId === sessionId),
+  );
 };
 
 /**
@@ -1781,9 +1870,22 @@ const buildDeletionImpact = (snapshot: TermChangeSnapshot, termPlan: { scopes: T
   // A candidate with no scope, or no recorded hash, is left untouched here, which keeps it `unknown` rather
   // than turning missing provenance into a default.
   const preDeletionHashes = new Map<string, string>();
+  const historicalPreDeletionHashes = new Map<string, string>();
+  const historicalSessionHash = (scopeId: string, removed: readonly DeletedTermRowRef[]): string => {
+    const surviving = survivingTermRows(snapshot, removed);
+    const character = surviving.filter((row) => row.termType === METADATA_TYPES.CHARACTER);
+    const session = surviving.filter((row) => row.termType === METADATA_TYPES.SESSION && row.scopeId === scopeId);
+    return computeTermMapHash(new Map([...character, ...session].map((row) => [row.koreanTerm, row.englishTerm])));
+  };
   for (const candidate of candidates) {
     if (candidate.scopeId === undefined || candidate.lineage?.termMapHash === undefined) continue;
     const { before, after } = scopeHashes(candidate.scopeId);
+    if (candidate.scopeId !== snapshot.characterId && !preDeletionHashes.has(candidate.scopeId)) {
+      const historicalBefore = historicalSessionHash(candidate.scopeId, []);
+      // A legacy hash still proves derivation when the historical dictionary itself changes in this delete.
+      if (historicalBefore !== historicalSessionHash(candidate.scopeId, deletedRows))
+        historicalPreDeletionHashes.set(candidate.scopeId, historicalBefore);
+    }
     preDeletionHashes.set(candidate.scopeId, before);
     candidate.inputChanged = candidate.lineage.termMapHash !== after;
   }
@@ -1839,6 +1941,7 @@ const buildDeletionImpact = (snapshot: TermChangeSnapshot, termPlan: { scopes: T
   const artifacts = classifyDeletionImpacts(candidates, {
     deletedTermIds,
     preDeletionTermMapHashes: preDeletionHashes,
+    historicalPreDeletionTermMapHashes: historicalPreDeletionHashes,
     changedTermMapScopes,
   });
   const totals = summarizeDeletionImpact(artifacts);

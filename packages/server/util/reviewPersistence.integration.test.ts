@@ -533,9 +533,13 @@ test('relationship recovery preserves completed history after a later source edi
   relationshipRecapJobService.resumePendingJobs = async () => 0;
   finalizationJobService.enqueue = async () => undefined as never;
   try {
-    await chatStore.updateChatTurn(turns[9]!.chatTurnId, {
-      request: makeMessage(9, 'user', 'edited user 9'),
-    });
+    await chatStore.updateChatTurn(
+      turns[9]!.chatTurnId,
+      {
+        request: makeMessage(9, 'user', 'edited user 9'),
+      },
+      turns[9]!.updatedAt,
+    );
   } finally {
     relationshipRecapJobService.resumePendingJobs = originalResume;
     finalizationJobService.enqueue = originalFinalizationEnqueue;

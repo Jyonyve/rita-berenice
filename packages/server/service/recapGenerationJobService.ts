@@ -9,6 +9,7 @@ import { withDatabaseJobLock } from '../db/postgresClient.js';
 import {
   RECAP_GENERATION_MODEL,
   RECAP_INNER_OPENROUTER_MODEL,
+  RELATIONSHIP_RECAP_ASSESSMENT_VERSION,
   type AiModelInfo,
   type ChatTurn,
   type RecapInfo,
@@ -28,7 +29,10 @@ import {
   validateFactualRecapSourceTurns,
   type GeneratedFactualRecap,
 } from './factualRecapGenerationService.js';
-import { relationshipRecapJobService } from './relationshipRecapGenerationService.js';
+import {
+  hashRelationshipAssessmentSourceTurns,
+  relationshipRecapJobService,
+} from './relationshipRecapGenerationService.js';
 import { userHasModelRoute } from './recapModelRoutePreflight.js';
 
 export interface FactualRecapGenerationJobInput {
@@ -41,6 +45,16 @@ export interface FactualRecapGenerationJobResult {
   recapId: string;
   created: boolean;
 }
+
+// Tracker corrections are auxiliary display state and do not invalidate factual narrative work.
+// Keep this projection local: relationship recap source hashes retain their established contract.
+const hashFactualNarrativeSourceTurns = (turns: ChatTurn[]): string =>
+  canonicalHash(
+    turns.map((turn) => ({
+      ...turn,
+      response: { ...turn.response, tracker: undefined },
+    })),
+  );
 
 export type FactualRecapGenerationJobSnapshot = BackgroundJobSnapshot<FactualRecapGenerationJobResult>;
 
@@ -79,7 +93,13 @@ export const databaseRecapGenerationJobDeps: RecapGenerationJobDeps = {
   getTurnsBySequences: async (sessionId, sequences) =>
     (await chatStore.getChatTurnsBySequences(sessionId, sequences)).chatTurns,
   hasRecap: (recapId, sessionId, userId) => recapStore.hasRecap(recapId, sessionId, userId),
-  generateRecap: generateCanonicalFactualRecap,
+  generateRecap: async (turns, userId, modelInfo) =>
+    generateCanonicalFactualRecap(
+      turns,
+      userId,
+      modelInfo,
+      await termStore.getExistingTermsForPrompt(turns[0]!.sessionId),
+    ),
   storeRecapIfAbsent: (recap, turns, editRevision) =>
     recapStore.storeRecapIfAbsent(recap, turns, undefined, editRevision),
   storeTermCandidates: (sessionId, candidates, sourceText) =>
@@ -102,7 +122,10 @@ export const createRecapGenerationJobService = (
         ),
       );
       const firstTurn = ordered[0]!;
-      if (canonicalHash(ordered) !== canonicalHash(validateFactualRecapSourceTurns(turns))) {
+      if (
+        hashFactualNarrativeSourceTurns(ordered) !==
+        hashFactualNarrativeSourceTurns(validateFactualRecapSourceTurns(turns))
+      ) {
         throw new Error('Factual recap source changed while queued.');
       }
       if (
@@ -147,15 +170,7 @@ export const createRecapGenerationJobService = (
         );
         if (
           current.length !== ordered.length ||
-          ordered.some((turn) => {
-            const fresh = current.find((item) => item.chatTurnId === turn.chatTurnId);
-            return (
-              !fresh ||
-              fresh.updatedAt !== turn.updatedAt ||
-              JSON.stringify(fresh.request) !== JSON.stringify(turn.request) ||
-              JSON.stringify(fresh.response) !== JSON.stringify(turn.response)
-            );
-          })
+          hashFactualNarrativeSourceTurns(current) !== hashFactualNarrativeSourceTurns(ordered)
         )
           throw new Error('Factual recap source changed during generation.');
         const result = await deps.storeRecapIfAbsent(recap, ordered, editRevision);
@@ -273,18 +288,43 @@ const durableQueue = new DurableBackgroundQueue<FactualRecapGenerationJobInput, 
   (input) => recapGenerationJobService.run(input),
 );
 export const recapGenerationJobService = createRecapGenerationJobService(databaseRecapGenerationJobDeps, {
-  schedule: (id, input) => durableQueue.enqueue(`factual:${id}:${canonicalHash(input.turns)}`, input),
+  schedule: (id, input) =>
+    durableQueue.enqueue(`factual:${id}:${canonicalHash(input.turns)}`, input, {
+      requiredSession: { sessionId: input.turns[0]!.sessionId, userId: input.turns[0]!.userId },
+    }),
 });
 
-export const enqueueRecapGenerationAfterFinalization = async (turn: ChatTurn): Promise<void> => {
+export const enqueueRecapGenerationAfterFinalization = async (turn: ChatTurn, replay = false): Promise<void> => {
   const intent = await getRecapEditIntent(turn.sessionId, buildFactualRecapWindow(turn.sequence).turnStart);
   if (intent) {
     if (intent.status === 'scheduled') return;
     const ready = await getReadyRecapEditTurns(intent);
     if (!ready) return;
     // Leave the intent recoverable unless both durable enqueues succeed.
-    await recapGenerationJobService.enqueueForFinalizedTurn(ready.at(-1)!, true, intent.revision);
-    await relationshipRecapJobService.enqueueForFinalizedTurn(ready.at(-1)!, true);
+    const factualJob = await recapGenerationJobService.enqueueForFinalizedTurn(ready.at(-1)!, true, intent.revision);
+    if (!factualJob) return;
+
+    const relationshipJob = await relationshipRecapJobService.enqueueForFinalizedTurn(ready.at(-1)!, true);
+    if (!relationshipJob) {
+      // A no-signal result is a completed domain decision and intentionally has no queue job.
+      // Every other undefined result (notably an unavailable model route) must leave the edit
+      // intent durable so recovery can retry it after credentials/configuration are restored.
+      const assessment = await recapStore.getRelationshipAssessment(
+        intent.sessionId,
+        intent.userId,
+        intent.windowStart,
+      );
+      const noSignalCompleted = Boolean(
+        assessment &&
+          assessment.outcome === 'no_signal' &&
+          !assessment.invalidatedAt &&
+          assessment.assessmentVersion === RELATIONSHIP_RECAP_ASSESSMENT_VERSION &&
+          assessment.sourceHash === hashRelationshipAssessmentSourceTurns(ready) &&
+          assessment.sourceTurnStart === intent.windowStart &&
+          assessment.sourceTurnEnd === intent.windowEnd,
+      );
+      if (!noSignalCompleted) return;
+    }
     await getDatabase()
       .update(recapEditIntents)
       .set({ status: 'scheduled', updatedAt: new Date().toISOString() })
@@ -293,13 +333,14 @@ export const enqueueRecapGenerationAfterFinalization = async (turn: ChatTurn): P
           eq(recapEditIntents.sessionId, intent.sessionId),
           eq(recapEditIntents.windowStart, intent.windowStart),
           eq(recapEditIntents.revision, intent.revision),
+          eq(recapEditIntents.status, 'awaiting_finalization'),
         ),
       );
     return;
   }
   const scheduled = await Promise.allSettled([
     recapGenerationJobService.enqueueForFinalizedTurn(turn),
-    relationshipRecapJobService.enqueueForFinalizedTurn(turn),
+    relationshipRecapJobService.enqueueForFinalizedTurn(turn, false, replay),
   ]);
   for (const [index, result] of scheduled.entries()) {
     if (result.status === 'fulfilled') continue;

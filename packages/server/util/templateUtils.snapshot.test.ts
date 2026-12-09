@@ -453,7 +453,7 @@ test('term extraction prompt states the name-only admission contract and names t
   // The clause that caused the defect must be gone, not merely supplemented.
   assert.doesNotMatch(prompt, /Setting-specific terminology/);
   assert.match(prompt, /Do NOT include/);
-  assert.match(prompt, /ordinary nouns/);
+  assert.match(prompt, /common nouns/);
   // Each of these was stored in production as a canonical term.
   for (const admittedByMistake of ['town', 'weather', 'promise', 'fear']) {
     assert.ok(prompt.includes(admittedByMistake), `expected the prompt to exclude ${admittedByMistake}`);

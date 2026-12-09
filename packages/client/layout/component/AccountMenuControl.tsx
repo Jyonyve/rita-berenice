@@ -41,7 +41,7 @@ export function AccountMenuControl({
     <>
       <HeaderIconButton
         onClick={isLoggedIn ? onAccountMenuOpen : onLogin}
-        aria-label={isLoggedIn ? 'account of current user' : 'login'}
+        aria-label={getLangText(isLoggedIn ? LANG_KEYS.ACCOUNT_CURRENT_USER : LANG_KEYS.ACCOUNT_LOGIN)}
         aria-controls={isMenuOpen ? 'account-menu' : undefined}
         aria-haspopup="true"
         sx={!isLoggedIn ? { color: 'text.disabled' } : undefined}

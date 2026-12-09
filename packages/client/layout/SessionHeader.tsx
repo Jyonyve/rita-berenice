@@ -64,6 +64,14 @@ export function SessionHeader({
 }: SessionHeaderProps) {
   const [mobileCharacterMenu, setMobileCharacterMenu] = React.useState<HTMLElement>();
   const mobileMenuOpen = Boolean(mobileCharacterMenu);
+  React.useEffect(() => {
+    const dismiss = () => {
+      setMobileCharacterMenu(undefined);
+      onAccountMenuClose();
+    };
+    document.addEventListener('chat-header-dismiss', dismiss);
+    return () => document.removeEventListener('chat-header-dismiss', dismiss);
+  }, [onAccountMenuClose]);
   return (
     <GlassAppBar
       sx={{
@@ -108,15 +116,20 @@ export function SessionHeader({
             }}
           >
             <Typography
+              component="button"
+              type="button"
               variant="body1"
               fontFamily={titleFontFamily}
-              role="button"
               color="secondary"
               onClick={onProfile}
               sx={{
                 display: { xs: 'none', md: 'block' },
                 maxWidth: '100%',
                 cursor: 'pointer',
+                border: 0,
+                background: 'none',
+                padding: 0,
+                textAlign: 'left',
                 whiteSpace: 'nowrap',
                 overflow: 'hidden',
                 textOverflow: 'ellipsis',
@@ -145,8 +158,12 @@ export function SessionHeader({
           </Box>
           <Box sx={{ display: { xs: 'flex', md: 'none' }, alignItems: 'center', gap: 0.25, flexShrink: 0 }}>
             {activeSection !== 'chat' ? (
-              <Tooltip title="세션">
-                <HeaderIconButton size="small" onClick={onSession} aria-label="세션">
+              <Tooltip title={getLangText(LANG_KEYS.TERM_SCOPE_SESSION)}>
+                <HeaderIconButton
+                  size="small"
+                  onClick={onSession}
+                  aria-label={getLangText(LANG_KEYS.TERM_SCOPE_SESSION)}
+                >
                   <ChatBubbleOutlineIcon />
                 </HeaderIconButton>
               </Tooltip>
@@ -221,6 +238,7 @@ export function SessionHeader({
         </Box>
       </Toolbar>
       <Menu
+        id="chat-character-menu"
         anchorEl={mobileCharacterMenu}
         open={mobileMenuOpen}
         onClose={() => setMobileCharacterMenu(undefined)}

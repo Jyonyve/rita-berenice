@@ -20,7 +20,9 @@ export const provisionUserOnSignup = async (providerUserId: string, email: strin
 
   const userId = providerUserId;
   const userInfo = createBasicUserInfo({ userId, email });
-  await userStore.storeUser(userInfo);
+  // Provisioning may race with a pre-existing/manual profile for the same ID; defaults
+  // must never overwrite that profile. The unique-key insert is safe under concurrent signup.
+  await userStore.storeUserIfAbsent(userInfo);
   await authIdentityStore.create(authNamespace, providerUserId, userId);
 };
 

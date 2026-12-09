@@ -5,6 +5,7 @@ import {
   Alert,
   Box,
   Button,
+  FormControlLabel,
   IconButton,
   Switch,
   TextField,
@@ -55,6 +56,7 @@ import { SESSION_CONTROLS_ID } from '../../layout/SessionHeader.js';
 import { silver } from '../../style/colors.js';
 import { getComposerMode } from './actionTurnDisplay.js';
 import { TrackerPresetPicker } from './TrackerPresetPicker.js';
+import { landscapeLayout } from '../../style/padding.js';
 
 interface UserInputProps {
   sessionId: string;
@@ -74,6 +76,8 @@ interface UserInputProps {
   chatFontSize: ChatFontSize;
   onChatFontSize: (fontSize: ChatFontSize) => void;
   chatFontWeight: ChatFontWeight;
+  scrollGlowEnabled?: boolean;
+  onScrollGlowEnabled?: (enabled: boolean) => void;
   onChatFontWeight: (fontWeight: ChatFontWeight) => void;
   contentPolicy: SessionContentPolicy;
   isContentPolicyUpdating: boolean;
@@ -84,6 +88,7 @@ interface UserInputProps {
   onOpenUserNoteModal: () => void;
   isMobileLayout: boolean;
   onFocusChange: (focused: boolean) => void;
+  alignLandscapeBottom?: boolean;
   /** Set when a send failed on an API key problem; opens the dialog on that provider. */
   apiKeyPrompt?: ApiKeyType;
   onApiKeyPromptHandled?: () => void;
@@ -107,6 +112,8 @@ export const UserInput: FC<UserInputProps> = ({
   chatFontSize,
   onChatFontSize,
   chatFontWeight,
+  scrollGlowEnabled = true,
+  onScrollGlowEnabled,
   onChatFontWeight,
   contentPolicy,
   isContentPolicyUpdating,
@@ -117,6 +124,7 @@ export const UserInput: FC<UserInputProps> = ({
   onOpenUserNoteModal,
   isMobileLayout,
   onFocusChange,
+  alignLandscapeBottom,
   apiKeyPrompt,
   onApiKeyPromptHandled,
 }) => {
@@ -173,6 +181,12 @@ export const UserInput: FC<UserInputProps> = ({
   }, []);
 
   useEffect(() => () => onFocusChange(false), [onFocusChange]);
+
+  useEffect(() => {
+    const dismiss = () => setAnchorEl(undefined);
+    document.addEventListener('chat-header-dismiss', dismiss);
+    return () => document.removeEventListener('chat-header-dismiss', dismiss);
+  }, []);
 
   // Settings menu handlers
   const handleMenuOpen = (event: React.MouseEvent<HTMLElement>) => {
@@ -266,6 +280,7 @@ export const UserInput: FC<UserInputProps> = ({
     <Box
       sx={{
         m: { xs: 0.5, sm: 1 },
+        ...(alignLandscapeBottom ? { [landscapeLayout.mediaQuery]: { mb: 0 } } : {}),
         '& .MuiInputBase-input': { fontSize: { xs: '16px', md: theme.typography.body2.fontSize } },
       }}
     >
@@ -344,7 +359,7 @@ export const UserInput: FC<UserInputProps> = ({
               sx={{ height: sessionSettingControlHeight, minHeight: sessionSettingControlHeight, py: 0 }}
             >
               <TranslateOutlinedIcon fontSize="small" sx={{ mr: 1 }} />
-              고유명사
+              {getLangText(LANG_KEYS.I18N_TERMS)}
             </GlassMenuItem>
             <GlassMenuItem
               onClick={() => {
@@ -360,6 +375,7 @@ export const UserInput: FC<UserInputProps> = ({
             </GlassMenuItem>
             <Box sx={{ px: 1, py: 0.75, width: '100%' }} onClick={(event) => event.stopPropagation()}>
               <TrackerPresetPicker
+                headerOwned
                 value={trackerPresetId}
                 disabled={isProcessing || isTrackerPresetUpdating}
                 onChange={onTrackerPreset}
@@ -420,44 +436,54 @@ export const UserInput: FC<UserInputProps> = ({
                 py: 0.5,
                 display: 'flex',
                 alignItems: 'center',
-                // Keep the second controls row aligned with the first when the
-                // menu is too narrow to accommodate every control in one row.
                 justifyContent: 'flex-start',
-                flexWrap: { xs: 'wrap', sm: 'nowrap' },
+                flexWrap: 'wrap',
                 gap: 1,
               }}
               onClick={(event) => event.stopPropagation()}
             >
-              <Tooltip title={getLangText(chatFontWeight === 'bold' ? LANG_KEYS.BOLD_FONT : LANG_KEYS.NORMAL_FONT)}>
-                <Switch
-                  size="medium"
-                  checked={chatFontWeight === 'bold'}
-                  onChange={(_event, checked) => onChatFontWeight(checked ? 'bold' : 'normal')}
-                  inputProps={{
-                    'aria-label': getLangText(chatFontWeight === 'bold' ? LANG_KEYS.BOLD_FONT : LANG_KEYS.NORMAL_FONT),
-                  }}
-                  color="default"
-                  sx={{
-                    height: sessionSettingControlHeight,
-                    '& .MuiSwitch-switchBase.Mui-checked .MuiSwitch-thumb': { backgroundColor: '#000' },
-                    '& .MuiSwitch-thumb': {
-                      backgroundColor: '#000',
-                      boxShadow: `0 0 3px ${alpha(silver.main, 0.72)}, 0 0 7px ${alpha(silver.light, 0.42)}`,
-                      '&:before': {
-                        content: chatFontWeight === 'bold' ? '"B"' : '"N"',
-                        position: 'absolute',
-                        inset: 0,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        fontSize: 10,
-                        fontWeight: chatFontWeight === 'bold' ? 700 : 400,
-                        color: '#fff',
-                      },
-                    },
-                  }}
+              {onScrollGlowEnabled ? (
+                <FormControlLabel
+                  label={getLangText(LANG_KEYS.CHAT_SCROLL_GLOW)}
+                  slotProps={{ typography: { variant: 'body2' } }}
+                  sx={{ m: 0 }}
+                  control={
+                    <Switch checked={scrollGlowEnabled} onChange={(_event, checked) => onScrollGlowEnabled(checked)} />
+                  }
                 />
-              </Tooltip>
+              ) : null}
+              <FormControlLabel
+                label={getLangText(LANG_KEYS.CHAT_FONT_WEIGHT)}
+                slotProps={{ typography: { variant: 'body2' } }}
+                sx={{ m: 0 }}
+                control={
+                  <Switch
+                    size="medium"
+                    checked={chatFontWeight === 'bold'}
+                    onChange={(_event, checked) => onChatFontWeight(checked ? 'bold' : 'normal')}
+                    color="default"
+                    sx={{
+                      height: sessionSettingControlHeight,
+                      '& .MuiSwitch-switchBase.Mui-checked .MuiSwitch-thumb': { backgroundColor: '#000' },
+                      '& .MuiSwitch-thumb': {
+                        backgroundColor: '#000',
+                        boxShadow: `0 0 3px ${alpha(silver.main, 0.72)}, 0 0 7px ${alpha(silver.light, 0.42)}`,
+                        '&:before': {
+                          content: chatFontWeight === 'bold' ? '"B"' : '"N"',
+                          position: 'absolute',
+                          inset: 0,
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          fontSize: 10,
+                          fontWeight: chatFontWeight === 'bold' ? 700 : 400,
+                          color: '#fff',
+                        },
+                      },
+                    }}
+                  />
+                }
+              />
               <ToggleButtonGroup
                 size="small"
                 aria-label={getLangText(LANG_KEYS.CHAT_FONT_SIZE)}
@@ -514,6 +540,7 @@ export const UserInput: FC<UserInputProps> = ({
               onClick={(event) => event.stopPropagation()}
             >
               <AiModelSelector
+                headerOwned
                 modelName={modelName}
                 onAiModel={onAiModel}
                 models={models}

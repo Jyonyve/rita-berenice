@@ -37,7 +37,22 @@ import type {
 
 const OPEN_JOB_STATUSES = ['queued', 'running', 'pending'] as const;
 const MIN_SHARED_PREFIX = 3;
-const MAX_TERM_WINDOW = 32;
+
+// Planning uses the stored content, lineage and version fields without reading the vectors.
+const embeddingSnapshotColumns = {
+  embeddingId: memoryEmbeddings.embeddingId,
+  sourceType: memoryEmbeddings.sourceType,
+  sourceId: memoryEmbeddings.sourceId,
+  contentType: memoryEmbeddings.contentType,
+  content: memoryEmbeddings.content,
+  contentHash: memoryEmbeddings.contentHash,
+  metadata: memoryEmbeddings.metadata,
+  active: memoryEmbeddings.active,
+  userId: memoryEmbeddings.userId,
+  characterId: memoryEmbeddings.characterId,
+  sessionId: memoryEmbeddings.sessionId,
+  updatedAt: memoryEmbeddings.updatedAt,
+};
 
 /**
  * A word-boundary regex around the first three alphanumerics of each spelling.
@@ -55,9 +70,15 @@ export const buildTermCandidatePattern = (spellings: string[]): string | undefin
   if (prefixes.size === 0) return undefined;
   const alternation = Array.from(prefixes)
     .sort()
-    .map((prefix) => `${prefix}[a-z0-9-]{${MIN_SHARED_PREFIX - 1},${MAX_TERM_WINDOW}}`)
+    // The exact tokenizer treats hyphen, underscore, colon, digits, and Unicode punctuation as
+    // separators. Permit optional internal hyphens in the shared prefix and make the remaining
+    // token unbounded so long names and digit-adjacent tokens cannot be filtered out early.
+    .map((prefix) => `${prefix.split('').join('-*')}-*[a-z-]*`)
     .join('|');
-  return `(?<![a-z0-9_])(${alternation})(?![a-z0-9_])`;
+  // PostgreSQL ARE regexes do not support JavaScript-style lookbehind. Explicit delimiter
+  // groups are portable to the SQL `~*` operator and still include every token emitted by the
+  // exact ASCII/hyphen tokenizer.
+  return `(^|[^A-Za-z-])(${alternation})([^A-Za-z-]|$)`;
 };
 
 const termRowMapper = (row: typeof terms.$inferSelect): TermChangeTermRow => ({
@@ -83,7 +104,7 @@ const termRowMapper = (row: typeof terms.$inferSelect): TermChangeTermRow => ({
  */
 const loadIndexRecords = async (characterId: string): Promise<TermChangeIndexRecordRow[]> => {
   const rows = await getDatabase()
-    .select()
+    .select(embeddingSnapshotColumns)
     .from(memoryEmbeddings)
     .where(
       and(
@@ -193,7 +214,7 @@ export const loadTermChangeSnapshot = async (
         : undefined,
     ),
   );
-  const embeddingRows = await db.select().from(memoryEmbeddings).where(embeddingScope);
+  const embeddingRows = await db.select(embeddingSnapshotColumns).from(memoryEmbeddings).where(embeddingScope);
   const embeddingsSnapshot: TermChangeEmbeddingRow[] = embeddingRows.map((row) => ({
     embeddingId: row.embeddingId,
     sourceType: row.sourceType,

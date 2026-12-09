@@ -37,6 +37,7 @@ export const useRecapApi = () => {
   const getRecapsBySessionId = (
     sessionId: string,
     type: typeof METADATA_TYPES.RECAP | typeof METADATA_TYPES.RELATIONSHIP | typeof METADATA_TYPES.SUMMARY,
+    enabled = true,
   ) =>
     useQuery<RecapInfo[], Error>({
       queryKey: ['recaps', 'list', 'getRecapsBySessionId', sessionId, type], // Hierarchical structure
@@ -45,7 +46,7 @@ export const useRecapApi = () => {
         const response = await apiClient.get<RecapInfo[]>(url);
         return response.data;
       },
-      enabled: !!sessionId && !!type,
+      enabled: enabled && !!sessionId && !!type,
     });
 
   return { storeRecap: storeRecap.mutateAsync, getRecapsBySessionId };

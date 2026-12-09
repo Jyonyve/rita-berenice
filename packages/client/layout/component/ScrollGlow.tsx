@@ -9,17 +9,12 @@ interface ScrollGlowProps {
   shouldUseMobileLayout: boolean;
 }
 
-/**
- * A presentational component that renders a smooth, "bleed-in" glow effect
- * by positioning the gradients outside the visible container.
- */
+/** Renders a narrow light beam over the chat edge while its content scrolls. */
 export const ScrollGlow: FC<ScrollGlowProps> = ({ showTop, showBottom, isScrolling, shouldUseMobileLayout }) => {
   const theme = useTheme();
-  const solidBackgroundColor = theme.palette.background.default;
-
-  // Define the height and offset for the glow for easy tweaking.
-  const glowHeight = theme.spacing(9); // 64px, a large area for a very soft gradient.
-  const glowOffset = theme.spacing(6); // 32px, how much it "bleeds" in from outside.
+  const glowHeight = theme.spacing(12);
+  const beam = (direction: 'to bottom' | 'to top') =>
+    `linear-gradient(${direction}, ${alpha(theme.palette.common.white, 0.75)} 0%, ${alpha(theme.palette.common.white, 0.75)} 0.5%, ${alpha(theme.palette.primary.light, 0.37)} 8%, ${alpha(theme.palette.primary.main, 0.105)} 23%, ${alpha(theme.palette.primary.main, 0.035)} 44%, transparent 64%)`;
 
   return (
     <Box
@@ -42,28 +37,25 @@ export const ScrollGlow: FC<ScrollGlowProps> = ({ showTop, showBottom, isScrolli
           height: glowHeight,
           marginX: shouldUseMobileLayout ? 0 : theme.spacing(1),
           transition: 'opacity 0.3s ease-out',
+          mixBlendMode: 'screen',
         },
 
         '&::before': {
-          // THE FIX: Position the element *outside* the top of the container.
-          top: `-${glowOffset}`,
-          background: `linear-gradient(to bottom, 
-                        ${solidBackgroundColor} 50%, 
-                        ${alpha(theme.palette.primary.light, 0.3)} 90%, 
-                        transparent 100%
-                    )`,
+          top: 0,
+          background: beam('to bottom'),
           opacity: 'var(--top-glow-opacity)',
         },
 
         '&::after': {
-          // THE FIX: Position the element *outside* the bottom of the container.
-          bottom: `-${glowOffset}`,
-          background: `linear-gradient(to top, 
-                        ${solidBackgroundColor} 50%, 
-                        ${alpha(theme.palette.primary.light, 0.3)} 90%, 
-                        transparent 100%
-                    )`,
+          bottom: 0,
+          background: beam('to top'),
           opacity: 'var(--bottom-glow-opacity)',
+        },
+
+        '@media (prefers-reduced-motion: reduce)': {
+          '&::before, &::after': {
+            transition: 'none',
+          },
         },
       }}
     />

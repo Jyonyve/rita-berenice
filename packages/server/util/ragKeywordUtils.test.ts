@@ -40,8 +40,8 @@ test('extractQueryBoostTerms expands session term aliases bidirectionally', () =
   const englishTerms = extractQueryBoostTerms('Sample Lore first meeting', aliases);
 
   assert.ok(koreanTerms.includes('가상설정'));
-  assert.ok(koreanTerms.includes('sample_lore'));
-  assert.ok(englishTerms.includes('sample_lore'));
+  assert.ok(koreanTerms.includes('sample lore'));
+  assert.ok(englishTerms.includes('sample lore'));
   assert.ok(englishTerms.includes('가상설정'));
 });
 
@@ -49,7 +49,7 @@ test('extractQueryBoostTerms does not invent aliases without term data', () => {
   const terms = extractQueryBoostTerms('가상설정');
 
   assert.ok(terms.includes('가상설정'));
-  assert.equal(terms.includes('sample_lore'), false);
+  assert.equal(terms.includes('sample lore'), false);
 });
 
 test('extractQueryBoostTerms never treats known character names as stopwords', () => {

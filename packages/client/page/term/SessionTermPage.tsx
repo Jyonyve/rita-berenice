@@ -9,7 +9,11 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { FC, useState } from 'react';
+import { FC, useRef, useState } from 'react';
+import { LANG_KEYS } from '@rita-berenice/shared/config';
+import { useLanguage } from '../../provider/LanguageProvider.js';
+import { getClientErrorMessage } from '../../util/clientApiHelpers.js';
+import { formatLang, getLangText } from '../../util/translateUtils.js';
 import type {
   ApplyTermChangeRequest,
   CharacterTermInfo,
@@ -19,6 +23,7 @@ import type {
   TermChangeRequest,
 } from '@rita-berenice/shared/domain';
 import { GlassButton, GlassPaper } from '../../layout/component/glass/index.js';
+import { useToast } from '../../provider/ToastProvider.js';
 import { TermDeleteDialog } from './TermDeleteDialog.jsx';
 import { canDeleteTerm, deleteAffordance, type TermDeleteTarget } from './termDeleteView.js';
 
@@ -67,7 +72,10 @@ const TermRows: FC<{
    */
   onDelete?: (term: CharacterTermInfo | SessionTermInfo) => void;
 }> = ({ terms, editable, onSave, onDelete }) => {
+  const { lang } = useLanguage();
+  const { addToast } = useToast();
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+  const [editing, setEditing] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState<string>();
   const update = (term: CharacterTermInfo | SessionTermInfo, value: Partial<Draft>) =>
     setDrafts((current) => {
@@ -76,19 +84,9 @@ const TermRows: FC<{
     });
   return (
     <Stack spacing={1}>
-      {terms.length > 0 ? (
-        <Stack direction="row" spacing={1} sx={{ display: { xs: 'none', sm: 'flex' }, px: 1, color: 'text.secondary' }}>
-          <Typography variant="caption" sx={{ flex: 1 }}>
-            한국어 고유명사
-          </Typography>
-          <Typography variant="caption" sx={{ flex: 1 }}>
-            영문 표기
-          </Typography>
-          {editable || onDelete ? <Box sx={{ width: onDelete ? 148 : 76 }} /> : null}
-        </Stack>
-      ) : null}
       {terms.map((term) => {
         const draft = drafts[term.termId] ?? { koreanTerm: term.koreanTerm, englishTerm: term.englishTerm };
+        const isEditing = Boolean(editing[term.termId]);
         return (
           <GlassPaper key={term.termId} sx={{ p: 1.5 }}>
             <Box
@@ -99,38 +97,72 @@ const TermRows: FC<{
                 alignItems: 'center',
               }}
             >
-              <Typography variant="body2" color="text.secondary">
-                원어
-              </Typography>
-              <TextField
-                size="small"
-                inputProps={{ 'aria-label': '원어' }}
-                value={draft.koreanTerm}
-                disabled={!editable || Boolean(saving)}
-                onChange={(e) => update(term, { koreanTerm: e.target.value })}
-                fullWidth
-              />
-              <Box sx={{ gridColumn: 1, gridRow: 2 }}>
+              {isEditing ? (
                 <Typography variant="body2" color="text.secondary">
-                  영문
+                  {getLangText(LANG_KEYS.TERM_SESSION_SOURCE, lang)}
+                </Typography>
+              ) : (
+                <Box />
+              )}
+              {isEditing ? null : (
+                <Typography sx={{ overflowWrap: 'anywhere', fontSize: '1rem', lineHeight: 1.6 }}>
+                  {term.koreanTerm}
+                </Typography>
+              )}
+              {isEditing ? (
+                <TextField
+                  size="small"
+                  inputProps={{ 'aria-label': getLangText(LANG_KEYS.TERM_SESSION_SOURCE, lang) }}
+                  value={draft.koreanTerm}
+                  disabled={!editable || Boolean(saving)}
+                  onChange={(e) => update(term, { koreanTerm: e.target.value })}
+                  fullWidth
+                />
+              ) : null}
+              <Box sx={{ gridColumn: 1, gridRow: 2, visibility: isEditing ? 'visible' : 'hidden' }}>
+                <Typography variant="body2" color="text.secondary">
+                  {getLangText(LANG_KEYS.TERM_SESSION_ENGLISH, lang)}
                 </Typography>
               </Box>
-              <TextField
-                size="small"
-                inputProps={{ 'aria-label': '영문' }}
-                value={draft.englishTerm}
-                disabled={!editable || Boolean(saving)}
-                onChange={(e) => update(term, { englishTerm: e.target.value })}
-                fullWidth
-                sx={{ gridColumn: 2, gridRow: 2 }}
-              />
-              {editable || onDelete ? (
+              {isEditing ? null : (
+                <Typography
+                  sx={{ gridColumn: 2, gridRow: 2, overflowWrap: 'anywhere', fontSize: '1rem', lineHeight: 1.6 }}
+                >
+                  {term.englishTerm}
+                </Typography>
+              )}
+              {isEditing ? (
+                <TextField
+                  size="small"
+                  inputProps={{ 'aria-label': getLangText(LANG_KEYS.TERM_SESSION_ENGLISH, lang) }}
+                  value={draft.englishTerm}
+                  disabled={!editable || Boolean(saving)}
+                  onChange={(e) => update(term, { englishTerm: e.target.value })}
+                  fullWidth
+                  sx={{ gridColumn: 2, gridRow: 2 }}
+                />
+              ) : null}
+              {editable && !isEditing ? (
+                <GlassButton
+                  size="small"
+                  onClick={() => {
+                    setDrafts((current) => ({
+                      ...current,
+                      [term.termId]: { koreanTerm: term.koreanTerm, englishTerm: term.englishTerm },
+                    }));
+                    setEditing((current) => ({ ...current, [term.termId]: true }));
+                  }}
+                >
+                  {getLangText(LANG_KEYS.TERM_SESSION_EDIT, lang)}
+                </GlassButton>
+              ) : null}
+              {isEditing || (!editable && onDelete) ? (
                 <Stack
                   direction="row"
                   spacing={0.5}
                   sx={{ gridColumn: 3, gridRow: '1 / span 2', alignItems: 'stretch' }}
                 >
-                  {editable ? (
+                  {isEditing ? (
                     <GlassButton
                       colorVariant="gold"
                       size="small"
@@ -146,12 +178,19 @@ const TermRows: FC<{
                         setSaving(term.termId);
                         try {
                           await onSave(term, draft);
+                          setDrafts((current) => ({ ...current, [term.termId]: draft }));
+                          setEditing((current) => ({ ...current, [term.termId]: false }));
+                        } catch (e) {
+                          addToast(
+                            getClientErrorMessage(e, getLangText(LANG_KEYS.TERM_SESSION_SAVE_ERROR, lang)),
+                            'error',
+                          );
                         } finally {
                           setSaving(undefined);
                         }
                       }}
                     >
-                      저장
+                      {getLangText(LANG_KEYS.TERM_SESSION_SAVE, lang)}
                     </GlassButton>
                   ) : null}
                   {/* Delete sits beside Save and never replaces it: a correction and a removal are
@@ -164,8 +203,8 @@ const TermRows: FC<{
                     <GlassButton
                       colorVariant="error"
                       size="small"
-                      aria-label={`${term.koreanTerm} 매핑 삭제`}
-                      title="이 매핑을 삭제합니다. 대화 원문과 임포트된 요약은 그대로 보존됩니다."
+                      aria-label={formatLang(LANG_KEYS.TERM_SESSION_DELETE_ARIA, { term: term.koreanTerm }, lang)}
+                      title={getLangText(LANG_KEYS.TERM_SESSION_DELETE_TITLE, lang)}
                       sx={{
                         width: 'auto',
                         minWidth: { xs: 56, sm: 'auto' },
@@ -176,7 +215,7 @@ const TermRows: FC<{
                       disabled={Boolean(saving)}
                       onClick={() => onDelete(term)}
                     >
-                      삭제
+                      {getLangText(LANG_KEYS.TERM_SESSION_DELETE, lang)}
                     </GlassButton>
                   ) : null}
                 </Stack>
@@ -201,8 +240,12 @@ export const SessionTermPage: FC<SessionTermPageProps> = ({
   onApplyTermChange,
   onCharacterTermsChanged,
 }) => {
+  const { lang } = useLanguage();
   const [newSession, setNewSession] = useState<Draft>({ koreanTerm: '', englishTerm: '' });
   const [newCharacter, setNewCharacter] = useState<Draft>({ koreanTerm: '', englishTerm: '' });
+  const [addingSession, setAddingSession] = useState(false);
+  const [addingCharacter, setAddingCharacter] = useState(false);
+  const addingRef = useRef({ session: false, character: false });
   const [error, setError] = useState<string>();
   const [deleteTarget, setDeleteTarget] = useState<TermDeleteTarget>();
   /**
@@ -230,7 +273,11 @@ export const SessionTermPage: FC<SessionTermPageProps> = ({
   const save = async (scope: 'session' | 'character') => {
     const draft = scope === 'session' ? newSession : newCharacter;
     if (!draft.koreanTerm.trim() || !draft.englishTerm.trim()) return;
+    if (addingRef.current[scope]) return;
+    addingRef.current[scope] = true;
+    const setAdding = scope === 'session' ? setAddingSession : setAddingCharacter;
     try {
+      setAdding(true);
       setError(undefined);
       if (scope === 'session') {
         await onSaveSessionTerm({
@@ -248,16 +295,19 @@ export const SessionTermPage: FC<SessionTermPageProps> = ({
         setNewCharacter({ koreanTerm: '', englishTerm: '' });
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : '고유명사를 저장하지 못했습니다.');
+      setError(getClientErrorMessage(e, getLangText(LANG_KEYS.TERM_SESSION_SAVE_ERROR, lang)));
+    } finally {
+      addingRef.current[scope] = false;
+      setAdding(false);
     }
   };
   return (
     <Box sx={{ height: '100%', overflowY: 'auto', maxWidth: 1100, mx: 'auto', p: { xs: 2, sm: 3 } }}>
       <Typography variant="h5" sx={{ mb: 0.5 }}>
-        고유명사
+        {getLangText(LANG_KEYS.TERM_SESSION_TITLE, lang)}
       </Typography>
       <Typography color="text.secondary" sx={{ mb: 2 }}>
-        등장하는 고유명사의 공식 영어 표기를 지정할 수 있습니다.
+        {getLangText(LANG_KEYS.TERM_SESSION_INTRO, lang)}
       </Typography>
       {error ? (
         <Alert severity="error" sx={{ mb: 2 }}>
@@ -266,12 +316,16 @@ export const SessionTermPage: FC<SessionTermPageProps> = ({
       ) : null}
       <Accordion defaultExpanded={false} disableGutters>
         <AccordionSummary>
-          <Typography fontWeight={700}>캐릭터 고유명사 ({characterTerms.length})</Typography>
+          <Typography fontWeight={700}>
+            {formatLang(LANG_KEYS.TERM_SESSION_CHARACTER_COUNT, { count: characterTerms.length }, lang)}
+          </Typography>
         </AccordionSummary>
         <AccordionDetails>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
-            캐릭터 전체에 적용되는 기본 표기입니다.{' '}
-            {canEditCharacterTerms ? '캐릭터 제작자만 편집할 수 있습니다.' : '읽기 전용입니다.'}
+            {getLangText(LANG_KEYS.TERM_SESSION_CHARACTER_INFO, lang)}{' '}
+            {canEditCharacterTerms
+              ? getLangText(LANG_KEYS.TERM_SESSION_OWNER_EDIT, lang)
+              : getLangText(LANG_KEYS.TERM_SESSION_READ_ONLY, lang)}
           </Typography>
           <TermRows
             terms={characterTerms}
@@ -297,34 +351,39 @@ export const SessionTermPage: FC<SessionTermPageProps> = ({
               }}
             >
               <Typography variant="body2" color="text.secondary" sx={{ alignSelf: 'center' }}>
-                원어
+                {getLangText(LANG_KEYS.TERM_SESSION_SOURCE, lang)}
               </Typography>
               <TextField
                 size="small"
-                inputProps={{ 'aria-label': '원어' }}
+                inputProps={{ 'aria-label': getLangText(LANG_KEYS.TERM_SESSION_SOURCE, lang) }}
                 value={newCharacter.koreanTerm}
                 onChange={(e) => setNewCharacter({ ...newCharacter, koreanTerm: e.target.value })}
+                disabled={addingCharacter}
                 fullWidth
               />
               <Box sx={{ gridColumn: 1, gridRow: 2 }}>
                 <Typography variant="body2" color="text.secondary" sx={{ alignSelf: 'center' }}>
-                  영문
+                  {getLangText(LANG_KEYS.TERM_SESSION_ENGLISH, lang)}
                 </Typography>
               </Box>
               <TextField
                 size="small"
-                inputProps={{ 'aria-label': '영문' }}
+                inputProps={{ 'aria-label': getLangText(LANG_KEYS.TERM_SESSION_ENGLISH, lang) }}
                 value={newCharacter.englishTerm}
                 onChange={(e) => setNewCharacter({ ...newCharacter, englishTerm: e.target.value })}
+                disabled={addingCharacter}
                 fullWidth
                 sx={{ gridColumn: 2, gridRow: 2 }}
               />
               <GlassButton
                 colorVariant="silver"
                 onClick={() => void save('character')}
+                disabled={addingCharacter || !newCharacter.koreanTerm.trim() || !newCharacter.englishTerm.trim()}
                 sx={{ minWidth: 56, px: 1, height: '100%', gridColumn: 3, gridRow: '1 / span 2' }}
               >
-                추가
+                {addingCharacter
+                  ? getLangText(LANG_KEYS.TERM_SESSION_SAVING, lang)
+                  : getLangText(LANG_KEYS.TERM_SESSION_ADD, lang)}
               </GlassButton>
             </Box>
           ) : null}
@@ -333,7 +392,9 @@ export const SessionTermPage: FC<SessionTermPageProps> = ({
       <Divider sx={{ my: 2 }} />
       <Accordion defaultExpanded disableGutters>
         <AccordionSummary>
-          <Typography fontWeight={700}>세션 고유명사 ({sessionTerms.length})</Typography>
+          <Typography fontWeight={700}>
+            {formatLang(LANG_KEYS.TERM_SESSION_SESSION_COUNT, { count: sessionTerms.length }, lang)}
+          </Typography>
         </AccordionSummary>
         <AccordionDetails>
           <TermRows
@@ -359,34 +420,39 @@ export const SessionTermPage: FC<SessionTermPageProps> = ({
             }}
           >
             <Typography variant="body2" color="text.secondary" sx={{ alignSelf: 'center' }}>
-              원어
+              {getLangText(LANG_KEYS.TERM_SESSION_SOURCE, lang)}
             </Typography>
             <TextField
               size="small"
-              inputProps={{ 'aria-label': '원어' }}
+              inputProps={{ 'aria-label': getLangText(LANG_KEYS.TERM_SESSION_SOURCE, lang) }}
               value={newSession.koreanTerm}
               onChange={(e) => setNewSession({ ...newSession, koreanTerm: e.target.value })}
+              disabled={addingSession}
               fullWidth
             />
             <Box sx={{ gridColumn: 1, gridRow: 2 }}>
               <Typography variant="body2" color="text.secondary" sx={{ alignSelf: 'center' }}>
-                영문
+                {getLangText(LANG_KEYS.TERM_SESSION_ENGLISH, lang)}
               </Typography>
             </Box>
             <TextField
               size="small"
-              inputProps={{ 'aria-label': '영문' }}
+              inputProps={{ 'aria-label': getLangText(LANG_KEYS.TERM_SESSION_ENGLISH, lang) }}
               value={newSession.englishTerm}
               onChange={(e) => setNewSession({ ...newSession, englishTerm: e.target.value })}
+              disabled={addingSession}
               fullWidth
               sx={{ gridColumn: 2, gridRow: 2 }}
             />
             <GlassButton
               colorVariant="silver"
               onClick={() => void save('session')}
+              disabled={addingSession || !newSession.koreanTerm.trim() || !newSession.englishTerm.trim()}
               sx={{ minWidth: 56, px: 1, height: '100%', gridColumn: 3, gridRow: '1 / span 2' }}
             >
-              추가
+              {addingSession
+                ? getLangText(LANG_KEYS.TERM_SESSION_SAVING, lang)
+                : getLangText(LANG_KEYS.TERM_SESSION_ADD, lang)}
             </GlassButton>
           </Box>
         </AccordionDetails>

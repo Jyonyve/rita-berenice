@@ -25,6 +25,10 @@ export interface ChatMessageMetadata {
   generationId?: string;
   /** Opaque idempotency fingerprint; contains no generation memo text. */
   generationFingerprint?: string;
+  /** Stable identity of one length-limited continuation attempt, persisted for replay safety. */
+  continuationId?: string;
+  /** Source temp-turn version consumed by this continuation; allows replay after a lost completion event. */
+  continuedFromUpdatedAt?: string;
   /** A server-authored story action has no user-authored entries. */
   actionKind?: 'continue';
   /** Optional tracker is auxiliary metadata and never part of narrative entries. */
@@ -173,6 +177,8 @@ export interface TempChatTurnMetadata {
   updatedAt: string;
   setCount: number;
   fixedSetNo: number; // if none of them fixed, default -1
+  /** Server-owned identity for the sequence-zero first-message candidate. */
+  initialFirstMessageSetNo?: number;
 }
 
 export interface TempChatTurn extends TempChatTurnMetadata {

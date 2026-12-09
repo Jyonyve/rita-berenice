@@ -1,14 +1,14 @@
 export const superTokenUiStyle = `
         [data-supertokens~=container] {
-            --palette-background: 51, 51, 51;
-            --palette-inputBackground: 41, 41, 41;
-            --palette-inputBorder: 41, 41, 41;
-            --palette-textTitle: 255, 255, 255;
-            --palette-textLabel: 255, 255, 255;
-            --palette-textPrimary: 255, 255, 255;
-            --palette-error: 173, 46, 46;
-            --palette-textInput: 169, 169, 169;
-            --palette-textLink: 114,114,114;
-            --palette-textGray: 158, 158, 158;
+            --palette-background: var(--mui-palette-background-paper, 28, 28, 28);
+            --palette-inputBackground: var(--mui-palette-background-default, 18, 18, 18);
+            --palette-inputBorder: var(--mui-palette-divider, 120, 120, 120);
+            --palette-textTitle: var(--mui-palette-text-primary, 255, 255, 255);
+            --palette-textLabel: var(--mui-palette-text-primary, 255, 255, 255);
+            --palette-textPrimary: var(--mui-palette-text-primary, 255, 255, 255);
+            --palette-error: var(--mui-palette-error-main, 255, 120, 120);
+            --palette-textInput: var(--mui-palette-text-primary, 255, 255, 255);
+            --palette-textLink: var(--mui-palette-primary-main, 170, 200, 255);
+            --palette-textGray: var(--mui-palette-text-secondary, 210, 210, 210);
         }
     `;

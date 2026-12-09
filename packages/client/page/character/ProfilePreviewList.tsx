@@ -32,7 +32,7 @@ export const ProfilePreviewList: FC<{
         <ListItemText
           primary={
             <Typography role="alert" variant="body2" color="error">
-              {getClientErrorMessage(error, 'Could not load profiles.')}
+              {getClientErrorMessage(error, getLangText(LANG_KEYS.I18N_PROFILES_FAILED))}
             </Typography>
           }
         />

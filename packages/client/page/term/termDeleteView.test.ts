@@ -686,7 +686,7 @@ describe('buildDeleteReview', () => {
     const review = buildDeleteReview(indexDeletePreview(), LANG);
     const lineage = review.derivedArtifacts.filter((line) => /recorded source/.test(line));
     assert.equal(lineage.length, 0);
-    assert.ok(review.derivedArtifacts.some((line) => /4 search items need additional checking/.test(line)));
+    assert.ok(review.derivedArtifacts.some((line) => /4 search items lack per-term lineage/.test(line)));
   });
 
   it('reads search-index work from the plan’s own groups, not from legacyPropagation’s presence', () => {
@@ -726,7 +726,7 @@ describe('buildDeleteReview', () => {
     assert.doesNotMatch(all, /no paid/i);
     assert.doesNotMatch(all, /0 queued|0 paid/);
     // "No row lacking recorded lineage" is a provenance statement and survives on its own.
-    assert.ok(review.derivedArtifacts.some((line) => /No search data needing additional checking/.test(line)));
+    assert.ok(review.derivedArtifacts.some((line) => /No derived index rows.*lack recorded lineage/.test(line)));
   });
 
   it('makes no contradictory claim in Korean for the recorded-lineage-only delete', () => {
@@ -758,7 +758,7 @@ describe('buildDeleteReview', () => {
     assert.doesNotMatch(all, /필요하지 않|0건의 재구축/);
     // Provenance still stands on its own, so its absence is never read as "nothing was touched".
     assert.ok(
-      review.derivedArtifacts.some((line) => /추가 확인이 필요한 검색 데이터는/.test(line)),
+      review.derivedArtifacts.some((line) => /출처 기록이 없는 파생 인덱스 행이 없습니다/.test(line)),
       review.derivedArtifacts.join('\n'),
     );
   });
@@ -788,11 +788,11 @@ describe('buildDeleteReview', () => {
     const review = buildDeleteReview(preview(), LANG);
     assert.equal(review.derivedArtifacts[0], 'There is no search data to clean up automatically.');
     // Provenance is stated separately, so its absence is never read as "nothing was touched".
-    assert.equal(review.derivedArtifacts[1], 'No search data needing additional checking was in reach.');
+    assert.equal(review.derivedArtifacts[1], "No derived index rows in this character's scopes lack recorded lineage.");
 
     const korean = buildDeleteReview(preview(), 'kor');
     assert.equal(korean.derivedArtifacts[0], '자동으로 정리할 검색 데이터가 없어요.');
-    assert.equal(korean.derivedArtifacts[1], '추가 확인이 필요한 검색 데이터는 범위에 없었습니다.');
+    assert.equal(korean.derivedArtifacts[1], '이 캐릭터의 범위에 출처 기록이 없는 파생 인덱스 행이 없습니다.');
   });
 
   it('surfaces the paid-call notice a delete’s rebuilds cost, rather than reporting none', () => {
@@ -843,11 +843,8 @@ describe('server notice presentation', () => {
   it('keeps the server’s count when it translates a line, rather than paraphrasing the fact away', () => {
     // The server line is the only place the count exists; a translated sentence that dropped it would tell a
     // reviewer fewer occurrences survived than the server found.
-    const korean = localizeServerNotice(
-      '3 generated value(s) still contain the removed spelling. A delete does not choose a replacement spelling.',
-      'kor',
-    );
-    assert.equal(korean.kind, 'korean');
+    const korean = localizeServerNotice(formatLangText(LANG_KEYS.TERM_NOTICE_ORPHAN, { count: 3 }, 'eng'), 'kor');
+    assert.equal(korean.kind, 'localized');
     assert.match((korean as { text: string }).text, /^생성된 값 3개에/);
     assert.match((korean as { text: string }).text, /일반 명사/);
   });
@@ -856,31 +853,28 @@ describe('server notice presentation', () => {
     // These are the same occurrence count under two opposite answers, and conflating them would either hide
     // the question or assert an acknowledgement the reviewer never gave.
     const confirmed = localizeServerNotice(
-      '18 generated value(s) contain "Sample Word". You confirmed this is…',
+      formatLangText(LANG_KEYS.TERM_NOTICE_ORDINARY, { count: 18, spellings: 'Sample Word' }, 'eng'),
       'kor',
     );
-    const refused = localizeServerNotice('18 generated value(s) still contain the removed spelling.', 'kor');
-    assert.equal(confirmed.kind, 'korean');
-    assert.equal(refused.kind, 'korean');
+    const refused = localizeServerNotice(formatLangText(LANG_KEYS.TERM_NOTICE_ORPHAN, { count: 18 }, 'eng'), 'kor');
+    assert.equal(confirmed.kind, 'localized');
+    assert.equal(refused.kind, 'localized');
     assert.match((confirmed as { text: string }).text, /확인하셨으므로/);
     assert.match((refused as { text: string }).text, /직접 확인하거나/);
   });
 
-  it('substitutes its own Korean for the phase paragraphs it already restates from the plan', () => {
-    // Rendering these alongside the structured Korean summary would state one fact twice in two languages.
+  it('preserves unfamiliar server notices with known phase headings', () => {
     for (const prefix of [
       'Impact classification (Phase 2). 1 preserved, 0 to invalidate…',
       'Legacy scope propagation (Phase 6). 4 derived index row(s) record no per-term lineage…',
       'Execution (Phase 5/6). 4 derived index row(s) whose generator input…',
       'Artifact inventory (Phase 4, read-only - nothing is cleaned up…).',
     ]) {
-      assert.deepEqual(localizeServerNotice(prefix, 'kor'), { kind: 'covered' });
+      assert.deepEqual(localizeServerNotice(prefix, 'kor'), { kind: 'raw', text: prefix });
     }
   });
 
   it('falls back to the original the moment a server sentence stops matching', () => {
-    // The presentation mapping is a prefix match, so a reworded server line must degrade to visible English
-    // rather than to a wrong Korean sentence or a dropped line.
     const reordered = 'Our impact classification (Phase 2). 1 preserved…';
     assert.deepEqual(localizeServerNotice(reordered, 'kor'), { kind: 'raw', text: reordered });
     // A reworded orphan sentence no longer matches either, so its count stops being asserted as the server's
@@ -895,7 +889,10 @@ describe('server notice presentation', () => {
       blocked: ['a blocker'],
     });
     const review = buildDeleteReview(plan, 'kor');
-    assert.deepEqual(review.warnings, [{ kind: 'raw', text: 'a warning' }, { kind: 'covered' }]);
+    assert.deepEqual(review.warnings, [
+      { kind: 'raw', text: 'a warning' },
+      { kind: 'raw', text: plan.warnings[1] },
+    ]);
     assert.deepEqual(review.blockers, [{ kind: 'raw', text: 'a blocker' }]);
   });
 });
@@ -1276,7 +1273,7 @@ describe('the default view is readable without any technical vocabulary', () => 
     // The counterpart to the simplification: a refusal must be *more* prominent, not less. Collapsing a
     // refusal behind a disclosure would hide the one thing that stops a destructive action.
     const blocked = preview(false);
-    blocked.blocked = ['3 generated value(s) still contain the removed spelling.'];
+    blocked.blocked = [formatLangText(LANG_KEYS.TERM_NOTICE_ORPHAN, { count: 3 }, 'eng')];
     const refusal = buildDeleteRefusal(blocked, 'kor');
     assert.ok(refusal);
     assert.equal(refusal.headline, '지금은 삭제할 수 없어요.');

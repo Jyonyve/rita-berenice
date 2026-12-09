@@ -40,6 +40,7 @@ export const AiModelSelector = ({
   disableMenuTransition = false,
   compact = false,
   disabled = false,
+  headerOwned = false,
 }: {
   modelName: string;
   onAiModel: (modelName: string) => void;
@@ -47,6 +48,7 @@ export const AiModelSelector = ({
   disableMenuTransition?: boolean;
   compact?: boolean;
   disabled?: boolean;
+  headerOwned?: boolean;
 }) => {
   const handleModelChange = (eventValue: string) => {
     onAiModel(eventValue);
@@ -161,6 +163,7 @@ export const AiModelSelector = ({
           },
         })}
         MenuProps={{
+          id: headerOwned ? 'chat-header-model-select' : undefined,
           transitionDuration: disableMenuTransition ? 0 : undefined,
           PaperProps: {
             className: 'hide-scrollbar',

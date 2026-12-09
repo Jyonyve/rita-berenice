@@ -1,6 +1,6 @@
 // src/client/hooks/useOrchestrationApi.ts
 
-import { useMutation } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient, consumeNdjsonStream, genApiUrl } from '../../util/clientApiHelpers.js';
 import { MODULE_NAMES } from '@rita-berenice/shared/config';
 import { ChatTurn, ChatTurnCdo, TempChatTurn } from '@rita-berenice/shared/domain';
@@ -14,6 +14,11 @@ import {
 } from '@rita-berenice/shared/api';
 import { ApiError } from '@rita-berenice/shared/domain';
 import type { ClientStreamTiming } from '../../util/streamTimingUtils.js';
+
+// Preserve the stream's diagnostic and public message separately, including
+// actionable provider-key details used by the common error presentation.
+export const streamErrorToApiError = (event: Extract<ReceiveBotResponseStreamEvent, { type: 'error' }>): ApiError =>
+  new ApiError(500, event.message, event.clientMessage, { code: event.code, keyType: event.keyType });
 
 interface ReceiveBotResponseStreamVariables {
   request: ReceiveBotResponseRequest;
@@ -41,6 +46,11 @@ interface ContinueTempResponseStreamVariables {
  * refactored for TanStack Query.
  */
 export const useOrchestrationApi = () => {
+  const queryClient = useQueryClient();
+  const refreshSession = (sessionId: string) => {
+    void queryClient.invalidateQueries({ queryKey: ['sessions', 'detail', 'getSession', sessionId] });
+    void queryClient.invalidateQueries({ queryKey: ['sessions', 'list'] });
+  };
   const MODULE_NAME = MODULE_NAMES.ORCHESTRATION;
 
   const enqueueFinalization = useMutation<EnqueueFinalizationResponse, Error, EnqueueFinalizationVariables>({
@@ -49,6 +59,7 @@ export const useOrchestrationApi = () => {
       const response = await apiClient.post<EnqueueFinalizationResponse>(url, cdo, { signal });
       return response.data;
     },
+    onSuccess: (_, { cdo }) => refreshSession(cdo.sessionId),
   });
 
   const waitForFinalizationJob = async (
@@ -109,10 +120,7 @@ export const useOrchestrationApi = () => {
             case 'error':
               // `details` carries the actionable-failure marker (missing/rejected API key)
               // so the caller can prompt for the key instead of only printing text.
-              throw new ApiError(500, event.message, event.clientMessage, {
-                code: event.code,
-                keyType: event.keyType,
-              });
+              throw streamErrorToApiError(event);
           }
         },
         signal,
@@ -124,6 +132,7 @@ export const useOrchestrationApi = () => {
       }
       return completedTurn;
     },
+    onSuccess: ({ sessionId }) => refreshSession(sessionId),
   });
 
   const continueTempResponse = useMutation<TempChatTurn, Error, ContinueTempResponseStreamVariables>({
@@ -146,10 +155,7 @@ export const useOrchestrationApi = () => {
               completedTurn = event.data;
               break;
             case 'error':
-              throw new ApiError(500, event.message, event.clientMessage, {
-                code: event.code,
-                keyType: event.keyType,
-              });
+              throw streamErrorToApiError(event);
           }
         },
         signal,
@@ -159,6 +165,7 @@ export const useOrchestrationApi = () => {
       if (!completedTurn) throw new ApiError(502, 'The continuation stream ended before completion.');
       return completedTurn;
     },
+    onSuccess: ({ sessionId }) => refreshSession(sessionId),
   });
 
   return { receiveBotResponse, continueTempResponse, enqueueFinalization, waitForFinalizationJob };

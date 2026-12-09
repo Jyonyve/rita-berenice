@@ -17,17 +17,22 @@ import {
 } from '@mui/material';
 import { useChatApi, useLlmApi, useOrchestrationApi, useTempChatApi, useSessionApi } from '../../hook/api/index.js';
 import { useChatState } from '../../hook/state/useChatState.js';
+import { isOwnedTempTurn } from './chatViewerBoundary.js';
 import { GlassButton, GlassPaper, GlassPortrait } from '../../layout/component/glass/index.js';
-import { containerSpacing } from '../../style/index.js';
+import { containerSpacing, getLandscapeColumnSx, landscapeLayout } from '../../style/index.js';
 import { chatSurfaceStyles } from '../../style/chatStyles.js';
 import { mobileVisualViewportDialogSx } from '../../style/mobileDialogStyles.js';
 import { useEmotionContext } from './ChatPageLoader.jsx';
-import { getLangAlertText, getLangText, parseTextToEntries } from '../../util/index.js';
+import { useChatTurnEditorViewport } from './useChatTurnEditorViewport.js';
+import { applyConfirmedTurnEdit } from './confirmedTurnEdit.js';
+import { getLangAlertText, getLangText, parseEntriesToText, parseTextToEntries } from '../../util/index.js';
 import { getCharacterImageArray } from '../../util/portraitUtils.js';
 import { getClientErrorMessage } from '../../util/clientApiHelpers.js';
 import { createClientStreamTiming } from '../../util/streamTimingUtils.js';
 import { canDispatchReroll, type RerollDisplayPhase, type TempTurnEditState } from './rerollDisplay.js';
 import { useResponsive } from '../../hook/useResponsive.js';
+import { useToast } from '../../provider/ToastProvider.js';
+import { useLanguage } from '../../provider/LanguageProvider.js';
 import { preloadImage, usePreloadImages } from '../../hook/useImagePreload.js';
 import { DEFAULT_CHAT_MODEL, DEFAULT_EMOTION, LANG_KEYS } from '@rita-berenice/shared/config';
 import {
@@ -54,6 +59,7 @@ import {
   buildCandidateFinalizationCdo,
   buildEditRerollInput,
   getGeneratedCandidateIndex,
+  getRefreshedCandidateIndex,
   getRerollRequestContext,
   getSavedCandidateRequest,
 } from './actionTurnDisplay.js';
@@ -76,6 +82,9 @@ import {
   writeChatFontSize,
   writeChatFontWeight,
 } from './chatFontSize.js';
+
+const tabletLandscapeChatColumnsMediaQuery =
+  '@media (orientation: landscape) and (pointer: coarse) and (min-width: 900px) and (max-width: 1440px) and (min-height: 600px)';
 
 /**
  * Recognises the actionable API key failures the server marks, and renders them in the
@@ -113,12 +122,14 @@ export const ChatPage: FC<{
   profileAvatarUrl,
   onMobileInputFocusChange,
 }) => {
+  useChatTurnEditorViewport();
+  const { addToast } = useToast();
+  const { lang } = useLanguage();
   const { receiveBotResponse, continueTempResponse, enqueueFinalization, waitForFinalizationJob } =
     useOrchestrationApi();
   const { saveTempChatTurn, getTempChatTurn, deleteTempChatTurn } = useTempChatApi();
   const { updateChatTurn, deleteChatTurnsFromSequence } = useChatApi();
-  const { updateSessionOnNewMessage, updateSessionUserNote, updateSessionContentPolicy, updateSessionTrackerPreset } =
-    useSessionApi();
+  const { updateSessionUserNote, updateSessionContentPolicy, updateSessionTrackerPreset } = useSessionApi();
   const { getModelCatalog } = useLlmApi();
   const { data: modelCatalog } = getModelCatalog();
   const sessionId = sessionInfo.sessionId;
@@ -179,8 +190,14 @@ export const ChatPage: FC<{
     addChatTurn,
     changeTempChatTurn,
     removeChatTurnsFromSequence,
+    loadOlder,
+    retryHistory,
+    historySyncFailed,
     getNextSequence,
   } = useChatState(sessionId);
+  const [currentTempSetNo, setCurrentTempSetNo] = useState(0);
+  const selectedTempCandidateSnapshot = useRef({ turn: tempChatTurn, index: currentTempSetNo });
+  selectedTempCandidateSnapshot.current = { turn: tempChatTurn, index: currentTempSetNo };
 
   const tempSequence = useMemo(() => {
     if (isLoadingHistory) {
@@ -189,17 +206,18 @@ export const ChatPage: FC<{
     return chatTurns.length > 0 ? getNextSequence() : 0;
   }, [isLoadingHistory, chatTurns, getNextSequence]);
 
-  const { data: tempTurnRes } = getTempChatTurn(sessionId, tempSequence);
+  const { data: tempTurnRes } = getTempChatTurn(sessionId, tempSequence, userId);
 
   useEffect(() => {
-    if (tempTurnRes?.tempChatTurn) {
-      changeTempChatTurn(tempTurnRes?.tempChatTurn);
-      setCurrentTempSetNo(tempTurnRes?.tempChatTurn.chatTurnSets.length - 1);
+    const incomingTurn = tempTurnRes?.tempChatTurn;
+    if (isOwnedTempTurn(incomingTurn, userId, sessionId, tempSequence) && incomingTurn) {
+      changeTempChatTurn(incomingTurn);
+      const previousSelection = selectedTempCandidateSnapshot.current;
+      setCurrentTempSetNo(getRefreshedCandidateIndex(previousSelection.turn, previousSelection.index, incomingTurn));
     }
-  }, [tempTurnRes]);
+  }, [tempTurnRes, sessionId, userId, tempSequence, changeTempChatTurn]);
 
   // --- STATE (simplified - no image state) ---
-  const [currentTempSetNo, setCurrentTempSetNo] = useState(0);
   const [userInput, setUserInput] = useState('');
   const [userNote, setUserNote] = useState(sessionInfo.userNote);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -207,6 +225,8 @@ export const ChatPage: FC<{
   const [streamingStage, setStreamingStage] = useState<ChatGenerationStage>();
   const [rerollPhase, setRerollPhase] = useState<RerollDisplayPhase>('idle');
   const streamEntryParserRef = useRef(new StreamingChatEntryParser());
+  const pendingContinuationRef = useRef<{ scope: string; continuationId: string } | undefined>(undefined);
+  const continuationInFlightRef = useRef(false);
   const tempTurnEditStateRef = useRef<TempTurnEditState>({ isEditing: false, isSaving: false });
   const streamAbortControllerRef = useRef<AbortController>(undefined);
   const finalizationControllersRef = useRef(new Set<AbortController>());
@@ -214,10 +234,48 @@ export const ChatPage: FC<{
   // Set when a send fails because the user's API key is missing or was refused, so the
   // input area can open the key dialog on the right provider instead of just showing text.
   const [apiKeyPrompt, setApiKeyPrompt] = useState<ApiKeyType>();
-  const [modelName, setModelName] = useState(DEFAULT_CHAT_MODEL);
+  const modelStorageKey = `rita:chat-model:${userId}:${sessionId}`;
+  const [modelSelection, setModelSelection] = useState<{ key: string; id?: string }>();
+  const explicitModel = modelSelection?.key === modelStorageKey ? modelSelection.id : undefined;
+  const catalogModels = modelCatalog?.models;
+  const validExplicitModel =
+    explicitModel && (!catalogModels?.length || catalogModels.some(({ id }) => id === explicitModel));
+  const modelName =
+    (validExplicitModel ? explicitModel : undefined) ??
+    catalogModels?.find(({ platform, provider }) => platform === 'openrouter' && provider === 'google')?.id ??
+    DEFAULT_CHAT_MODEL;
+
+  useEffect(() => {
+    try {
+      setModelSelection({ key: modelStorageKey, id: window.localStorage.getItem(modelStorageKey) || undefined });
+    } catch {
+      setModelSelection({ key: modelStorageKey });
+    }
+  }, [modelStorageKey]);
   const [displayMode, setDisplayMode] = useState<ChatDisplayMode>(DEFAULT_CHAT_DISPLAY_MODE);
   const [chatFontSize, setChatFontSize] = useState<ChatFontSize>(DEFAULT_CHAT_FONT_SIZE);
   const [chatFontWeight, setChatFontWeight] = useState<ChatFontWeight>(DEFAULT_CHAT_FONT_WEIGHT);
+  // Preserve choices stored when the control was labeled text glow.
+  const glowStorageKey = `rita:chat-text-glow:${userId}`;
+  const [scrollGlowPreference, setScrollGlowPreference] = useState<{ key: string; enabled: boolean }>();
+  const scrollGlowEnabled = scrollGlowPreference?.key === glowStorageKey ? scrollGlowPreference.enabled : true;
+
+  useEffect(() => {
+    try {
+      setScrollGlowPreference({ key: glowStorageKey, enabled: window.localStorage.getItem(glowStorageKey) !== 'off' });
+    } catch {
+      setScrollGlowPreference({ key: glowStorageKey, enabled: true });
+    }
+  }, [glowStorageKey]);
+
+  const handleScrollGlowEnabled = (enabled: boolean) => {
+    setScrollGlowPreference({ key: glowStorageKey, enabled });
+    try {
+      window.localStorage.setItem(glowStorageKey, enabled ? 'on' : 'off');
+    } catch {
+      // The in-memory preference still works when storage is unavailable.
+    }
+  };
   const [contentPolicy, setContentPolicy] = useState<SessionContentPolicy>(sessionInfo.contentPolicy ?? 'general');
   const [isContentPolicyUpdating, setIsContentPolicyUpdating] = useState(false);
   const [trackerPresetId, setTrackerPresetId] = useState(sessionInfo.trackerPresetId ?? '');
@@ -239,6 +297,7 @@ export const ChatPage: FC<{
   const [isUserNoteModalOpen, setIsUserNoteModalOpen] = useState(false);
   const [editingUserNote, setEditingUserNote] = useState(sessionInfo.userNote);
   const [isUserNoteSaving, setIsUserNoteSaving] = useState(false);
+  const userNoteSaveInFlight = useRef(false);
 
   useEffect(
     () => () => {
@@ -286,17 +345,21 @@ export const ChatPage: FC<{
   }, [isUserNoteSaving]);
 
   const handleSaveUserNote = useCallback(async () => {
+    if (userNoteSaveInFlight.current) return;
+    userNoteSaveInFlight.current = true;
     setIsUserNoteSaving(true);
     try {
       await updateSessionUserNote({ sessionId, userNote: editingUserNote });
       setUserNote(editingUserNote);
       setIsUserNoteModalOpen(false);
+      addToast(`${getLangText(LANG_KEYS.USER_NOTE)} · ${getLangText(LANG_KEYS.SAVE_SUCCESS)}`, 'success');
     } catch (error) {
       setPageError(getClientErrorMessage(error, getLangText(LANG_KEYS.USER_NOTE_SAVE_FAILED)));
     } finally {
+      userNoteSaveInFlight.current = false;
       setIsUserNoteSaving(false);
     }
-  }, [editingUserNote, sessionId, updateSessionUserNote]);
+  }, [addToast, editingUserNote, sessionId, updateSessionUserNote]);
 
   const handleContentPolicy = useCallback(
     async (nextPolicy: SessionContentPolicy) => {
@@ -307,7 +370,7 @@ export const ChatPage: FC<{
         await updateSessionContentPolicy({ sessionId, contentPolicy: nextPolicy });
       } catch (error) {
         setContentPolicy(previousPolicy);
-        const message = getClientErrorMessage(error, 'Failed to update session policy.');
+        const message = getClientErrorMessage(error, getLangText(LANG_KEYS.I18N_POLICY_FAILED));
         setPageError(message);
       } finally {
         setIsContentPolicyUpdating(false);
@@ -325,7 +388,7 @@ export const ChatPage: FC<{
         await updateSessionTrackerPreset({ sessionId, ...(nextId ? { trackerPresetId: nextId } : {}) });
       } catch (error) {
         setTrackerPresetId(previousId);
-        setPageError(getClientErrorMessage(error, 'Failed to update the conversation tracker.'));
+        setPageError(getClientErrorMessage(error, getLangText(LANG_KEYS.I18N_TRACKER_FAILED)));
       } finally {
         setIsTrackerPresetUpdating(false);
       }
@@ -365,18 +428,20 @@ export const ChatPage: FC<{
     }
   }, [focusedTurnIndex, currentTempSetNo, allTurns, handleCharacterImage]);
 
-  useEffect(() => {
-    if (!modelCatalog?.models.length) return;
-    if (!modelCatalog.models.some((model) => model.id === modelName)) {
-      setModelName(modelCatalog.models[0].id);
-    }
-  }, [modelCatalog, modelName]);
-
   const clearApiKeyPrompt = useCallback(() => setApiKeyPrompt(undefined), []);
 
-  const handleAiModel = useCallback((selectedModelName: string) => {
-    setModelName(selectedModelName);
-  }, []);
+  const handleAiModel = useCallback(
+    (selectedModelName: string) => {
+      setModelSelection({ key: modelStorageKey, id: selectedModelName });
+      setApiKeyPrompt(undefined);
+      try {
+        window.localStorage.setItem(modelStorageKey, selectedModelName);
+      } catch {
+        /* Keep the choice in memory if storage is unavailable. */
+      }
+    },
+    [modelStorageKey],
+  );
 
   const handleDisplayMode = useCallback(
     (mode: ChatDisplayMode) => {
@@ -460,7 +525,6 @@ export const ChatPage: FC<{
     streamAbortControllerRef.current?.abort();
     const streamController = new AbortController();
     streamAbortControllerRef.current = streamController;
-
     let newTempTurnResult: Awaited<ReturnType<typeof receiveBotResponse.mutateAsync>> | undefined;
 
     try {
@@ -516,18 +580,15 @@ export const ChatPage: FC<{
 
         // 3. Update UI state with the new temp turn
         changeTempChatTurn(newTempTurnResult);
-        setCurrentTempSetNo(0);
-        handleCharacterImage(newTempTurnResult.chatTurnSets[0].response.emotion);
+        const candidateIndex = getGeneratedCandidateIndex(
+          newTempTurnResult.chatTurnSets,
+          streamTiming.correlationId,
+          0,
+        );
+        setCurrentTempSetNo(candidateIndex);
+        handleCharacterImage(newTempTurnResult.chatTurnSets[candidateIndex]?.response.emotion);
         setFocusedTurnIndex(chatTurns.length + (heldTurnFixed ? 1 : 0));
         setUserInput('');
-
-        // Update session with latest character message
-        updateSessionOnNewMessage({
-          sessionId,
-          latestCharMessage: JSON.stringify({
-            latestCharMessage: newTempTurnResult.chatTurnSets[0].response.entries,
-          }),
-        });
       }
     } catch (err: any) {
       if (!streamController.signal.aborted) {
@@ -537,7 +598,7 @@ export const ChatPage: FC<{
           setPageError(apiKeyFailure.message);
           setApiKeyPrompt(apiKeyFailure.keyType);
         } else {
-          const message = getClientErrorMessage(err, 'Unable to send the message. Please try again.');
+          const message = getClientErrorMessage(err, getLangText(LANG_KEYS.I18N_SEND_FAILED));
           setPageError(message);
         }
       }
@@ -563,7 +624,6 @@ export const ChatPage: FC<{
     addChatTurn,
     changeTempChatTurn,
     getNextSequence,
-    updateSessionOnNewMessage,
     chatTurns.length, // Keep this dependency
   ]);
 
@@ -607,15 +667,10 @@ export const ChatPage: FC<{
         timing,
       });
       changeTempChatTurn(result);
-      setCurrentTempSetNo(0);
-      handleCharacterImage(result.chatTurnSets[0]?.response.emotion);
+      const candidateIndex = getGeneratedCandidateIndex(result.chatTurnSets, timing.correlationId, 0);
+      setCurrentTempSetNo(candidateIndex);
+      handleCharacterImage(result.chatTurnSets[candidateIndex]?.response.emotion);
       setFocusedTurnIndex(chatTurns.length);
-      const responseEntries = result.chatTurnSets[0]?.response.entries;
-      if (responseEntries)
-        updateSessionOnNewMessage({
-          sessionId,
-          latestCharMessage: JSON.stringify({ latestCharMessage: responseEntries }),
-        });
     } catch (error: unknown) {
       if (!streamController.signal.aborted) {
         const apiKeyFailure = readApiKeyFailure(error);
@@ -643,7 +698,6 @@ export const ChatPage: FC<{
     changeTempChatTurn,
     handleCharacterImage,
     chatTurns.length,
-    updateSessionOnNewMessage,
     setApiKeyPrompt,
   ]);
 
@@ -736,13 +790,6 @@ export const ChatPage: FC<{
           handleCharacterImage(result.chatTurnSets[newSetIndex].response.emotion);
           setCurrentTempSetNo(newSetIndex);
           setFocusedTurnIndex(chatTurns.length);
-
-          updateSessionOnNewMessage({
-            sessionId,
-            latestCharMessage: JSON.stringify({
-              latestCharMessage: result.chatTurnSets[newSetIndex].response.entries,
-            }),
-          });
           return true;
         }
         return false;
@@ -770,7 +817,6 @@ export const ChatPage: FC<{
       receiveBotResponse,
       changeTempChatTurn,
       handleCharacterImage,
-      updateSessionOnNewMessage,
       currentTempSetNo,
       chatTurns.length,
       isProcessing,
@@ -781,7 +827,9 @@ export const ChatPage: FC<{
 
   const handleContinueResponse = useCallback(async () => {
     const selectedSet = tempChatTurn?.chatTurnSets[currentTempSetNo];
-    if (!tempChatTurn || selectedSet?.response.generationStatus !== 'length_limited') return;
+    if (continuationInFlightRef.current || !tempChatTurn || selectedSet?.response.generationStatus !== 'length_limited')
+      return;
+    continuationInFlightRef.current = true;
 
     setIsProcessing(true);
     setPageError(undefined);
@@ -790,6 +838,11 @@ export const ChatPage: FC<{
     streamAbortControllerRef.current?.abort();
     const streamController = new AbortController();
     streamAbortControllerRef.current = streamController;
+    const continuationScope = `${sessionId}:${tempChatTurn.sequence}:${selectedSet.setNo}`;
+    const pendingContinuation = pendingContinuationRef.current;
+    const continuationId =
+      pendingContinuation?.scope === continuationScope ? pendingContinuation.continuationId : crypto.randomUUID();
+    pendingContinuationRef.current = { scope: continuationScope, continuationId };
 
     try {
       const streamTiming = createClientStreamTiming();
@@ -798,6 +851,8 @@ export const ChatPage: FC<{
           sessionId,
           sequence: tempChatTurn.sequence,
           setNo: selectedSet.setNo,
+          continuationId,
+          expectedUpdatedAt: tempChatTurn.updatedAt,
         },
         onDelta: (text) => {
           streamTiming.markFirstStateUpdate();
@@ -807,14 +862,11 @@ export const ChatPage: FC<{
         signal: streamController.signal,
         timing: streamTiming,
       });
+      if (pendingContinuationRef.current?.continuationId === continuationId) pendingContinuationRef.current = undefined;
       changeTempChatTurn(result);
       const continuedSet = result.chatTurnSets.find((candidate) => candidate.setNo === selectedSet.setNo);
       if (continuedSet) {
         handleCharacterImage(continuedSet.response.emotion);
-        updateSessionOnNewMessage({
-          sessionId,
-          latestCharMessage: JSON.stringify({ latestCharMessage: continuedSet.response.entries }),
-        });
       }
     } catch (error: unknown) {
       if (!streamController.signal.aborted) {
@@ -823,10 +875,11 @@ export const ChatPage: FC<{
           setPageError(apiKeyFailure.message);
           setApiKeyPrompt(apiKeyFailure.keyType);
         } else {
-          setPageError(getClientErrorMessage(error, 'Failed to continue the response. Please try again.'));
+          setPageError(getClientErrorMessage(error, getLangText(LANG_KEYS.I18N_CONTINUE_FAILED)));
         }
       }
     } finally {
+      continuationInFlightRef.current = false;
       setIsProcessing(false);
       resetStreamingEntries();
       setStreamingStage(undefined);
@@ -841,7 +894,6 @@ export const ChatPage: FC<{
     sessionId,
     changeTempChatTurn,
     handleCharacterImage,
-    updateSessionOnNewMessage,
     setApiKeyPrompt,
     appendStreamingDelta,
     resetStreamingEntries,
@@ -855,21 +907,33 @@ export const ChatPage: FC<{
       request: import('@rita-berenice/shared/domain').ChatMessage,
       responseText: string,
       trackerValues?: Record<string, string>,
+      editSnapshot?: { updatedAt: string; setNo: number },
     ): Promise<boolean> => {
       if (!tempChatTurn) return false;
 
       const currentTurnSet = tempChatTurn.chatTurnSets[currentTempSetNo];
       if (!currentTurnSet) return false;
+      if (
+        editSnapshot &&
+        (currentTurnSet.setNo !== editSnapshot.setNo || tempChatTurn.updatedAt !== editSnapshot.updatedAt)
+      ) {
+        setPageError(getLangText(LANG_KEYS.I18N_TEMP_CHANGED));
+        return false;
+      }
+      const response = {
+        ...currentTurnSet.response,
+        entries:
+          parseEntriesToText(currentTurnSet.response.entries) === responseText
+            ? currentTurnSet.response.entries
+            : parseTextToEntries(responseText),
+        ...(trackerValues && currentTurnSet.response.tracker
+          ? { tracker: { ...currentTurnSet.response.tracker, status: 'complete' as const, values: trackerValues } }
+          : {}),
+      };
       const updatedSet = {
         ...currentTurnSet,
         request,
-        response: {
-          ...currentTurnSet.response,
-          entries: parseTextToEntries(responseText),
-          ...(trackerValues && currentTurnSet.response.tracker
-            ? { tracker: { ...currentTurnSet.response.tracker, values: trackerValues } }
-            : {}),
-        },
+        response,
       };
       const updateTempTurn = {
         ...tempChatTurn,
@@ -877,34 +941,68 @@ export const ChatPage: FC<{
       };
 
       try {
-        updateTempTurn.updatedAt = (await saveTempChatTurn(updateTempTurn)).updatedAt;
+        const savedTurn = await saveTempChatTurn({
+          ...updateTempTurn,
+          updatedAt: editSnapshot?.updatedAt ?? tempChatTurn.updatedAt,
+          chatTurnSets: updateTempTurn.chatTurnSets.map((set) =>
+            set.setNo === currentTurnSet.setNo && trackerValues !== undefined
+              ? set
+              : { ...set, response: { ...set.response, tracker: undefined } },
+          ),
+        });
+        updateTempTurn.updatedAt = savedTurn.updatedAt;
         changeTempChatTurn(updateTempTurn);
         setPageError(undefined);
+        addToast(getLangText(LANG_KEYS.I18N_TEMP_SAVED), 'success');
         return true;
       } catch (error) {
         setPageError(getClientErrorMessage(error, getLangText(LANG_KEYS.TEMP_TURN_SAVE_FAILED)));
         return false;
       }
     },
-    [tempChatTurn, currentTempSetNo, saveTempChatTurn, changeTempChatTurn],
+    [tempChatTurn, currentTempSetNo, saveTempChatTurn, changeTempChatTurn, addToast, lang],
   );
 
   const handleUpdateFixedTurn = useCallback(
-    async (sequence: number, userText: string, botText: string, trackerValues?: Record<string, string>) => {
+    async (
+      sequence: number,
+      expectedUpdatedAt: string,
+      expectedTracker: import('@rita-berenice/shared/domain').DisplayTurn['response']['tracker'],
+      userText: string,
+      botText: string,
+      trackerValues?: Record<string, string>,
+    ) => {
       const existingTurn = chatTurns.find((turn) => turn.sequence === sequence);
       if (!existingTurn) return;
-      const request = { ...existingTurn.request, entries: parseTextToEntries(userText) };
+      const request = {
+        ...existingTurn.request,
+        entries:
+          parseEntriesToText(existingTurn.request.entries) === userText
+            ? existingTurn.request.entries
+            : parseTextToEntries(userText),
+      };
       const response = {
         ...existingTurn.response,
-        entries: parseTextToEntries(botText),
+        entries:
+          parseEntriesToText(existingTurn.response.entries) === botText
+            ? existingTurn.response.entries
+            : parseTextToEntries(botText),
         ...(trackerValues && existingTurn.response.tracker
-          ? { tracker: { ...existingTurn.response.tracker, values: trackerValues } }
+          ? { tracker: { ...existingTurn.response.tracker, status: 'complete' as const, values: trackerValues } }
           : {}),
       };
-      await updateChatTurn({ sessionId, sequence, request, response });
-      await addChatTurn({ ...existingTurn, request, response, updatedAt: new Date().toISOString() });
+      const savedTurn = await updateChatTurn({
+        sessionId,
+        sequence,
+        expectedUpdatedAt,
+        expectedTracker,
+        request,
+        response: trackerValues === undefined ? { ...response, tracker: undefined } : response,
+      });
+      await addChatTurn(applyConfirmedTurnEdit(existingTurn, request, response, savedTurn.updatedAt));
+      addToast(getLangText(LANG_KEYS.I18N_TURN_SAVED), 'success');
     },
-    [chatTurns, sessionId, updateChatTurn, addChatTurn],
+    [chatTurns, sessionId, updateChatTurn, addChatTurn, addToast, lang],
   );
 
   const handleDeleteTempTurn = useCallback(async () => {
@@ -913,7 +1011,8 @@ export const ChatPage: FC<{
     changeTempChatTurn(undefined);
     setCurrentTempSetNo(0);
     setFocusedTurnIndex(-1);
-  }, [sessionId, tempChatTurn, deleteTempChatTurn, changeTempChatTurn]);
+    addToast(getLangText(LANG_KEYS.I18N_TEMP_DELETED), 'success');
+  }, [sessionId, tempChatTurn, deleteTempChatTurn, changeTempChatTurn, addToast, lang]);
 
   const handleDeleteTurnsFromSequence = useCallback(
     async (sequence: number) => {
@@ -929,8 +1028,17 @@ export const ChatPage: FC<{
         changeTempChatTurn(undefined);
       }
       setFocusedTurnIndex(-1);
+      addToast(getLangText(LANG_KEYS.I18N_TURNS_DELETED), 'success');
     },
-    [sessionId, deleteChatTurnsFromSequence, removeChatTurnsFromSequence, tempChatTurn, changeTempChatTurn],
+    [
+      sessionId,
+      deleteChatTurnsFromSequence,
+      removeChatTurnsFromSequence,
+      tempChatTurn,
+      changeTempChatTurn,
+      addToast,
+      lang,
+    ],
   );
 
   const handleUserInput = (e: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
@@ -938,11 +1046,18 @@ export const ChatPage: FC<{
   };
 
   // --- RENDER ---
-  const isInputDisabled = isProcessing || (!!tempChatTurn && !tempChatTurn.chatTurnSets[0]?.response);
+  const isInputDisabled =
+    isLoadingHistory ||
+    historySyncFailed ||
+    isProcessing ||
+    (!!tempChatTurn && !tempChatTurn.chatTurnSets[0]?.response);
 
   // --- SHARED CHAT LOG PROPS ---
   const chatLogProps = {
+    scrollGlowEnabled,
     allTurns,
+    onLoadOlder: loadOlder,
+    onRetryHistory: retryHistory,
     isLoadingChat: isLoadingHistory,
     isProcessing,
     rerollPhase,
@@ -990,6 +1105,8 @@ export const ChatPage: FC<{
     onChatFontSize: handleChatFontSize,
     chatFontWeight,
     onChatFontWeight: handleChatFontWeight,
+    scrollGlowEnabled,
+    onScrollGlowEnabled: handleScrollGlowEnabled,
     contentPolicy,
     isContentPolicyUpdating,
     onContentPolicy: handleContentPolicy,
@@ -1103,7 +1220,6 @@ export const ChatPage: FC<{
             <Box
               sx={(theme) => ({
                 flexShrink: 0,
-                paddingBottom: 'env(safe-area-inset-bottom)',
                 backgroundColor: chatSurfaceStyles[theme.palette.mode].bookInputVeil,
                 '& input, & textarea': { fontSize: '16px' }, // avoid iOS focus zoom
               })}
@@ -1129,7 +1245,8 @@ export const ChatPage: FC<{
         >
           <Grid
             container
-            spacing={containerSpacing}
+            columnSpacing={1}
+            rowSpacing={0}
             sx={{
               height: '100%',
               flex: 1,
@@ -1139,11 +1256,14 @@ export const ChatPage: FC<{
               margin: 0,
               mx: 'auto',
               flexWrap: 'nowrap',
+              [landscapeLayout.mediaQuery]: {
+                '--Grid-columnSpacing': (theme) => theme.spacing(landscapeLayout.chatColumnSpacing),
+              },
             }}
           >
             {/* Portrait Section - Properly contained */}
             <Grid
-              size={{ md: 4, lg: 3, xl: 3 }}
+              size={{ md: 5.4, lg: 5.4, xl: 5.4 }}
               sx={(theme) => ({
                 position: 'sticky',
                 top: theme.spacing(2),
@@ -1153,26 +1273,47 @@ export const ChatPage: FC<{
                 alignItems: 'flex-start',
                 justifyContent: 'center',
                 minWidth: 0,
+                ...getLandscapeColumnSx(landscapeLayout.portraitColumnPercent),
+                [tabletLandscapeChatColumnsMediaQuery]: {
+                  flexBasis: '45%',
+                  maxWidth: '45%',
+                },
               })}
             >
               <Box
                 sx={{
                   height: '100%',
                   width: '100%',
-                  maxWidth: 440,
+                  minHeight: 0,
+                  minWidth: 0,
                   display: 'flex',
                   justifyContent: 'center',
                   alignItems: 'flex-start',
                 }}
               >
-                <GlassPortrait imageUrl={imageUrl} />
+                <GlassPortrait
+                  imageUrl={imageUrl}
+                  fit="cover"
+                  sx={{ width: '100%', height: '100%', aspectRatio: 'auto', minWidth: 0, minHeight: 0 }}
+                />
               </Box>
             </Grid>
 
             {/* Chat Area Section - Takes remaining space */}
             <Grid
-              size={{ md: 8, lg: 9, xl: 9 }}
-              sx={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, minWidth: 0 }}
+              size={{ md: 6.6, lg: 6.6, xl: 6.6 }}
+              sx={{
+                display: 'flex',
+                flexDirection: 'column',
+                flex: 1,
+                minHeight: 0,
+                minWidth: 0,
+                ...getLandscapeColumnSx(landscapeLayout.contentColumnPercent),
+                [tabletLandscapeChatColumnsMediaQuery]: {
+                  flexBasis: '55%',
+                  maxWidth: '55%',
+                },
+              }}
             >
               <Box
                 sx={{
@@ -1186,8 +1327,14 @@ export const ChatPage: FC<{
               >
                 <ChatLog {...chatLogProps} />
               </Box>
-              <Box sx={{ flexShrink: 0, width: '100%', minWidth: 0 }}>
-                <UserInput {...userInputProps} />
+              <Box
+                sx={{
+                  flexShrink: 0,
+                  width: '100%',
+                  minWidth: 0,
+                }}
+              >
+                <UserInput {...userInputProps} alignLandscapeBottom />
               </Box>
             </Grid>
           </Grid>
@@ -1227,6 +1374,7 @@ export const ChatPage: FC<{
             colorVariant="secondary"
             disabled={isUserNoteSaving}
             aria-busy={isUserNoteSaving}
+            loading={isUserNoteSaving}
           >
             {getLangText(LANG_KEYS.SAVE)}
           </GlassButton>

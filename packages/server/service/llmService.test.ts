@@ -733,12 +733,21 @@ test('captured LLM evidence pairs the actual fetch URL with its own request rout
   const evidencePath = join(directory, 'evidence.jsonl');
   const fetchUrls: string[] = [];
   const rawBody = JSON.stringify({
-    id: 'chatcmpl-route-fixture',
-    object: 'chat.completion',
-    created: 1_792_043_000,
+    id: 'resp_fixture',
+    object: 'response',
+    created_at: 1792043000,
     model: 'openai/gpt-5.6-terra',
-    choices: [{ index: 0, message: { role: 'assistant', content: '{"text":"ok"}' }, finish_reason: 'stop' }],
-    usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+    status: 'completed',
+    output: [
+      {
+        id: 'msg_fixture',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: '{"text":"ok"}', annotations: [] }],
+      },
+    ],
+    usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 },
   });
   credentialStore.getDecryptedUserApiKeys = (async () => ({
     openrouterApiKey: 'fixture-only-key',
@@ -762,7 +771,7 @@ test('captured LLM evidence pairs the actual fetch URL with its own request rout
         ),
     );
     assert.deepEqual(result, { text: 'ok' });
-    assert.deepEqual(fetchUrls, ['https://openrouter.ai/api/v1/chat/completions']);
+    assert.deepEqual(fetchUrls, ['https://openrouter.ai/api/v1/responses']);
     const records = (await readFile(evidencePath, 'utf8'))
       .trimEnd()
       .split('\n')

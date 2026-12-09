@@ -5,7 +5,7 @@ import { Typography, Box, Grid } from '@mui/material';
 import { useNavigate } from 'react-router';
 import { GlassCard, GlassPaper, GlassPortrait } from '../../layout/component/glass/index.js';
 import { RomanticTitle } from '../../layout/component/index.js';
-import { containerSpacing } from '../../style/index.js';
+import { containerSpacing, getLandscapeGridSpacingSx, landscapeLayout } from '../../style/index.js';
 import { getDefaultImage } from '../../util/portraitUtils.js';
 import { getLangText } from '../../util/translateUtils.js';
 import { DEFAULT_CHARACTER_AVATAR, LANG_KEYS, PortraitUrlMap } from '@rita-berenice/shared/config';
@@ -42,13 +42,19 @@ const CharacterItem: React.FC<{ characterInfo: CharacterInfo; portraitUrls?: Por
   };
 
   return (
-    <GlassCard sx={characterCardSx} role="button" onClick={handleCharacterPage} contentProps={{ sx: contentSx }}>
+    <GlassCard
+      sx={characterCardSx}
+      compactLandscapeContent
+      role="button"
+      onClick={handleCharacterPage}
+      contentProps={{ sx: contentSx }}
+    >
       <Box sx={{ width: '100%', display: 'flex', mb: 1 }}>
         {defaultImage ? (
           <GlassPortrait imageUrl={defaultImage} />
         ) : (
           <Typography variant="caption" color="textSecondary">
-            No Image
+            {getLangText(LANG_KEYS.I18N_NO_IMAGE)}
           </Typography>
         )}
       </Box>
@@ -74,12 +80,18 @@ const NewCharacterItem = () => {
   const handleNavigate = () => navigate('new');
 
   return (
-    <GlassCard sx={characterCardSx} role="button" onClick={handleNavigate} contentProps={{ sx: { ...contentSx } }}>
+    <GlassCard
+      sx={characterCardSx}
+      compactLandscapeContent
+      role="button"
+      onClick={handleNavigate}
+      contentProps={{ sx: contentSx }}
+    >
       <Box sx={{ width: '100%', display: 'flex', mb: 1 }}>
         {/* Use GlassPortrait to display your new static image with consistent styling */}
         <GlassPortrait
           imageUrl={DEFAULT_CHARACTER_AVATAR} // Path to your image in the public folder
-          alt="Add New Character"
+          alt={getLangText(LANG_KEYS.I18N_ADD_CHARACTER)}
           fit="contain" // Use 'contain' to ensure the whole icon is visible
           sx={{
             // Apply effects to make it dimmer and more transparent
@@ -110,7 +122,7 @@ export const CharacterListPage = ({
     // Still provide the option to add a character if the list is empty
     return (
       <GlassPaper key="character-list-page" className="paper" sx={{ overflowY: 'auto' }}>
-        <Grid container spacing={containerSpacing}>
+        <Grid container spacing={containerSpacing} sx={getLandscapeGridSpacingSx(landscapeLayout.gridSpacing)}>
           <Grid size={{ xs: 6, sm: 4, md: 3, lg: 2 }}>
             <NewCharacterItem />
           </Grid>
@@ -121,7 +133,7 @@ export const CharacterListPage = ({
 
   return (
     <GlassPaper key="character-list-page" className="paper" sx={{ overflowY: 'auto' }}>
-      <Grid container spacing={containerSpacing}>
+      <Grid container spacing={containerSpacing} sx={getLandscapeGridSpacingSx(landscapeLayout.gridSpacing)}>
         {characterInfos.map((characterInfo) => (
           <Grid key={characterInfo.characterId} size={{ xs: 6, sm: 4, md: 3, lg: 2 }}>
             <CharacterItem characterInfo={characterInfo} portraitUrls={characterPortraits[characterInfo.characterId]} />

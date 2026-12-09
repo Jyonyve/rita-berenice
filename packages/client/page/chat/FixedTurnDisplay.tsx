@@ -3,7 +3,7 @@ import DeleteIcon from '@mui/icons-material/Delete';
 import EditIcon from '@mui/icons-material/Edit';
 import SaveIcon from '@mui/icons-material/Save';
 import { Box, IconButton, TextField, Typography, useTheme } from '@mui/material';
-import { FC, memo, useState } from 'react';
+import { FC, memo, useRef, useState } from 'react';
 import { DisplayTurn } from '@rita-berenice/shared/domain';
 import { shouldShowUserMessage } from './actionTurnDisplay.js';
 import type { ChatDisplayMode } from './chatDisplayMode.js';
@@ -14,15 +14,23 @@ import { ConversationMessage } from './ConversationMessage.js';
 import { ConversationEntry } from './ConversationEntry.js';
 import { GlassBox } from '../../layout/component/glass/index.js';
 import { getLangText } from '../../util/translateUtils.js';
+import { useLanguage } from '../../provider/LanguageProvider.js';
+import { getResponseLimitNotice } from './responseLimitCopy.js';
 import { parseEntriesToText } from '../../util/chatParseUtils.js';
 import { isResponseEditAllowed, isResponseEditChangeAllowed, validateTrackerValues } from '@rita-berenice/shared/util';
-import { ConversationTrackerDisplay, getTrackerDefinition } from './ConversationTracker.js';
+import {
+  ConversationTrackerDisplay,
+  getTrackerDefinition,
+  resolveRenderableTrackerValues,
+} from './ConversationTracker.js';
 import { getResponseDisplayEntries } from './responseDisplay.js';
 
 interface FixedTurnDisplayProps {
   turn: DisplayTurn;
   onUpdateTurn: (
     sequence: number,
+    expectedUpdatedAt: string,
+    expectedTracker: DisplayTurn['response']['tracker'],
     userText: string,
     botText: string,
     trackerValues?: Record<string, string>,
@@ -46,12 +54,18 @@ export const FixedTurnDisplay: FC<FixedTurnDisplayProps> = memo(
     profileAvatarUrl,
     localizeDirections,
   }) => {
+    useLanguage();
     const theme = useTheme();
     const [isEditing, setIsEditing] = useState(false);
     const [isBusy, setIsBusy] = useState(false);
+    const mutationInFlight = useRef(false);
     const [userEditInput, setUserEditInput] = useState('');
     const [botEditInput, setBotEditInput] = useState('');
     const [trackerEditValues, setTrackerEditValues] = useState<Record<string, string>>({});
+    const [trackerDirty, setTrackerDirty] = useState(false);
+    const [isConfirmingTracker, setIsConfirmingTracker] = useState(false);
+    const [editStartedAt, setEditStartedAt] = useState<string>();
+    const [editStartedTracker, setEditStartedTracker] = useState<DisplayTurn['response']['tracker']>();
     const [showActions, setShowActions] = useState(false);
 
     const handleToggleActions = () => {
@@ -62,37 +76,66 @@ export const FixedTurnDisplay: FC<FixedTurnDisplayProps> = memo(
     const isConversationMode = displayMode === 'conversation';
     const avatarUrl = getConversationAvatar(characterAvatarUrls, characterPortraitUrls, turn.response.emotion);
 
-    const handleStartEdit = () => {
+    const handleStartEdit = (confirmTracker = false) => {
       setUserEditInput(parseEntriesToText(turn.request.entries));
       setBotEditInput(parseEntriesToText(turn.response.entries));
-      setTrackerEditValues({ ...(turn.response.tracker?.values ?? {}) });
+      const tracker = turn.response.tracker;
+      const definition = tracker ? getTrackerDefinition(tracker) : undefined;
+      const values = tracker?.values;
+      setTrackerEditValues(
+        Object.fromEntries(
+          (definition?.fields ?? []).flatMap((field) => {
+            const value = values?.[field.key];
+            return typeof value === 'string'
+              ? [[field.key, value]]
+              : typeof value === 'number' || typeof value === 'boolean'
+                ? [[field.key, String(value)]]
+                : [];
+          }),
+        ),
+      );
+      setTrackerDirty(false);
+      setIsConfirmingTracker(confirmTracker);
+      setEditStartedAt(turn.updatedAt);
+      setEditStartedTracker(turn.response.tracker);
       setIsEditing(true);
     };
 
     const handleCancelEdit = () => setIsEditing(false);
 
     const handleSaveEdit = async () => {
+      if (mutationInFlight.current) return;
+      mutationInFlight.current = true;
       setIsBusy(true);
       try {
         await onUpdateTurn(
           turn.sequence,
+          editStartedAt ?? turn.updatedAt,
+          editStartedTracker,
           userEditInput,
           botEditInput,
-          turn.response.tracker ? trackerEditValues : undefined,
+          trackerDirty || isConfirmingTracker ? trackerEditValues : undefined,
         );
         setIsEditing(false);
         setShowActions(false);
+      } catch {
+        // The request interceptor surfaces the failure. Keep the editor open for retry.
       } finally {
+        mutationInFlight.current = false;
         setIsBusy(false);
       }
     };
 
     const handleDelete = async () => {
-      if (!window.confirm(getLangText(LANG_KEYS.CONFIRM_DELETE_CHAT_TURN))) return;
+      if (mutationInFlight.current || !window.confirm(getLangText(LANG_KEYS.CONFIRM_DELETE_CHAT_TURN))) return;
+      mutationInFlight.current = true;
       setIsBusy(true);
       try {
         await onDeleteFromHere(turn.sequence);
+      } catch {
+        // The request interceptor surfaces the failure.
       } finally {
+        mutationInFlight.current = false;
         setIsBusy(false);
       }
     };
@@ -100,9 +143,16 @@ export const FixedTurnDisplay: FC<FixedTurnDisplayProps> = memo(
     const originalBotText = parseEntriesToText(turn.response.entries);
     const isUserTextOverflow = userEditInput.length > REQUEST_CHARACTER_LIMIT;
     const isBotEditInvalid = !isResponseEditAllowed(originalBotText, botEditInput);
-    const trackerDefinition =
-      turn.response.tracker?.status === 'complete' ? getTrackerDefinition(turn.response.tracker) : undefined;
-    const isTrackerEditInvalid = !!trackerDefinition && !validateTrackerValues(trackerDefinition, trackerEditValues);
+    const trackerDefinition = turn.response.tracker ? getTrackerDefinition(turn.response.tracker) : undefined;
+    const isTrackerEditInvalid =
+      (trackerDirty || isConfirmingTracker) &&
+      !!trackerDefinition &&
+      !validateTrackerValues(trackerDefinition, trackerEditValues);
+    const needsTrackerRepair =
+      !!turn.response.tracker &&
+      !!trackerDefinition &&
+      (turn.response.tracker.status === 'unavailable' ||
+        !resolveRenderableTrackerValues(turn.response.tracker, trackerDefinition));
 
     return (
       <Box
@@ -128,7 +178,13 @@ export const FixedTurnDisplay: FC<FixedTurnDisplayProps> = memo(
             <TextField
               fullWidth
               multiline
-              label={turn.request.showName}
+              maxRows={5}
+              className="chat-turn-editor"
+              label={
+                turn.request.actionKind === 'continue'
+                  ? getLangText(LANG_KEYS.CONTINUE_ACTION_LABEL)
+                  : turn.request.showName
+              }
               variant="outlined"
               value={userEditInput}
               onChange={(e) => setUserEditInput(e.target.value)}
@@ -143,6 +199,8 @@ export const FixedTurnDisplay: FC<FixedTurnDisplayProps> = memo(
             <TextField
               fullWidth
               multiline
+              maxRows={5}
+              className="chat-turn-editor"
               label={turn.response.showName}
               variant="outlined"
               value={botEditInput}
@@ -165,11 +223,14 @@ export const FixedTurnDisplay: FC<FixedTurnDisplayProps> = memo(
                     key={field.key}
                     fullWidth
                     multiline={field.presentation !== 'percent'}
+                    maxRows={field.presentation === 'percent' ? undefined : 5}
+                    className="chat-turn-editor"
                     label={field.label}
                     value={trackerEditValues[field.key] ?? ''}
-                    onChange={(event) =>
-                      setTrackerEditValues((current) => ({ ...current, [field.key]: event.target.value }))
-                    }
+                    onChange={(event) => {
+                      setTrackerDirty(true);
+                      setTrackerEditValues((current) => ({ ...current, [field.key]: event.target.value }));
+                    }}
                     disabled={isBusy}
                     inputProps={{
                       maxLength: 2000,
@@ -221,7 +282,21 @@ export const FixedTurnDisplay: FC<FixedTurnDisplayProps> = memo(
 
         {!isEditing && turn.response.generationStatus === 'length_limited' ? (
           <Typography variant="caption" color="warning.main" sx={{ display: 'block', mt: 1 }}>
-            {getLangText(LANG_KEYS.RESPONSE_LENGTH_LIMITED)}
+            {getResponseLimitNotice()}
+          </Typography>
+        ) : null}
+
+        {!isEditing && needsTrackerRepair ? (
+          <Typography
+            component="button"
+            variant="caption"
+            onClick={(event) => {
+              event.stopPropagation();
+              handleStartEdit(true);
+            }}
+            sx={{ display: 'block', mt: 0.5, color: 'primary.main', textDecoration: 'underline', cursor: 'pointer' }}
+          >
+            {getLangText(LANG_KEYS.TRACKER_REVIEW_ACTION)}
           </Typography>
         ) : null}
 
@@ -265,7 +340,10 @@ export const FixedTurnDisplay: FC<FixedTurnDisplayProps> = memo(
                     isBotEditInvalid ||
                     isTrackerEditInvalid
                   }
-                  title={getLangText(LANG_KEYS.SAVE_CHANGES)}
+                  title={getLangText(isConfirmingTracker ? LANG_KEYS.TRACKER_CONFIRM_ACTION : LANG_KEYS.SAVE_CHANGES)}
+                  aria-label={getLangText(
+                    isConfirmingTracker ? LANG_KEYS.TRACKER_CONFIRM_ACTION : LANG_KEYS.SAVE_CHANGES,
+                  )}
                   color="secondary"
                 >
                   <SaveIcon sx={{ fontSize: '14px' }} />
@@ -277,7 +355,7 @@ export const FixedTurnDisplay: FC<FixedTurnDisplayProps> = memo(
               {!turn.request.actionKind ? (
                 <IconButton
                   size="small"
-                  onClick={handleStartEdit}
+                  onClick={() => handleStartEdit()}
                   disabled={isBusy}
                   title={getLangText(LANG_KEYS.EDIT_THIS_TURN)}
                   sx={{

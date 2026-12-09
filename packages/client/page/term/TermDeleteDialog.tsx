@@ -27,7 +27,6 @@ import type {
 import { GlassButton } from '../../layout/component/glass/index.js';
 import { useLanguage } from '../../provider/LanguageProvider.jsx';
 import { mobileVisualViewportDialogSx } from '../../style/mobileDialogStyles.js';
-import { getClientErrorMessage } from '../../util/clientApiHelpers.js';
 import { formatLang, getLangText } from '../../util/translateUtils.js';
 import {
   buildDeleteApplyRequest,
@@ -61,17 +60,8 @@ import { TermDeleteRequestCoordinator } from './termDeleteRequestCoordinator.js'
 const APPLY_REASON_ID = 'term-delete-apply-reason';
 const HEADLINE_ID = 'term-delete-headline';
 
-/**
- * One server line, ready to render.
- *
- * `covered` renders nothing at all, and that is the point: it is a server paragraph this screen already
- * restates from the plan's own numbers in the collapsed details, so drawing it as well would state one fact
- * twice in two languages. `raw` renders the line verbatim under a label that says it is untranslated,
- * because this screen may not paraphrase a reason it does not model.
- */
 function ServerNotice({ notice, lang }: { notice: ServerNoticePresentation; lang: 'kor' | 'eng' }) {
-  if (notice.kind === 'covered') return null;
-  if (notice.kind === 'korean') {
+  if (notice.kind === 'localized') {
     return (
       <Typography variant="body2" component="p">
         {notice.text}
@@ -135,15 +125,11 @@ export function TermDeleteDialog({
   const [isPreviewing, setIsPreviewing] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
   /**
-   * A failed *check*, kept apart from a failed *delete* on purpose.
-   *
-   * They lead to different screens: a failed check has no plan to describe, so the reviewer is offered a
-   * retry and a cancel; a failed delete dropped its plan — the server refused that `planId`, so what was on
-   * screen is no longer something to retry against — so the reviewer is told to look again. One shared
-   * `failure` string would render the wrong recovery for whichever happened last.
+   * A failed *check*, kept apart from a failed *delete* on purpose. These flags represent whether each
+   * failure occurred; user-facing copy is selected by the view, independent of any server error message.
    */
-  const [previewFailure, setPreviewFailure] = useState<string>();
-  const [applyFailure, setApplyFailure] = useState<string>();
+  const [previewFailure, setPreviewFailure] = useState(false);
+  const [applyFailure, setApplyFailure] = useState(false);
   const [outcome, setOutcome] = useState<string>();
   const outcomeRef = useRef<string>(undefined);
   /**
@@ -197,19 +183,19 @@ export function TermDeleteDialog({
       const generation = requests.current.begin('preview');
       if (generation === 0) return;
       setIsPreviewing(true);
-      setPreviewFailure(undefined);
+      setPreviewFailure(false);
       try {
         const nextPreview = await onPreview(
           buildDeletePreviewRequest(target.characterId, target.koreanTerm, acknowledged),
         );
         if (!requests.current.current('preview', generation) || outcomeRef.current != undefined) return;
         setPreview(nextPreview);
-      } catch (error) {
+      } catch {
         if (!requests.current.current('preview', generation) || outcomeRef.current != undefined) return;
         // No plan means no confirmation to give: the dialog drops whatever was on screen rather than leaving
         // a stale one beside the error, because a reviewer who retries must be answering the *current* plan.
         setPreview(undefined);
-        setPreviewFailure(getClientErrorMessage(error, ''));
+        setPreviewFailure(true);
       } finally {
         if (requests.current.current('preview', generation) && outcomeRef.current == undefined) setIsPreviewing(false);
       }
@@ -239,20 +225,22 @@ export function TermDeleteDialog({
   }, [busy, decision.stale, ordinaryNounAcknowledged, runPreview]);
 
   const runApply = async () => {
+    if (requests.current.isApplying) return;
     const applyRequest = buildDeleteApplyRequest(preview, request, confirmation.reviewed);
     if (!applyRequest) return;
     const applyId = requests.current.begin('apply');
     if (applyId === 0) return;
+    requests.current.isApplying = true;
     setIsApplying(true);
-    setApplyFailure(undefined);
+    setApplyFailure(false);
     try {
       await onApply(applyRequest);
       if (!requests.current.completeApply(applyId)) return;
       outcomeRef.current = formatLang(LANG_KEYS.TERM_DELETE_APPLIED, undefined, lang);
       setIsApplying(false);
       setIsPreviewing(false);
-      setPreviewFailure(undefined);
-      setApplyFailure(undefined);
+      setPreviewFailure(false);
+      setApplyFailure(false);
       setOutcome(outcomeRef.current);
       setPreview(undefined);
       onApplied?.();
@@ -263,12 +251,13 @@ export function TermDeleteDialog({
       // the only way to pick up a plan that went stale while the reviewer was reading it — so a fresh
       // read-only preview is requested here rather than making the reviewer ask for one.
       setPreview(undefined);
-      setApplyFailure(getClientErrorMessage(error, ''));
+      setApplyFailure(true);
       void runPreview(ordinaryNounAcknowledged);
     } finally {
       // Preview re-planning intentionally advances requestGeneration. Cleanup belongs to the apply
       // operation, so it must not depend on the preview generation created by the catch path.
       if (requests.current.applyCurrent(applyId)) setIsApplying(false);
+      requests.current.isApplying = false;
     }
   };
 
@@ -354,8 +343,8 @@ export function TermDeleteDialogView({
   assurances?: TermDeleteAssurances;
   refusal?: TermDeleteRefusal;
   ordinaryNounAcknowledged: boolean;
-  previewFailure?: string;
-  applyFailure?: string;
+  previewFailure: boolean;
+  applyFailure: boolean;
   outcome?: string;
   storedSpellingClause: string;
   onClose: () => void;

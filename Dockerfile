@@ -1,5 +1,5 @@
 # Stage 1: Base image with pnpm
-FROM node:22-slim AS base
+FROM node:24-slim AS base
 WORKDIR /app
 RUN corepack enable pnpm && corepack install -g pnpm@10.18.0
 
@@ -36,7 +36,7 @@ COPY packages/client/page ./packages/client/page
 COPY packages/client/provider ./packages/client/provider
 COPY packages/client/style ./packages/client/style
 COPY packages/client/util ./packages/client/util
-COPY packages/client/App.tsx packages/client/AppProviders.tsx packages/client/entry-client.tsx packages/client/index.html packages/client/index.ts packages/client/publicAssetPolicy.ts packages/client/routeConstants.ts packages/client/tsconfig.json packages/client/vite.config.ts ./packages/client/
+COPY packages/client/App.tsx packages/client/AppProviders.tsx packages/client/authTranslations.ts packages/client/entry-client.tsx packages/client/index.html packages/client/index.ts packages/client/publicAssetPolicy.ts packages/client/routeConstants.ts packages/client/tsconfig.json packages/client/vite.config.ts ./packages/client/
 
 COPY packages/server/config ./packages/server/config
 COPY packages/server/db ./packages/server/db

@@ -18,6 +18,22 @@ export type DocumentStatus = (typeof DOCUMENT_STATUSES)[number];
 export type DocumentGroundingMode = (typeof DOCUMENT_GROUNDING_MODES)[number];
 export type DocumentClaimMode = (typeof DOCUMENT_CLAIM_MODES)[number];
 
+export const DOCUMENT_RECORDED_METADATA_FIELDS = [
+  'documentKind',
+  'issuer',
+  'viewpoint',
+  'claimMode',
+  'eventKey',
+  'timelineOrder',
+  'inWorldTime',
+] as const;
+export type DocumentRecordedMetadataField = (typeof DOCUMENT_RECORDED_METADATA_FIELDS)[number];
+export const documentRecordedMetadataSourceSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('instant'), clientRequestId: z.string().uuid() }),
+  z.object({ kind: z.literal('batch'), batchId: z.string().uuid(), itemId: z.string().uuid() }),
+]);
+export type DocumentRecordedMetadataSource = z.infer<typeof documentRecordedMetadataSourceSchema>;
+
 const optionalLabel = z.string().trim().max(200).optional();
 
 export const documentSourceRefsSchema = z.object({
@@ -47,6 +63,7 @@ export const documentInfoSchema = z.object({
   eventKey: optionalLabel,
   timelineOrder: z.number().int().nonnegative().optional(),
   inWorldTime: optionalLabel,
+  recordedMetadataFields: z.array(z.enum(DOCUMENT_RECORDED_METADATA_FIELDS)).optional(),
   groundingMode: z.enum(DOCUMENT_GROUNDING_MODES),
   requestText: z.string().trim().max(5_000).optional(),
   sourceRefs: documentSourceRefsSchema,
@@ -61,6 +78,7 @@ export type DocumentInfo = z.infer<typeof documentInfoSchema>;
 
 export const manualDocumentDraftCreateSchema = z.object({
   sessionId: z.string().min(1),
+  clientRequestId: z.string().uuid().optional(),
   title: z.string().trim().min(1).max(300),
   body: z.string().max(100_000).default(''),
   documentKind: optionalLabel,
@@ -91,6 +109,7 @@ export const documentDraftUpdateSchema = z
     clearTimelineOrder: z.boolean().optional(),
     inWorldTime: optionalLabel,
     retrievalEnabled: z.boolean().optional(),
+    metadataSource: documentRecordedMetadataSourceSchema.optional(),
     expectedRevision: z.number().int().positive(),
   })
   .refine(
@@ -117,24 +136,90 @@ export type DocumentDraftUpdate = z.infer<typeof documentDraftUpdateSchema>;
 export const documentRetrievalPreferenceSchema = z.object({ enabled: z.boolean() });
 export type DocumentRetrievalPreference = z.infer<typeof documentRetrievalPreferenceSchema>;
 
+export const documentApprovalSchema = z.object({ expectedRevision: z.number().int().positive() });
+export type DocumentApproval = z.infer<typeof documentApprovalSchema>;
+
 export const generatedDocumentDraftCreateSchema = z.object({
   sessionId: z.string().min(1),
   requestText: z.string().trim().min(1).max(5_000),
   modelName: z.string().trim().min(1).max(200),
   retrievalEnabled: z.boolean(),
   clientRequestId: z.string().uuid(),
+  previousRequestId: z.string().uuid().optional(),
+  mode: z.enum(['instant', 'batch']).default('instant'),
 });
 
-export type GeneratedDocumentDraftCreate = z.infer<typeof generatedDocumentDraftCreateSchema>;
+export type GeneratedDocumentDraftCreate = Omit<z.input<typeof generatedDocumentDraftCreateSchema>, 'mode'> & {
+  mode?: 'instant' | 'batch';
+};
 
-export const documentDraftRewriteSchema = z.object({
-  editInstruction: z.string().trim().min(1).max(5_000),
-  modelName: z.string().trim().min(1).max(200),
-  expectedRevision: z.number().int().positive(),
-  clientRequestId: z.string().uuid(),
-});
+export const documentDraftRewriteSchema = z
+  .object({
+    editInstruction: z.string().trim().max(5_000),
+    modelName: z.string().trim().min(1).max(200),
+    expectedRevision: z.number().int().positive(),
+    clientRequestId: z.string().uuid(),
+    previousRequestId: z.string().uuid().optional(),
+    mode: z.enum(['instant', 'batch']).optional(),
+    rewritePurpose: z.enum(['evidence', 'style']).optional(),
+    selection: z.string().max(20_000).optional(),
+    passages: z
+      .array(
+        z.object({
+          id: z.string().min(1).max(200),
+          start: z.number().int().nonnegative(),
+          end: z.number().int().positive(),
+          text: z.string().max(20_000),
+          instruction: z.string().trim().min(1).max(5_000).optional(),
+        }),
+      )
+      .min(1)
+      .max(100)
+      .optional(),
+  })
+  .superRefine((value, context) => {
+    if (value.previousRequestId && value.mode !== 'batch')
+      context.addIssue({
+        code: 'custom',
+        path: ['previousRequestId'],
+        message: 'Use operation regeneration for an instant rewrite.',
+      });
+    const passages = value.passages ?? [];
+    const ids = new Set<string>();
+    passages.forEach((passage, index) => {
+      if (passage.end <= passage.start)
+        context.addIssue({
+          code: 'custom',
+          path: ['passages', index, 'end'],
+          message: 'Passage end must be greater than start.',
+        });
+      if (passage.end - passage.start !== passage.text.length)
+        context.addIssue({
+          code: 'custom',
+          path: ['passages', index, 'text'],
+          message: 'Passage text length must match its range.',
+        });
+      if (ids.has(passage.id))
+        context.addIssue({ code: 'custom', path: ['passages', index, 'id'], message: 'Passage IDs must be unique.' });
+      ids.add(passage.id);
+      if (index > 0 && passages[index - 1]!.end > passage.start)
+        context.addIssue({
+          code: 'custom',
+          path: ['passages', index, 'start'],
+          message: 'Passages must not overlap and must be ordered.',
+        });
+    });
+    if (passages.length && value.selection !== undefined)
+      context.addIssue({ code: 'custom', path: ['selection'], message: 'Selection and passages cannot be combined.' });
+    if (!value.editInstruction && !passages.some(({ instruction }) => instruction))
+      context.addIssue({
+        code: 'custom',
+        path: ['editInstruction'],
+        message: 'A global or passage instruction is required.',
+      });
+  });
 
-export type DocumentDraftRewrite = z.infer<typeof documentDraftRewriteSchema>;
+export type DocumentDraftRewrite = z.input<typeof documentDraftRewriteSchema> & { mode?: 'instant' | 'batch' };
 
 export const DOCUMENT_BATCH_STATUSES = [
   'queued',
@@ -153,6 +238,7 @@ export const DOCUMENT_BATCH_FAILURE_KINDS = [
   'provider_rejected',
   'provider_terminal',
   'missing_result',
+  'recovery_failed',
   'invalid_output',
   'source_stale',
 ] as const;
@@ -169,6 +255,16 @@ export const documentBatchStatusSchema = z.object({
   itemCount: z.number().int().nonnegative(),
   completedCount: z.number().int().nonnegative(),
   failedCount: z.number().int().nonnegative(),
+  progressStage: z.enum([
+    'accepted',
+    'submission_unknown',
+    'processing',
+    'assembling',
+    'completed',
+    'partial',
+    'failed',
+  ]),
+  resultDocumentId: z.string().min(1).optional(),
   retryEligible: z.boolean(),
   failureKind: z.enum(DOCUMENT_BATCH_FAILURE_KINDS),
   notificationAcknowledgedAt: z.string().datetime().optional(),
@@ -185,12 +281,28 @@ export const documentBatchFailureSchema = z.object({
   requestedAt: z.string().datetime(),
   status: z.enum(['failed', 'partial']),
   failureKind: z.enum(DOCUMENT_BATCH_FAILURE_KINDS),
+  canRecover: z.boolean().optional(),
   notificationAcknowledgedAt: z.string().datetime().optional(),
 });
 export type DocumentBatchFailure = z.infer<typeof documentBatchFailureSchema>;
 export type DocumentBatchFailureHistoryResponse = {
   failures: DocumentBatchFailure[];
   nextCursor?: string;
+};
+export type DocumentBatchRecoveredResult = {
+  title: string;
+  body: string;
+  documentKind?: string;
+  issuer?: string;
+  viewpoint?: string;
+  claimMode: DocumentClaimMode;
+  eventKey?: string;
+  timelineOrder?: number;
+  inWorldTime?: string;
+};
+export type DocumentBatchRecoveryResponse = {
+  generated: DocumentBatchRecoveredResult;
+  currentSource?: Pick<DocumentBatchRecoveredResult, 'title' | 'body'>;
 };
 export const documentBatchFailureAckSchema = z.object({
   sessionId: z.string().min(1),

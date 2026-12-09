@@ -5,6 +5,8 @@ import { Swiper, SwiperSlide } from 'swiper/react';
 import { Navigation, Pagination, A11y, Autoplay, Mousewheel, EffectFade } from 'swiper/modules';
 import { Box } from '@mui/material';
 import { GlassPortrait } from './GlassPortrait.js';
+import { LANG_KEYS } from '@rita-berenice/shared/config';
+import { formatLang } from '../../../util/translateUtils.js';
 
 // Import Swiper's core styles and the new EffectFade style
 import 'swiper/css';
@@ -40,7 +42,7 @@ export const GlassPortraitSlider: FC<GlassPortraitSliderProps> = ({ imageUrls })
       >
         {imageUrls.map((url, index) => (
           <SwiperSlide key={index}>
-            <GlassPortrait imageUrl={url} alt={`Character Portrait ${index + 1}`} />
+            <GlassPortrait imageUrl={url} alt={formatLang(LANG_KEYS.SLIDER_PORTRAIT_ALT, { index: index + 1 })} />
           </SwiperSlide>
         ))}
       </Swiper>

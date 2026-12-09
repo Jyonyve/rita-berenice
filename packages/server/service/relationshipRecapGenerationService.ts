@@ -1,5 +1,10 @@
 import { createHash } from 'node:crypto';
-import { canonicalHash, hashRecapAssessmentSourceTurns, hashRecapPredecessor } from '../util/canonicalHash.js';
+import {
+  canonicalHash,
+  hashRecapAssessmentSourceTurns,
+  hashRecapAssessmentNarrativeSourceTurns,
+  hashRecapPredecessor,
+} from '../util/canonicalHash.js';
 import { hasRecapModelBudget, isRecapModelBudgetSuppressed, withRecapModelBudget } from './recapModelBudget.js';
 import type { StructuredInvocationOptions } from './llmService.js';
 import { z } from 'zod';
@@ -549,6 +554,7 @@ export const buildRelationshipSnapshotPrompt = (
   turns: ChatTurn[],
   previous?: RecapInfo,
   previousObservation?: { windowStart: number; windowEnd: number; sourceHash: string; text: string },
+  promptOptions?: { requireCurrentSourceEvidenceOnly?: boolean },
 ): string => {
   const ordered = validateRelationshipSourceTurns(turns);
   const explicitSignals = getExplicitRelationshipSignals(ordered.slice(-FACTUAL_RECAP_WINDOW_SIZE));
@@ -651,6 +657,11 @@ export const buildRelationshipSnapshotPrompt = (
     'Remove or replace a prior proposition only when the current source explicitly contradicts, withdraws, or supersedes that same proposition. A change in another dimension, a new plan, or stateChange=changed is not evidence that an independent prior proposition ended. Keep uncertainty and source scope explicit.',
     'Final carry-forward audit: compare each still-valid prior proposition with the updated state, including meanings embedded in prose rather than one-to-one list items. Preserve its supported meaning and scope, but rewrite or combine it when that makes the relationship account clearer and less repetitive. Check that no rewrite changes a named person, actor, recipient, cause, or direction of action.',
     'Use evidenceSequences as representative citations for the most consequential status, boundary, commitment, tension, pattern, and recent-change claims across the supplied range. Do not automatically return the first available turns or a contiguous prefix.',
+    ...(promptOptions?.requireCurrentSourceEvidenceOnly
+      ? [
+          'Citation scope is exactly the sequence values in <OriginalSourceTurnsJson>. Both evidenceSequences and observationEvidenceSequences may cite only those current source-turn sequence values. The previous snapshot and immediately previous window observation are context only; never cite their sequence values as evidence for this window.',
+        ]
+      : []),
     'Every cited sequence must support a claim in the snapshot. Never cite a turn whose observable behavior contradicts the claim it is being used to support.',
     'Before returning, remove duplicate claims across stances, boundaries, commitments, tensions, norms, patterns, trajectory, and recentChanges. Keep each detail in its single best field and use no more than six items per list.',
     'Before returning stateChange=unchanged, compare every pending formal status and active commitment in the previous snapshot with the entire supplied source, and scan for an explicitly still-active prior promise missing from that snapshot so the cumulative snapshot can be repaired. A resolved formal status, newly stated commitment, or recovered commitment is not automatically a relationship change: changed requires source evidence of a meaningful shift in how either person understands or treats the other. A short-lived signal may qualify; permanence is not required.',
@@ -773,7 +784,9 @@ export const generateRelationshipSnapshot = async (
     ),
     buildChatCompletion(
       'user',
-      buildRelationshipSnapshotPrompt(turns, previous, invocationOptions?.previousObservation),
+      buildRelationshipSnapshotPrompt(turns, previous, invocationOptions?.previousObservation, {
+        requireCurrentSourceEvidenceOnly: invocationOptions?.requireCurrentSourceEvidenceOnly,
+      }),
     ),
   ];
   try {
@@ -846,6 +859,12 @@ export const generateRelationshipSnapshot = async (
 export interface RelationshipSnapshotInvocationOptions
   extends Pick<StructuredInvocationOptions, 'requiredRoute' | 'singleAttempt'> {
   disableStructuredOutputRepair?: boolean;
+  /** Migration-only hook invoked immediately before each provider call in a reviewed attempt. */
+  beforeProviderAttempt?: () => Promise<Record<string, unknown> | void>;
+  /** Enables the Original-only append-only provider attempt ledger and stop guard. */
+  originalFreshChain?: boolean;
+  /** Original fresh-chain only: approved 16384 output budget for Gemini medium reasoning. */
+  openRouterMaxTokens?: 16384;
   /** Test seam for the generic gate; callers never receive or persist this credential. */
   semanticGateApiKey?: string;
   /** Test seam to guarantee no network use in deterministic integration tests. */
@@ -853,6 +872,16 @@ export interface RelationshipSnapshotInvocationOptions
   /** Opt-in transport capture for reviewed relationship generation evidence. */
   captureRawProviderResponse?: boolean;
   previousObservation?: { windowStart: number; windowEnd: number; sourceHash: string; text: string };
+  /** Tightens citations for the Original fresh-chain migration; default keeps existing callers unchanged. */
+  requireCurrentSourceEvidenceOnly?: boolean;
+  /** Exact Original 420 resume only: consume its complete saved Jev result without another call. */
+  reuseSaved420Gate?: {
+    runId: string;
+    callId: string;
+    requestId: string;
+    sourceHash: string;
+    previousHash: string;
+  };
 }
 
 export const renderRelationshipSnapshot = (generated: GeneratedRelationshipSnapshot): string => {
@@ -1037,6 +1066,8 @@ interface RelationshipRecapJobInput {
   trendSignals: RelationshipTrendSignal[];
   assessmentFlags: string[];
   sourceHash: string;
+  /** New jobs carry the narrative-only identity alongside the legacy persisted full-source hash. */
+  narrativeSourceHash?: string;
   generation: number;
   /** Local edits must not use a later cumulative snapshot as their predecessor. */
   localEdit?: boolean;
@@ -1083,6 +1114,9 @@ export const databaseRelationshipRecapJobDeps: RelationshipRecapJobDeps = {
 };
 
 export const hashRelationshipAssessmentSourceTurns = hashRecapAssessmentSourceTurns;
+
+/** Hash current relationship evidence while retaining the persisted full-source hash for queued work. */
+export const hashRelationshipAssessmentIdentityTurns = hashRecapAssessmentNarrativeSourceTurns;
 
 const createInMemoryPendingWindowStore = (): RelationshipRecapPendingWindowStore => {
   const pending = new Map<string, RelationshipRecapPendingWindow>();
@@ -1228,6 +1262,7 @@ export const createRelationshipRecapJobService = (
             await deps.publishAssessment({
               assessment,
               sourceTurns: ordered,
+              expectedNarrativeSourceHash: input.narrativeSourceHash,
               previous,
               expectedRevision,
               localEdit: input.localEdit,
@@ -1268,7 +1303,9 @@ export const createRelationshipRecapJobService = (
         );
         if (
           currentTurns.length !== ordered.length ||
-          hashRelationshipAssessmentSourceTurns(currentTurns) !== sourceHash
+          (input.narrativeSourceHash
+            ? hashRelationshipAssessmentIdentityTurns(currentTurns) !== input.narrativeSourceHash
+            : hashRelationshipAssessmentSourceTurns(currentTurns) !== sourceHash)
         ) {
           throw new Error('Relationship assessment source changed while its job was pending.');
         }
@@ -1329,7 +1366,9 @@ export const createRelationshipRecapJobService = (
         );
         if (
           sourceBeforeCommit.length !== ordered.length ||
-          hashRelationshipAssessmentSourceTurns(sourceBeforeCommit) !== sourceHash
+          (input.narrativeSourceHash
+            ? hashRelationshipAssessmentIdentityTurns(sourceBeforeCommit) !== input.narrativeSourceHash
+            : hashRelationshipAssessmentSourceTurns(sourceBeforeCommit) !== sourceHash)
         ) {
           throw new Error('Relationship assessment source changed during generation.');
         }
@@ -1381,6 +1420,7 @@ export const createRelationshipRecapJobService = (
           await deps.publishAssessment({
             assessment,
             sourceTurns: ordered,
+            expectedNarrativeSourceHash: input.narrativeSourceHash,
             previous,
             recap,
             expectedRevision,
@@ -1420,6 +1460,7 @@ export const createRelationshipRecapJobService = (
   const enqueueForFinalizedTurn = async (
     turn: ChatTurn,
     explicitLocalEdit = false,
+    replay = false,
   ): Promise<BackgroundJobSnapshot<RelationshipRecapJobResult> | undefined> => {
     // Fail before anything durable is written. This path used to `markPending` and enqueue first and
     // only discover an unreachable model inside the worker, so completed windows left pending
@@ -1524,6 +1565,11 @@ export const createRelationshipRecapJobService = (
           !existingAssessment.invalidatedAt &&
           existingAssessment.assessmentVersion === RELATIONSHIP_RECAP_ASSESSMENT_VERSION,
       );
+      // Replay repairs a missing handoff, but a completed domain decision must remain final.
+      if (replay && authoritativeCompleted) {
+        if (!explicitLocalEdit && deps.consumeCompletedBarrier) await deps.consumeCompletedBarrier(existingAssessment!);
+        continue;
+      }
       const semanticGateEligible =
         turnEnd === currentWindow.turnEnd || Boolean(earliestPending?.windowStart === turnStart);
       const sameCompletedSource = Boolean(
@@ -1691,6 +1737,7 @@ export const createRelationshipRecapJobService = (
         trendSignals,
         assessmentFlags,
         sourceHash,
+        narrativeSourceHash: hashRelationshipAssessmentIdentityTurns(sourceTurns),
         generation,
         localEdit,
         semanticGateEligible: semanticGateForPlan,
@@ -1774,5 +1821,8 @@ const durableRelationshipQueue = new DurableBackgroundQueue<RelationshipRecapJob
 );
 
 export const relationshipRecapJobService = createRelationshipRecapJobService(databaseRelationshipRecapJobDeps, {
-  schedule: (id, input) => durableRelationshipQueue.enqueue(`relationship:${id}:${input.sourceHash}`, input),
+  schedule: (id, input) =>
+    durableRelationshipQueue.enqueue(`relationship:${id}:${input.sourceHash}`, input, {
+      requiredSession: { sessionId: input.turns[0]!.sessionId, userId: input.turns[0]!.userId },
+    }),
 });

@@ -4,6 +4,7 @@ import React, { useState, Children, cloneElement, isValidElement, FC } from 'rea
 import { Card, styled, PaperProps, CardContent, CardContentProps } from '@mui/material';
 import { getGlassEffect } from '../../../style/glassEffect.js';
 import { HoverContext } from '../index.js';
+import { landscapeLayout } from '../../../style/padding.js';
 
 interface StyledGlassContainerProps {
   noGlow?: boolean;
@@ -23,11 +24,34 @@ const StyledGlassContainer = styled(Card, {
 interface GlassCardProps extends PaperProps {
   contentProps?: CardContentProps;
   noGlow?: boolean;
+  compactLandscapeContent?: boolean;
 }
 
-export const GlassCard: FC<GlassCardProps> = ({ children, sx, contentProps, noGlow, ...rest }) => {
+export const GlassCard: FC<GlassCardProps> = ({
+  children,
+  sx,
+  contentProps,
+  noGlow,
+  compactLandscapeContent,
+  ...rest
+}) => {
   // This internal state management is perfectly correct.
   const [isHovering, setIsHovering] = useState(false);
+  const contentSx = contentProps?.sx;
+  const cardContentSx = [
+    ...(compactLandscapeContent
+      ? [
+          {
+            [landscapeLayout.mediaQuery]: {
+              px: landscapeLayout.cardContentPadding,
+              py: landscapeLayout.cardContentPadding,
+              '&:last-child': { pb: landscapeLayout.cardContentBottomPadding },
+            },
+          },
+        ]
+      : []),
+    ...(Array.isArray(contentSx) ? contentSx : contentSx ? [contentSx] : []),
+  ];
 
   return (
     <StyledGlassContainer
@@ -39,7 +63,9 @@ export const GlassCard: FC<GlassCardProps> = ({ children, sx, contentProps, noGl
       sx={sx}
     >
       <HoverContext.Provider value={isHovering}>
-        <CardContent {...contentProps}>{children}</CardContent>
+        <CardContent {...contentProps} sx={cardContentSx}>
+          {children}
+        </CardContent>
       </HoverContext.Provider>
     </StyledGlassContainer>
   );

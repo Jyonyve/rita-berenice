@@ -5,7 +5,7 @@ import { verifySession } from 'supertokens-node/recipe/session/framework/express
 import { profileStore } from '../store/profileStore.js';
 import { RESOURCES } from '../db/resource.type.js';
 import { asyncHandler, genRoutePattern, validateRequestData, validateServiceId } from '../util/routeHelpers.js';
-import { ProfileInfo, ProfileMetadata } from '@rita-berenice/shared/domain';
+import { ProfileCdo, ProfileInfo, ProfileMetadata } from '@rita-berenice/shared/domain';
 import { buildProfileId } from '@rita-berenice/shared/util';
 import { assertOwnedProfile, assertOwnedSession, assertSessionUser, getSessionUserId } from '../util/authUtils.js';
 import { processProfileImagePair, profileUpload } from '../util/imageProcessingUtils.js';
@@ -106,9 +106,17 @@ router.post(
       validateRequestData(req.body, 'body', requiredFields);
       await assertOwnedSession(req, req.body.sessionId);
       req.body.userId = assertSessionUser(req, req.body.userId);
-      req.body.profileId = buildProfileId(req.body.sessionId, req.body.userId);
-
-      const response = await profileStore.storeProfile(req.body);
+      const legacyCreate =
+        req.body.profileId === undefined &&
+        req.body.updatedAt === undefined &&
+        req.body.createdAt === undefined &&
+        req.body.type === undefined;
+      const response = legacyCreate
+        ? await profileStore.createLegacySessionProfile(req.body as ProfileCdo)
+        : await profileStore.storeProfile(
+            { ...req.body, profileId: buildProfileId(req.body.sessionId, req.body.userId) },
+            'update',
+          );
       res.status(201).json(response);
     },
   ),

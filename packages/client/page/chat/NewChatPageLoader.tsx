@@ -1,146 +1,146 @@
 // src/client/page/ChatPageLoader.tsx
 
-import { parseTextToEntries } from '../../util/chatParseUtils.js';
-import { Box, CircularProgress, Typography } from '@mui/material';
-import { useEffect, useState } from 'react';
+import { Box, Button, Typography } from '@mui/material';
+import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router';
-import { useCharacterApi, useProfileApi, useSessionApi, useTempChatApi } from '../../hook/api/index.js';
+import { useCharacterApi, useSessionApi } from '../../hook/api/index.js';
 import { useAuth } from '../../provider/AuthProvider.jsx';
+import { useLanguage } from '../../provider/LanguageProvider.js';
+import { useToast } from '../../provider/ToastProvider.js';
 import { routeConstants } from '../../routeConstants.js';
 import { GlassCircularProgress } from '../../layout/component/glass/index.js';
 import { getLangText } from '../../util/translateUtils.js';
-import { DEFAULT_EMOTION, LANG_KEYS } from '@rita-berenice/shared/config';
-import { ProfileCdo, ChatMessage, TempChatTurn, SessionContentPolicy } from '@rita-berenice/shared/domain';
-import { buildMessageId } from '@rita-berenice/shared/util';
+import { LANG_KEYS } from '@rita-berenice/shared/config';
+import { ProfileCdo, SessionContentPolicy } from '@rita-berenice/shared/domain';
+import { initializeNewChatAtomically } from './atomicNewChatInitialization.js';
+import { PageQueryState } from '../../layout/component/PageQueryState.js';
 
 export function NewChatPageLoader() {
   const navigate = useNavigate();
   const { state } = useLocation();
   const { isSessionLoading, userId } = useAuth();
+  const { lang } = useLanguage();
+  const { addToast } = useToast();
   const [error, setError] = useState<string>();
+  const [retryCount, setRetryCount] = useState(0);
+  const pendingSessionId = useRef<string | undefined>(undefined);
+  const pendingAttempt = useRef<{ retryCount: number; result: Promise<{ sessionId: string }> }>(undefined);
 
   // Ensure state exists before destructuring
   const characterId: string = state?.characterId || '';
   const profileData: ProfileCdo | undefined = state?.profileData;
   const contentPolicy: SessionContentPolicy = state?.contentPolicy === 'adult' ? 'adult' : 'general';
+  const sessionTitle: string = typeof state?.sessionTitle === 'string' ? state.sessionTitle : '';
 
   // --- API and State Hooks ---
   const {
     data: characterRes,
     isLoading: isLoadingCharacter,
     isError: isCharacterError,
+    isFetching: isFetchingCharacter,
+    refetch: refetchCharacter,
   } = useCharacterApi().getCharacter(characterId);
-  const { createSession, initSessionProfileId } = useSessionApi();
-  const { storeProfile } = useProfileApi();
-  const { saveTempChatTurn } = useTempChatApi();
+  const { initializeNewSession } = useSessionApi();
 
   useEffect(() => {
+    if (isSessionLoading) return;
+
     if (!userId || !characterId || !profileData) {
-      navigate('/create-session-error', { replace: true });
+      navigate(`/${routeConstants.CHARACTER}`, { replace: true });
       return;
     }
 
-    // This function will be defined and then called within the effect
+    let active = true;
     const initializeSession = async () => {
-      if (isSessionLoading || isLoadingCharacter || !characterRes?.characterInfo || !profileData) {
+      if (isSessionLoading || isLoadingCharacter || isCharacterError || !characterRes?.characterInfo || !profileData) {
         return; // Wait for all required data
       }
 
       try {
-        // Step 1: Create Session (without profileId)
-        const { sessionId } = await createSession({
-          userId,
-          characterId: characterRes.characterInfo.characterId,
-          firstCharMessage: characterRes.characterInfo.firstMessage,
-          contentPolicy,
-        });
-
-        // Step 2: Create Profile with the new sessionId
-        const profileCdo: ProfileCdo = { ...profileData, sessionId };
-        const { profileId } = await storeProfile(profileCdo);
-
-        // Step 3: Update the Session with the new profileId to link them
-        await initSessionProfileId({ sessionId, profileId });
-
-        // **Create and Save the First Chat Turn (if applicable)**
-        if (characterRes.characterInfo.firstMessage) {
-          const now = new Date().toISOString();
-          const sequence = 0;
-          const request: ChatMessage = {
-            entries: [],
-            sessionId,
-            sequence,
-            messageType: 'request',
-            role: 'user',
-            showName: profileCdo.showName,
-            messageId: buildMessageId(sessionId, sequence, 'request'),
-            createdAt: now,
-            updatedAt: now,
-            emotion: DEFAULT_EMOTION,
-            type: 'message',
-            model: 'none',
+        if (pendingAttempt.current?.retryCount !== retryCount) {
+          pendingAttempt.current = {
+            retryCount,
+            result: initializeNewChatAtomically(
+              pendingSessionId,
+              {
+                userId,
+                characterId: characterRes.characterInfo.characterId,
+                title: sessionTitle.trim(),
+                contentPolicy,
+                profileData: {
+                  description: profileData.description,
+                  gender: profileData.gender,
+                  name: profileData.name,
+                  showName: profileData.showName,
+                  title: profileData.title,
+                },
+              },
+              initializeNewSession,
+            ),
           };
-          const response: ChatMessage = {
-            entries: parseTextToEntries(characterRes.characterInfo.firstMessage),
-            sessionId: sessionId,
-            sequence,
-            messageType: 'response',
-            role: 'assistant',
-            showName: characterRes.characterInfo.showName,
-            messageId: buildMessageId(sessionId, sequence, 'response'),
-            createdAt: now,
-            updatedAt: now,
-            emotion: DEFAULT_EMOTION, // Or a specific first emotion from characterInfo
-            type: 'message',
-            model: 'none',
-          };
-          const firstTurn: TempChatTurn = {
-            userId,
-            sessionId: sessionId,
-            sequence,
-            chatTurnSets: [{ request, response, setNo: 0 }],
-            type: 'temp',
-            tempTurnId: '', // Backend will fill these
-            createdAt: '',
-            updatedAt: '',
-            setCount: 1,
-            fixedSetNo: 0,
-          };
-
-          await saveTempChatTurn(firstTurn);
         }
-
-        // **Redirect to the new chat session**
-        navigate(`/${routeConstants.CHAT}/${sessionId}`, { replace: true });
-      } catch (e: any) {
-        console.error('Failed to create session and first chat turn:', e);
-        setError('Could not create the new chat session. Please try again.');
+        const { sessionId } = await pendingAttempt.current.result;
+        if (active) {
+          addToast(getLangText(LANG_KEYS.NEW_CONVERSATION_CREATED), 'success');
+          navigate(`/${routeConstants.CHAT}/${sessionId}`, { replace: true });
+        }
+      } catch {
+        if (active) setError(getLangText(LANG_KEYS.NEW_CONVERSATION_FAILED));
       }
     };
 
-    // **Initial Validation**: Check for session and required IDs early
-    if (isSessionLoading) {
-      return; // Wait for session to load
-    }
-
-    initializeSession();
+    void initializeSession();
+    return () => {
+      active = false;
+    };
   }, [
+    addToast,
+    lang,
     isSessionLoading,
+    isLoadingCharacter,
+    isCharacterError,
     userId,
     characterRes,
     characterId,
     profileData,
     contentPolicy,
+    sessionTitle,
     navigate,
-    createSession,
-    saveTempChatTurn,
+    initializeNewSession,
+    retryCount,
   ]);
+
+  if (isSessionLoading || isLoadingCharacter) {
+    return <PageQueryState mode="loading" message={getLangText(LANG_KEYS.CREATING_SESSION)} />;
+  }
+
+  if (isCharacterError || !characterRes?.characterInfo) {
+    return (
+      <PageQueryState
+        mode="error"
+        message={getLangText(LANG_KEYS.FAILED_LOAD_DATA)}
+        onRetry={() => void refetchCharacter({ cancelRefetch: false })}
+        isRetrying={isFetchingCharacter}
+      />
+    );
+  }
 
   // **User Feedback**: Show a loading or error state
   return (
     <Box display="flex" flexDirection="column" alignItems="center" justifyContent="center" sx={{ height: '80vh' }}>
       {error ? (
-        <Typography color="error">{error}</Typography>
+        <>
+          <Typography color="error">{error}</Typography>
+          <Button
+            type="button"
+            onClick={() => {
+              setError(undefined);
+              setRetryCount((count) => count + 1);
+            }}
+          >
+            {getLangText(LANG_KEYS.RETRY)}
+          </Button>
+        </>
       ) : (
         <Box
           sx={{

@@ -126,17 +126,18 @@ router.post(
     ];
     validateRequestData(req.body, 'body', requiredFields);
 
-    const characterInfo = req.body as CharacterInfo;
+    const { createOnly, ...characterInfo } = req.body as CharacterInfo & { createOnly?: boolean };
     await assertCharacterOwnerIfExists(req, characterInfo.characterId);
     characterInfo.userId = getSessionUserId(req);
 
-    const response = await characterStore.storeCharacter(characterInfo);
+    const response = await characterStore.storeCharacter(characterInfo, createOnly === true ? 'create' : 'update');
     const sourceText = buildCharacterTermScanSource(characterInfo);
     if (sourceText) {
       const termScanJob = await characterTermScanJobService.enqueue({
         characterId: characterInfo.characterId,
         userId: characterInfo.userId,
         sourceText,
+        sourceUpdatedAt: response.updatedAt,
       });
       flowLogger.info('character.routes', 'characterTermScan.queued', {
         characterId: characterInfo.characterId,

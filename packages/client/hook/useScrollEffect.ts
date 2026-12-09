@@ -60,6 +60,7 @@ export const useScrollEffect = () => {
 
       // Store the new element and add listener only if it's an HTMLElement
       if (ref instanceof HTMLElement) {
+        lastScrollTop.current = ref.scrollTop;
         ref.addEventListener('scroll', handleScroll, { passive: true });
         scrollContainerElement.current = ref;
       } else {

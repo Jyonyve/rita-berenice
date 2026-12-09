@@ -1,19 +1,21 @@
 // src/client/page/ChatPageLoader.tsx
-import React, { useEffect, useMemo, useState, useCallback, createContext, useContext } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useState, useCallback, createContext, useContext } from 'react';
 import { useNavigate, useOutletContext, useParams } from 'react-router';
-import { Typography, CircularProgress, Box, Dialog, DialogContent, IconButton, useTheme } from '@mui/material';
+import { Box, Dialog, DialogContent, IconButton } from '@mui/material';
 import CloseIcon from '@mui/icons-material/Close';
 import { useChatApi, useCharacterApi, useProfileApi, useTempChatApi, useSessionApi } from '../../hook/api/index.js';
 import { ChatPage } from './ChatPage.jsx';
 import { useAuth } from '../../provider/AuthProvider.jsx';
 import { HeaderContextType } from '../../layout/RootLayout.jsx';
 import { getImageForEmotion } from '../../util/portraitUtils.js';
-import { GlassCircularProgress } from '../../layout/component/glass/index.js';
-import { getLangText } from '../../util/translateUtils.js';
+import { PageQueryState } from '../../layout/component/PageQueryState.js';
+import { formatLang, getLangText } from '../../util/translateUtils.js';
 import { useResponsive } from '../../hook/useResponsive.js';
 import { DEFAULT_EMOTION, LANG_KEYS } from '@rita-berenice/shared/config';
 import { parseSessionId } from '@rita-berenice/shared/util';
 import { getConversationAvatar } from './conversationAvatarUtils.js';
+import { isOwnedChatContext, shouldBlockHistoryQuery } from './chatViewerBoundary.js';
+import { ApiError } from '@rita-berenice/shared/domain';
 
 // Create Emotion Context for ChatPage communication
 interface EmotionContextType {
@@ -68,27 +70,30 @@ export function ChatPageLoader() {
   // ------------ Fetching Data ------------
   const characterId = useMemo(() => parseSessionId(safeSessionId)?.characterId || '', [safeSessionId]);
 
-  const {
-    data: characterRes,
-    isLoading: isLoadingCharacter,
-    isError: isCharacterError,
-  } = useCharacterApi().getCharacter(characterId);
+  const characterQuery = useCharacterApi().getCharacter(characterId, userId ?? '');
+  const { data: characterRes } = characterQuery;
 
   const { getProfileBySessionId } = useProfileApi();
-  const {
-    data: profileRes,
-    isLoading: isLoadingProfile,
-    isError: isProfileError,
-  } = getProfileBySessionId(safeSessionId);
+  const profileQuery = getProfileBySessionId(safeSessionId, userId ?? '');
+  const { data: profileRes } = profileQuery;
 
   // Subscribed here only for the error gate below; useChatState owns the data for this query.
-  const { isLoading: isLoadingTurns, isError: isTurnsError } = useChatApi().getAllDisplayTurns(safeSessionId);
+  const turnsQuery = useChatApi().getRecentDisplayTurns(safeSessionId, userId ?? '');
 
-  const {
-    data: sessionRes,
-    isLoading: isLoadingSession,
-    isError: isSessionError,
-  } = useSessionApi().getSession(safeSessionId);
+  const sessionQuery = useSessionApi().getSession(safeSessionId, userId ?? '');
+  const { data: sessionRes } = sessionQuery;
+  const canShowPrivateChat =
+    !isSessionLoading &&
+    !sessionQuery.isError &&
+    !profileQuery.isError &&
+    !characterQuery.isError &&
+    isOwnedChatContext(userId, safeSessionId, sessionRes?.sessionInfo, profileRes?.profileInfo) &&
+    sessionRes?.sessionInfo.characterId === characterRes?.characterInfo.characterId;
+
+  // The shared header outlives this component, so clear the prior owner's title before paint.
+  useLayoutEffect(() => {
+    setHeaderInfo(undefined);
+  }, [userId, safeSessionId, setHeaderInfo]);
 
   // Generate image URL based on current emotion
   const imageUrl = useMemo(() => {
@@ -111,7 +116,7 @@ export function ChatPageLoader() {
 
   // --- HEADER INFO MANAGEMENT (enhanced) ---
   useEffect(() => {
-    if (characterRes?.characterInfo && profileRes?.profileInfo && sessionRes?.sessionInfo) {
+    if (canShowPrivateChat && characterRes?.characterInfo && profileRes?.profileInfo && sessionRes?.sessionInfo) {
       const info = characterRes.characterInfo;
       const profile = profileRes.profileInfo;
       const sessionTitle = sessionRes.sessionInfo.title;
@@ -130,8 +135,20 @@ export function ChatPageLoader() {
         profileAvatarUrl: profileRes.profileAvatars[profile.profileId] ?? userProfile?.avatarUrl,
         mobileImageUrl: imageUrl,
       });
+    } else {
+      setHeaderInfo(undefined);
     }
-  }, [characterRes, profileRes, sessionRes, setHeaderInfo, shouldUseMobileLayout, imageUrl, safeSessionId]);
+  }, [
+    canShowPrivateChat,
+    characterRes,
+    profileRes,
+    sessionRes,
+    setHeaderInfo,
+    shouldUseMobileLayout,
+    imageUrl,
+    safeSessionId,
+    userProfile?.avatarUrl,
+  ]);
 
   // Clearing the header belongs to unmount only. While it lived in the effect above it ran on
   // every dependency change too - and `imageUrl` is a dependency, so each scroll-driven emotion
@@ -150,28 +167,39 @@ export function ChatPageLoader() {
   // Nothing to render without a session or a signed-in user. The redirect effect above already
   // sends a missing sessionId to the not-found route; this only keeps the render empty until it
   // does. It sits below every hook so the hook order never changes between renders.
-  if (!sessionId || !userId) return null;
+  if (!sessionId) return null;
+  if (isSessionLoading) {
+    return <PageQueryState mode="loading" message={getLangText(LANG_KEYS.LOADING_CHAT)} />;
+  }
+  if (!userId) return null;
 
   // Handle error states
-  if (isCharacterError || isProfileError || isTurnsError || isSessionError) {
-    return <Typography color="error">{getLangText(LANG_KEYS.FAILED_LOAD_CHAT)}</Typography>;
+  const historyStatus = turnsQuery.error instanceof ApiError ? turnsQuery.error.status : undefined;
+  const failedQueries = [characterQuery, profileQuery, sessionQuery, turnsQuery].filter(
+    (query) => query.isError && (query !== turnsQuery || shouldBlockHistoryQuery(!!turnsQuery.data, historyStatus)),
+  );
+  if (failedQueries.length) {
+    return (
+      <PageQueryState
+        mode="error"
+        message={getLangText(LANG_KEYS.FAILED_LOAD_CHAT)}
+        isRetrying={failedQueries.some((query) => query.isFetching)}
+        onRetry={() => void Promise.all(failedQueries.map((query) => query.refetch({ cancelRefetch: false })))}
+      />
+    );
   }
 
   // Show loading spinner
-  if (isSessionLoading || !characterRes || !profileRes || !sessionRes) {
+  if (!characterRes || !profileRes || !sessionRes) {
+    return <PageQueryState mode="loading" message={getLangText(LANG_KEYS.LOADING_CHAT)} />;
+  }
+  if (!canShowPrivateChat) {
     return (
-      <Box
-        sx={{
-          display: 'flex',
-          justifyContent: 'center',
-          alignItems: 'center',
-          height: '80vh',
-          flexDirection: 'column', // <-- Add this line
-        }}
-      >
-        <GlassCircularProgress colorVariant="silver" />
-        <Typography sx={{ mt: 2 }}>{getLangText(LANG_KEYS.LOADING_CHAT)}</Typography>
-      </Box>
+      <PageQueryState
+        mode="error"
+        message={getLangText(LANG_KEYS.FAILED_LOAD_CHAT)}
+        onRetry={() => void Promise.all([sessionQuery.refetch(), profileQuery.refetch(), characterQuery.refetch()])}
+      />
     );
   }
 
@@ -210,7 +238,7 @@ export function ChatPageLoader() {
             {imageUrl && (
               <img
                 src={imageUrl}
-                alt={`${characterInfo.characterId} portrait`}
+                alt={formatLang(LANG_KEYS.CHARACTER_PORTRAIT_ALT, { characterId: characterInfo.characterId })}
                 style={{
                   width: '100%',
                   height: 'auto',
@@ -221,7 +249,7 @@ export function ChatPageLoader() {
             )}
             <IconButton
               onClick={() => setShowMobileImage(false)}
-              aria-label="Close character image"
+              aria-label={getLangText(LANG_KEYS.I18N_CLOSE_CHARACTER_IMAGE)}
               sx={{
                 position: 'absolute',
                 top: 8,

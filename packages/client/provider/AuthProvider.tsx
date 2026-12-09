@@ -51,7 +51,7 @@ export const AuthProvider: FC<{ children: ReactNode }> = ({ children }) => {
     isFetching: isUserQueryFetching,
     isError: isUserQueryError,
     error: userQueryError,
-  } = getMe(isLoggedIn);
+  } = getMe(isLoggedIn, !session.loading && session.doesSessionExist ? session.userId : '');
   const userId = isLoggedIn ? (claimedRitaUserId ?? userQueryData?.userInfo?.userId) : undefined;
   // 1. Add this at the top of your component (after getting session)
   const currentRoles: string[] =
@@ -190,7 +190,7 @@ export const AuthProvider: FC<{ children: ReactNode }> = ({ children }) => {
     closeLoginModal,
     logout,
     userId,
-    userProfile,
+    userProfile: userProfile?.userId === userId ? userProfile : undefined,
     profileLoadError:
       isLoggedIn && isUserQueryError && !userQueryData?.userInfo ? (userQueryError ?? undefined) : undefined,
     isProfileRefreshing: isLoggedIn && isUserQueryFetching,

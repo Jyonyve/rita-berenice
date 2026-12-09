@@ -35,7 +35,12 @@ test('character term scan jobs deduplicate unchanged source text', async () => {
     callCount += 1;
     return { characterId: input.characterId, extractedTermCount: 2, resolvedTermCount: 2 };
   });
-  const input = { characterId: 'sample_character_spinoff', userId: 'user', sourceText: '화이트아웃' };
+  const input = {
+    characterId: 'sample_character_spinoff',
+    userId: 'user',
+    sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
+    sourceText: '화이트아웃',
+  };
 
   const first = service.enqueue(input);
   const second = service.enqueue(input);
@@ -53,11 +58,17 @@ test('character term scan jobs rescan changed baseline text', async () => {
     return { characterId: input.characterId, extractedTermCount: 1, resolvedTermCount: 1 };
   });
 
-  service.enqueue({ characterId: 'sample_character_spinoff', userId: 'user', sourceText: '화이트아웃' });
+  service.enqueue({
+    characterId: 'sample_character_spinoff',
+    userId: 'user',
+    sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
+    sourceText: '화이트아웃',
+  });
   await waitForTerminalStatus(service, 'sample_character_spinoff');
   service.enqueue({
     characterId: 'sample_character_spinoff',
     userId: 'user',
+    sourceUpdatedAt: '2026-01-02T00:00:00.000Z',
     sourceText: '화이트아웃과 래빗홀',
   });
   await waitForTerminalStatus(service, 'sample_character_spinoff');

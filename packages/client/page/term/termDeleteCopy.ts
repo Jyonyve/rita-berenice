@@ -30,29 +30,11 @@ export type TermDeleteLang = LangCode | undefined;
 /**
  * 서버가 보낸 `preview.warnings` / `preview.blocked` 한 줄을 어떻게 보여줄지 정한 결과.
  *
- * - `korean`: 이 화면이 모델링한 문장이라 한국어로 옮겨 보여줄 수 있다.
- * - `covered`: 서버의 2·4·5·6단계 문단이라, 이 화면이 이미 계획의 숫자로 한국어 요약을 따로 보여준다.
+ * - `localized`: 이 화면이 모델링한 문장이라 선택한 언어로 보여줄 수 있다.
  * - `raw`: 이 화면이 모델링하지 않은 문장. **버리지 않는다.** 검토자가 서버가 실제로 보낸 사실을 보아야
  *   하며, 여기서 아는 것보다 더 말할 권한은 이 화면에 없다.
  */
-export type ServerNoticePresentation =
-  | { kind: 'korean'; text: string }
-  | { kind: 'covered' }
-  | { kind: 'raw'; text: string };
-
-/**
- * 2·4·5·6단계 서버 문단의 고정된 시작 부분.
- *
- * 이 접두사는 **표시 분류에만** 쓰인다. 어떤 문단인지 알아볼 뿐 그 안의 문장을 해석하지 않으며, 어느
- * 접두사에도 해당하지 않으면 곧바로 `raw`로 떨어진다. 서버가 새 문장을 보내면 검토자는 그 사실을 원문
- * 그대로 보게 되고, 이 화면이 조용히 다른 사실로 바꿔 읽는 일은 없다.
- */
-const PHASE_PARAGRAPH_PREFIXES = [
-  'Impact classification (Phase 2)',
-  'Legacy scope propagation (Phase 6)',
-  'Execution (Phase 5/6)',
-  'Artifact inventory (Phase 4',
-] as const;
+export type ServerNoticePresentation = { kind: 'localized'; text: string } | { kind: 'raw'; text: string };
 
 /** 서버가 문장 전체를 고정 문자열로 보내는 경우. */
 const NOTHING_TO_DELETE = 'No term row exists for this Korean term in this character, so there is nothing to delete.';
@@ -75,12 +57,15 @@ const ORPHAN_CONFIRMED = /^(\d+) generated value\(s\) contain "(.+)"\. You confi
  */
 export const localizeServerNotice = (line: string, lang?: TermDeleteLang): ServerNoticePresentation => {
   if (line === NOTHING_TO_DELETE) {
-    return { kind: 'korean', text: formatLang(LANG_KEYS.TERM_DELETE_NO_TERM_ROW, undefined, lang) };
+    return { kind: 'localized', text: formatLang(LANG_KEYS.TERM_DELETE_NO_TERM_ROW, undefined, lang) };
   }
   const confirmed = ORPHAN_CONFIRMED.exec(line);
-  if (confirmed) {
+  if (
+    confirmed &&
+    line === formatLang(LANG_KEYS.TERM_NOTICE_ORDINARY, { count: confirmed[1]!, spellings: confirmed[2]! }, 'eng')
+  ) {
     return {
-      kind: 'korean',
+      kind: 'localized',
       text: formatLang(
         LANG_KEYS.TERM_DELETE_SERVER_ORDINARY_NOUN_OCCURRENCES,
         { count: confirmed[1]!, spellings: confirmed[2]! },
@@ -89,24 +74,30 @@ export const localizeServerNotice = (line: string, lang?: TermDeleteLang): Serve
     };
   }
   const blocker = ORPHAN_BLOCKER.exec(line);
-  if (blocker) {
+  if (blocker && line === formatLang(LANG_KEYS.TERM_NOTICE_ORPHAN, { count: blocker[1]! }, 'eng')) {
     return {
-      kind: 'korean',
+      kind: 'localized',
       text: formatLang(LANG_KEYS.TERM_DELETE_SERVER_STALE_OCCURRENCES_BLOCKED, { count: blocker[1]! }, lang),
     };
   }
-  if (PHASE_PARAGRAPH_PREFIXES.some((prefix) => line.startsWith(prefix))) return { kind: 'covered' };
   return { kind: 'raw', text: line };
 };
 
 /**
  * 서버 알림 목록을 화면에 그릴 형태로 바꾼다.
  *
- * {@link localizeServerNotice}를 목록에 그대로 적용할 뿐이라 판단 로직이 없다. `covered`만 걸러내고
- * 나머지는 순서를 그대로 유지한다 — 검토자가 읽은 순서대로 다시 보여주는 것이 이 화면의 원칙이다.
+ * 구조화된 값과 원문 전체가 일치하는 단계 경고를 번역하고 서버 순서를 유지한다.
  */
-export const presentServerNotices = (lines: readonly string[], lang?: TermDeleteLang): ServerNoticePresentation[] =>
-  lines.map((line) => localizeServerNotice(line, lang));
+export const presentServerNotices = (
+  lines: readonly string[],
+  lang?: TermDeleteLang,
+  deletionNotices?: ReadonlyMap<string, { detail?: string }>,
+): ServerNoticePresentation[] =>
+  lines.flatMap((line): ServerNoticePresentation[] => {
+    const notice = deletionNotices?.get(line);
+    if (!notice) return [localizeServerNotice(line, lang)];
+    return notice.detail ? [{ kind: 'localized', text: notice.detail }] : [];
+  });
 
 /** `raw` 알림에 붙는 라벨. 번역하지 않은 이유를 검토자에게 명시한다. */
 export const serverNoticeRawLabel = (lang?: TermDeleteLang): string =>
